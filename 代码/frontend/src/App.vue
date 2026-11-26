@@ -1,0 +1,311 @@
+<script setup lang="ts">
+import { h, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { ElButton, ElMessage, ElMessageBox, ElNotification } from 'element-plus'
+
+import { ApiError, api } from '@/api/client'
+import { clearSetupSeen, markSetupSeen, setupSeen } from '@/lib/setup'
+import CommandPalette from '@/components/CommandPalette.vue'
+import IconRail from '@/components/IconRail.vue'
+import TitleBar from '@/components/TitleBar.vue'
+import {
+  chooseExportDir,
+  dataDirBusy,
+  guardClose,
+  guardFirstExport,
+  hideWindow,
+  isDesktop,
+  onExport,
+  onFilesDropped,
+  revealInFolder,
+  setTrayTooltip,
+  type ExportEvent,
+} from '@/lib/desktop'
+import { useLiveStore } from '@/stores/live'
+import { useProviderStore } from '@/stores/providers'
+import { useUiStore } from '@/stores/ui'
+
+const ui = useUiStore()
+const providers = useProviderStore()
+const live = useLiveStore()
+const router = useRouter()
+const route = useRoute()
+
+/** 一级页面的顺序，对应 Ctrl+1~3，和左侧导航从上到下的顺序一致：课程 / 任务 / 设置。
+ *  讲义、习题、播放都在课程页里（2026-11-17 起），答疑删掉了。 */
+const RAIL_ROUTES = ['/courses', '/tasks', '/settings']
+
+function onKey(e: KeyboardEvent) {
+  if (!(e.ctrlKey || e.metaKey)) return
+  const target = e.target as HTMLElement | null
+  const typing = target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')
+
+  // Ctrl+K 搜索（输入框里也生效）
+  if (e.key.toLowerCase() === 'k' && !e.shiftKey && !e.altKey) {
+    e.preventDefault()
+    ui.toggleSearch()
+    return
+  }
+
+  // Ctrl+, 打开设置（唯一一处设置）
+  if (e.key === ',') {
+    e.preventDefault()
+    void router.push('/settings')
+    return
+  }
+
+  // Ctrl+1~3 切一级页面；在输入框里不抢键
+  const n = Number(e.key)
+  if (!typing && n >= 1 && n <= RAIL_ROUTES.length) {
+    e.preventDefault()
+    void router.push(RAIL_ROUTES[n - 1])
+  }
+}
+
+/* -------------------------------------------------- 桌面壳：拖文件导入、关闭前确认 */
+
+const dropHover = ref(false)
+const COURSEWARE = /\.(pptx?|pdf|zip|7z|rar|tar|tar\.gz|tgz|tar\.bz2|tbz2|tar\.xz|txz)$/i
+const SLIDE_IMAGE = /\.(png|jpe?g|webp|bmp)$/i
+
+/** 把 PPT / PDF / 幻灯片图片拖进窗口 = 导入（原文件不动），然后跳到课程页的「课件」栏 */
+async function importDropped(paths: string[]) {
+  const files = paths.filter((p) => COURSEWARE.test(p))
+  const images = paths.filter((p) => SLIDE_IMAGE.test(p))
+  if (!files.length && !images.length) {
+    ElMessage.warning('只能导入 .ppt / .pptx / .pdf、幻灯片图片（.png / .jpg / .webp），或课件压缩包（.zip / .7z / .rar / .tar.gz）')
+    return
+  }
+  let ok = 0
+  const importedPaths: string[] = []
+  const needRenderPaths: string[] = []
+  for (const path of files) {
+    try {
+      const result = await api.importLocal(path)
+      const list = result.files ?? [result]
+      ok += list.length          // 课件包会拆成一章一份
+      for (const item of list) {
+        if (item.path) {
+          importedPaths.push(item.path)
+          needRenderPaths.push(item.path)
+        }
+      }
+    } catch (error) {
+      const name = path.split(/[\\/]/).pop()
+      ElMessage.error(`「${name}」导入失败：${error instanceof ApiError ? error.message : String(error)}`)
+    }
+  }
+  if (images.length) {
+    try {
+      const result = await api.importLocalImages(images)
+      ok += 1
+      if (result.path) importedPaths.push(result.path)
+    } catch (error) {
+      ElMessage.error(`幻灯片图片导入失败：${error instanceof ApiError ? error.message : String(error)}`)
+    }
+  }
+  if (!ok) return
+  await Promise.all([live.loadCourses(), live.loadImported(), live.loadCatalog()])
+  if (needRenderPaths.length) void live.renderImported(needRenderPaths)
+  const firstStem = (importedPaths[0]?.split(/[\\/]/).pop() ?? '').replace(/\.(pptx?|pdf)$/i, '')
+  const renderingMsg = needRenderPaths.length > 0
+  ElMessage.success(
+    ok === 1
+      ? renderingMsg
+        ? '已导入，正在后台渲染课件画面'
+        : '已导入图片课件，画面已就绪'
+      : renderingMsg
+        ? `已导入 ${ok} 份课件，正在后台渲染画面`
+        : `已导入 ${ok} 份课件，画面已就绪`,
+  )
+  await router.push({ path: '/courses', query: firstStem ? { tab: 'slides', chapter: firstStem } : { tab: 'slides' } })
+}
+
+/**
+ * 有任务在跑时关窗口（×、Alt+F4、托盘菜单「退出」）：先问一句。
+ * - 「隐藏到托盘」：窗口藏起来，任务接着跑；点托盘图标或再打开一次程序就回来；
+ * - 「仍然关闭」：任务中断，已完成的页面留在缓存里，下次重新运行接着做；
+ * - 弹窗的 × 或 Esc：哪儿也不去。
+ */
+async function confirmClose(): Promise<boolean> {
+  if (dataDirBusy.value) {
+    ElMessage.warning('正在更改数据目录，完成后再关闭')
+    return false
+  }
+  const running = live.runningJobs
+  if (!running.length) return true
+  const names = running.map((j) => `${j.courseId} · ${j.title}`).join('、')
+  try {
+    await ElMessageBox.confirm(
+      `还有任务在运行：${names}。隐藏到托盘后任务继续运行；关闭会中断任务，已完成的页面会保留，下次重新运行会接着做。`,
+      '还有任务在运行',
+      { confirmButtonText: '隐藏到托盘', cancelButtonText: '仍然关闭', distinguishCancelAndClose: true, type: 'warning' },
+    )
+    await hideWindow()
+    return false
+  } catch (action) {
+    return action === 'cancel'
+  }
+}
+
+/** 托盘提示：有任务在跑时写上几个（窗口藏到托盘以后，鼠标停在图标上就知道还在跑） */
+watch(
+  () => live.runningJobs.length,
+  (n) => void setTrayTooltip(n ? `Lectio · ${n} 个任务在运行` : 'Lectio'),
+)
+
+/**
+ * 导出 / 下载的提示。壳里 WebView2 不显示下载栏，以前点了「导出 Word」像没反应，
+ * 老师连点几次，下载文件夹里多出一串 (1) (2)。现在开始时说一声，结束时给「打开所在文件夹」。
+ */
+function exportStarted(e: ExportEvent) {
+  ElMessage.info(`正在导出：${e.name ?? '文件'}`)
+}
+
+function exportFinished(e: ExportEvent) {
+  if (!e.success || !e.path) {
+    ElMessage.error(`导出失败：${e.name ?? e.url}`)
+    return
+  }
+  const path = e.path
+  ElNotification({
+    type: 'success',
+    title: '已导出',
+    duration: 6000,
+    message: h('div', { class: 'export-note' }, [
+      h('div', { class: 'export-path', title: path }, path),
+      h(ElButton, { size: 'small', type: 'primary', link: true, onClick: () => void revealInFolder(path) }, () => '打开所在文件夹'),
+    ]),
+  })
+}
+
+/**
+ * 还没选导出位置时，导出链接的点击由 guardFirstExport 先拦下来问老师存哪（老师要求不要默认存到 C 盘的「下载」）。
+ * 万一有没拦到的下载，壳会把它取消并发 export-choose-dir：这里也问一次，但不替老师重新发起，
+ * 请他再点一次。脚本重新发起的下载会被 WebView2 当成「自动下载多个文件」弹权限框。
+ */
+let choosing = false
+async function exportChooseDir() {
+  if (choosing) return
+  choosing = true
+  try {
+    const dir = await chooseExportDir(null)
+    if (!dir) {
+      ElMessage.info('已取消导出：没有选择导出位置')
+      return
+    }
+    ElMessage.success(`导出位置：${dir}，再点一次导出就会存到这里`)
+  } catch (error) {
+    ElMessage.error(`设置导出位置失败：${error instanceof Error ? error.message : String(error)}`)
+  } finally {
+    choosing = false
+  }
+}
+
+const cleanups: Array<() => void> = []
+
+onMounted(async () => {
+  if (!isDesktop) return
+  cleanups.push(await onFilesDropped({ drop: (paths) => void importDropped(paths), hover: (v) => (dropHover.value = v) }))
+  cleanups.push(await guardClose(confirmClose))
+  cleanups.push(await onExport({ started: exportStarted, finished: exportFinished, chooseDir: exportChooseDir }))
+  cleanups.push(
+    guardFirstExport({
+      chosen: (dir) => ElMessage.success(`导出位置：${dir}（可在设置 → 数据目录里更改）`),
+      cancelled: () => ElMessage.info('已取消导出：没有选择导出位置'),
+      failed: (error) => ElMessage.error(`设置导出位置失败：${error instanceof Error ? error.message : String(error)}`),
+    }),
+  )
+})
+onBeforeUnmount(() => cleanups.forEach((stop) => stop()))
+
+onMounted(() => {
+  // 主题 / 密度 / 跟随系统 的初始化与应用都在 store 里
+  ui.init()
+  // 服务商配置（不含明文 Key）从本地配置读回来
+  providers.load()
+  // 探本机后端：界面的一切数据都来自它（连不上就显示空状态与启动命令）
+  void live.connect()
+  window.addEventListener('keydown', onKey)
+
+  // 第一次打开（或清掉数据目录 / 切换到全新空数据目录）：先问本机服务当前数据目录是否完成过初始设置，
+  // 避免 WebView2 卸载残留的 localStorage 跳过初始设置。
+  if (route.path === '/' || route.path === '/courses') void maybeShowSetup()
+})
+
+/**
+ * 以当前数据目录（agent.db）里的状态为准判断是否进入初始设置：
+ * - 已经有服务商配了 Key，或当前数据目录明确记过 setupDone：跳过向导；
+ * - 当前数据目录既没有 Key 也没有 setupDone：即使 WebView2 缓存里留着旧的 localStorage 标记，也重进向导；
+ * - 连不上本机服务（或旧版后端无 setupDone 字段）时回退到本地 localStorage 标记。
+ */
+async function maybeShowSetup() {
+  try {
+    const saved = await api.providers()
+    if (saved.setupDone || saved.providers.some((p) => p.hasKey)) {
+      markSetupSeen()
+      return
+    }
+    if (typeof saved.setupDone === 'boolean') {
+      clearSetupSeen()
+      if (route.path === '/' || route.path === '/courses') void router.replace('/setup')
+      return
+    }
+  } catch {
+    /* 本机服务还没起来：回退到本地标记 */
+  }
+  if (setupSeen()) return
+  if (route.path === '/' || route.path === '/courses') void router.replace('/setup')
+}
+
+onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
+</script>
+
+<template>
+  <div class="app-shell">
+    <TitleBar />
+    <div class="app-main">
+      <IconRail v-if="ui.showRail" />
+      <!-- 顶部标签栏 2026-11-17 删了：一级页面只剩课程、任务、设置，都在左侧导航里；
+           讲义编辑器从课程页打开，页头有「返回课件」 -->
+      <div class="workspace">
+        <router-view />
+      </div>
+    </div>
+    <CommandPalette v-model:open="ui.searchOpen" />
+    <!-- 桌面壳：拖着课件悬在窗口上时的提示 -->
+    <div v-if="dropHover" class="drop-overlay">
+      <div class="drop-card">松开即可导入课件（.ppt / .pptx / .pdf、幻灯片图片，或压缩包）</div>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+/* 通知是挂在 body 上的，scoped 样式够不着，用 :global */
+:global(.export-note .export-path) {
+  margin-bottom: 4px;
+  font-size: 12px;
+  color: var(--text-2);
+  word-break: break-all;
+}
+
+.drop-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 3000;
+  display: grid;
+  place-items: center;
+  background: rgba(37, 99, 235, 0.12);
+  border: 2px dashed var(--accent);
+  pointer-events: none;
+}
+
+.drop-card {
+  padding: 14px 20px;
+  border-radius: 10px;
+  background: var(--bg-surface);
+  color: var(--text-1);
+  font-size: var(--fs-md);
+  box-shadow: var(--shadow-2);
+}
+</style>

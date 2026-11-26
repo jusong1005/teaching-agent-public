@@ -1,0 +1,3263 @@
+<script lang="ts">
+const pendingExerciseFocus: { current: { chapterId: string; qid: string } | null } = { current: null }
+
+export interface NewExercisesHandoff {
+  chapterIds: string[]
+  keys: string[]
+  fromExams?: boolean
+}
+const pendingNewExercises: { current: NewExercisesHandoff | null } = { current: null }
+
+/** 从知识图谱「在习题中定位」跳过来时记录目标章与题号 */
+export function focusExercise(chapterId: string, qid: string) {
+  pendingExerciseFocus.current = { chapterId, qid }
+}
+
+/** 从试卷补题跳转过来时：定位目标范围、切到「未审核」、并置顶标记本批新题 */
+export function focusNewExercises(opts: NewExercisesHandoff) {
+  pendingNewExercises.current = {
+    chapterIds: [...opts.chapterIds],
+    keys: [...opts.keys],
+    fromExams: opts.fromExams,
+  }
+}
+</script>
+
+<script setup lang="ts">
+/** 习题：按课程管理，可以只看一章，也可以看整门课程的全部章。
+ *
+ *  - 模型出的题一律是未审核，导出 Excel 只带已审核的题；生成和导出按章（习题存在每章自己的 习题.json 里）；
+ *  - 右边并排一个课件预览：点题目、页码或知识点，预览换到那一页，知识点在讲义里标出来。
+ *    老师提的：点知识点要同时看到题和 PPT，不要跳走。要细看这一页点预览里的「在课件中查看」（留在课程页，切到课件栏）。
+ *  - 这一章有知识图谱时，题目下面的标签是 `graph_points`（后端把题目自带的名字对到图谱上），和左栏、知识图谱里的名字一样；
+ *    点了翻到那个知识点讲到的页。编辑时知识点只能从图谱里选。
+ *    每次读题都重新对一遍，不用单独「关联知识点」（老师提的：要直接同步，不要单独操作；以前那个计费按钮去掉了）。
+ */
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
+import { ElMessage, ElMessageBox } from 'element-plus'
+
+import AppIcon from '@/components/AppIcon.vue'
+import EmptyState from '@/components/EmptyState.vue'
+import PagePreview from '@/components/course/PagePreview.vue'
+import {
+  ApiError,
+  api,
+  type ExerciseSet,
+  type GraphPoint,
+  type Knowledge,
+  type PointExerciseQuota,
+  type Question,
+  type QuestionType,
+} from '@/api/client'
+import { pageRanges, shortCourseName, stripSectionPrefix } from '@/lib/format'
+import { knowledgeLabel } from '@/lib/knowledge'
+import { useLiveStore } from '@/stores/live'
+import { useProviderStore } from '@/stores/providers'
+
+const live = useLiveStore()
+const router = useRouter()
+const providers = useProviderStore()
+
+const TYPE_LABEL: Record<QuestionType, string> = {
+  single: '单选题',
+  multiple: '多选题',
+  judge: '判断题',
+  blank: '填空题',
+  short: '简答题',
+}
+const ALL = '__all'
+
+interface Item extends Question {
+  chapterId: string
+}
+
+/** 这门课程里生成过的章 */
+const chapters = computed(() => (live.currentGroup?.chapters ?? []).filter((c) => c.summary).map((c) => c.id))
+/** 看哪一章（或 ALL = 全部章）。若从试卷补题或知识图谱跳进来，优先切到目标范围 */
+const initialNew = pendingNewExercises.current
+const initialFocus = pendingExerciseFocus.current
+function resolveInitialScope(): string {
+  if (initialNew) {
+    const valid = initialNew.chapterIds.filter((id) => chapters.value.includes(id))
+    if (valid.length === 1) return valid[0]
+    if (valid.length > 1) return ALL
+  }
+  if (initialFocus && chapters.value.includes(initialFocus.chapterId)) return initialFocus.chapterId
+  if (chapters.value.includes(live.currentId)) return live.currentId
+  return chapters.value[0] ?? ALL
+}
+const scope = ref(resolveInitialScope())
+const single = computed(() => scope.value !== ALL)
+const scrollEl = ref<HTMLElement | null>(null)
+const recentNewKeys = ref<Set<string>>(new Set())
+const returnToExams = ref(false)
+
+function itemKey(q: { chapterId: string; id: string }): string {
+  return `${q.chapterId}/${q.id}`
+}
+
+function isRecentNew(q: Item): boolean {
+  return recentNewKeys.value.has(itemKey(q))
+}
+
+function markRecentNew(chapterId: string, addedIds?: string[]) {
+  if (!addedIds?.length) return
+  const next = new Set(recentNewKeys.value)
+  for (const qid of addedIds) next.add(`${chapterId}/${qid}`)
+  recentNewKeys.value = next
+}
+
+function clearRecentNew(keys: string[]) {
+  if (!keys.length || !recentNewKeys.value.size) return
+  const next = new Set(recentNewKeys.value)
+  let changed = false
+  for (const k of keys) {
+    if (next.delete(k)) changed = true
+  }
+  if (changed) recentNewKeys.value = next
+}
+
+function backToExams() {
+  returnToExams.value = false
+  void router.push({ path: '/courses', query: { tab: 'exams' } })
+}
+
+type GenMode = 'chapter' | 'quota'
+
+interface ChapterPointOption {
+  key: string
+  title: string
+  label: string
+  section: string
+  sectionNumber: string
+  pages: number[]
+  hasPages: boolean
+}
+
+interface QuotaCounts {
+  single: number
+  multiple: number
+  judge: number
+  blank: number
+  short: number
+}
+
+const sets = ref<Record<string, ExerciseSet>>({})
+const loading = ref(false)
+const validating = ref(false)
+const filter = ref<'all' | 'open' | 'reviewed'>('all')
+const typeFilter = ref<'all' | QuestionType>('all')
+const pointFilter = ref<string[]>([])
+const kpBarExpanded = ref(false)
+const form = reactive({ single: 10, multiple: 5, judge: 5, blank: 0, short: 0, pageFrom: 1, pageTo: 1 })
+const genOpen = ref(false)
+const genMode = ref<GenMode>('chapter')
+const chapterKnowledge = ref<Knowledge | null>(null)
+const defaultQuota = reactive<QuotaCounts>({ single: 1, multiple: 0, judge: 1, blank: 0, short: 0 })
+const selectedPointKeys = ref<string[]>([])
+const quotaMap = reactive<Record<string, QuotaCounts>>({})
+
+function clampQuota(n: unknown): number {
+  const val = typeof n === 'number' && Number.isFinite(n) ? Math.round(n) : 0
+  return Math.min(20, Math.max(0, val))
+}
+
+const chapterPointOptions = computed<ChapterPointOption[]>(() => {
+  const k = chapterKnowledge.value
+  if (!k) return []
+  const out: ChapterPointOption[] = []
+  const seen = new Set<string>()
+  for (let si = 0; si < k.sections.length; si++) {
+    const s = k.sections[si]
+    const secName = knowledgeLabel(s)
+    const secNum = (s.number ?? '').trim()
+    for (let pi = 0; pi < s.points.length; pi++) {
+      const p = s.points[pi]
+      const title = p.title.trim()
+      if (!title) continue
+      const baseKey = `${secNum || secName}::${title}`
+      const key = seen.has(baseKey) ? `${baseKey}#${si}-${pi}` : baseKey
+      seen.add(key)
+      const pages = [...new Set(p.pages)].filter((n) => n > 0).sort((a, b) => a - b)
+      out.push({
+        key,
+        title,
+        label: knowledgeLabel(p),
+        section: secName,
+        sectionNumber: secNum,
+        pages,
+        hasPages: pages.length > 0,
+      })
+    }
+  }
+  return out
+})
+
+const chapterPointGroups = computed(() => {
+  const groups: { key: string; section: string; points: ChapterPointOption[] }[] = []
+  const map = new Map<string, { key: string; section: string; points: ChapterPointOption[] }>()
+  for (const pt of chapterPointOptions.value) {
+    const gKey = `${pt.sectionNumber}::${pt.section}`
+    let g = map.get(gKey)
+    if (!g) {
+      g = { key: gKey, section: pt.section, points: [] }
+      map.set(gKey, g)
+      groups.push(g)
+    }
+    g.points.push(pt)
+  }
+  return groups
+})
+
+const selectablePointOptions = computed(() => chapterPointOptions.value.filter((pt) => pt.hasPages))
+const allSelectablePicked = computed(
+  () =>
+    selectablePointOptions.value.length > 0 &&
+    selectablePointOptions.value.every((pt) => selectedPointKeys.value.includes(pt.key)),
+)
+
+const selectedQuotaRows = computed(() => {
+  const picked = new Set(selectedPointKeys.value)
+  return chapterPointOptions.value
+    .filter((pt) => pt.hasPages && picked.has(pt.key))
+    .map((pt) => {
+      const q = quotaMap[pt.key] ?? { single: 1, multiple: 0, judge: 0, blank: 0, short: 0 }
+      const s = clampQuota(q.single)
+      const m = clampQuota(q.multiple)
+      const j = clampQuota(q.judge)
+      const b = clampQuota(q.blank)
+      const sh = clampQuota(q.short)
+      return {
+        ...pt,
+        single: s,
+        multiple: m,
+        judge: j,
+        blank: b,
+        short: sh,
+        total: s + m + j + b + sh,
+      }
+    })
+})
+
+const quotaSums = computed(() => {
+  let s = 0
+  let m = 0
+  let j = 0
+  let b = 0
+  let sh = 0
+  for (const row of selectedQuotaRows.value) {
+    s += row.single
+    m += row.multiple
+    j += row.judge
+    b += row.blank
+    sh += row.short
+  }
+  return { single: s, multiple: m, judge: j, blank: b, short: sh }
+})
+const quotaTotal = computed(
+  () => quotaSums.value.single + quotaSums.value.multiple + quotaSums.value.judge + quotaSums.value.blank + quotaSums.value.short,
+)
+
+const formTotal = computed(() => form.single + form.multiple + form.judge + form.blank + form.short)
+
+const genPageSummary = computed(() =>
+  form.pageFrom === form.pageTo ? `第 ${form.pageFrom} 页` : `第 ${form.pageFrom}–${form.pageTo} 页`,
+)
+function formatTypeBrief(counts: QuotaCounts, sep = ' / '): string {
+  const parts: string[] = []
+  if (counts.single) parts.push(`${counts.single} 单选`)
+  if (counts.multiple) parts.push(`${counts.multiple} 多选`)
+  if (counts.judge) parts.push(`${counts.judge} 判断`)
+  if (counts.blank) parts.push(`${counts.blank} 填空`)
+  if (counts.short) parts.push(`${counts.short} 简答`)
+  return parts.length ? parts.join(sep) : '0 道'
+}
+const genSummary = computed(() => {
+  if (genMode.value === 'quota' && chapterPointOptions.value.length) {
+    return selectedQuotaRows.value.length
+      ? `已选 ${selectedQuotaRows.value.length} 个知识点 · 合计 ${quotaTotal.value} 道题（${formatTypeBrief(quotaSums.value)}）`
+      : `默认每点 ${formatTypeBrief(defaultQuota)}`
+  }
+  return `${formatTypeBrief(form, ' · ')} · ${genPageSummary.value}`
+})
+
+function selectGenMode(mode: GenMode) {
+  genMode.value = mode
+  if (!genOpen.value) genOpen.value = true
+}
+
+function makeDefaultQuotaInit(): QuotaCounts {
+  const s = clampQuota(defaultQuota.single)
+  const m = clampQuota(defaultQuota.multiple)
+  const j = clampQuota(defaultQuota.judge)
+  const b = clampQuota(defaultQuota.blank)
+  const sh = clampQuota(defaultQuota.short)
+  if (s + m + j + b + sh <= 0) return { single: 1, multiple: 0, judge: 0, blank: 0, short: 0 }
+  return { single: s, multiple: m, judge: j, blank: b, short: sh }
+}
+
+function isQuotaSelected(key: string): boolean {
+  return selectedPointKeys.value.includes(key)
+}
+
+function pointTotal(key: string): number {
+  const q = quotaMap[key]
+  if (!q) return 0
+  return clampQuota(q.single) + clampQuota(q.multiple) + clampQuota(q.judge) + clampQuota(q.blank) + clampQuota(q.short)
+}
+
+function toggleQuotaPoint(pt: ChapterPointOption) {
+  if (!pt.hasPages) return
+  const idx = selectedPointKeys.value.indexOf(pt.key)
+  if (idx >= 0) {
+    selectedPointKeys.value.splice(idx, 1)
+    delete quotaMap[pt.key]
+  } else {
+    selectedPointKeys.value.push(pt.key)
+    quotaMap[pt.key] = makeDefaultQuotaInit()
+  }
+}
+
+function selectAllQuotaPoints() {
+  for (const pt of selectablePointOptions.value) {
+    if (!selectedPointKeys.value.includes(pt.key)) {
+      selectedPointKeys.value.push(pt.key)
+    }
+    if (!quotaMap[pt.key]) {
+      quotaMap[pt.key] = makeDefaultQuotaInit()
+    }
+  }
+}
+
+function applyDefaultToSelected() {
+  const s = clampQuota(defaultQuota.single)
+  const m = clampQuota(defaultQuota.multiple)
+  const j = clampQuota(defaultQuota.judge)
+  const b = clampQuota(defaultQuota.blank)
+  const sh = clampQuota(defaultQuota.short)
+  for (const row of selectedQuotaRows.value) {
+    quotaMap[row.key] = { single: s, multiple: m, judge: j, blank: b, short: sh }
+  }
+}
+
+function removeQuotaPoint(key: string) {
+  const idx = selectedPointKeys.value.indexOf(key)
+  if (idx >= 0) selectedPointKeys.value.splice(idx, 1)
+  delete quotaMap[key]
+}
+
+function clearQuotaPoints() {
+  selectedPointKeys.value = []
+  for (const k of Object.keys(quotaMap)) delete quotaMap[k]
+}
+
+function setPointQuota(key: string, field: keyof QuotaCounts, value: number | null | undefined) {
+  const prev = quotaMap[key] ?? makeDefaultQuotaInit()
+  quotaMap[key] = { ...prev, [field]: clampQuota(value) }
+}
+
+function chipTooltip(pt: ChapterPointOption): string {
+  if (!pt.hasPages) {
+    return `${pt.section ? `${pt.section} · ` : ''}${pt.label}：该知识点未关联具体课件页，无法单独按页命题`
+  }
+  const base = `${pt.section} · 第 ${pageRanges(pt.pages)} 页`
+  return isQuotaSelected(pt.key) ? `${base} · 已设 ${pointTotal(pt.key)} 道题（点击取消勾选）` : `${base}（点击勾选）`
+}
+
+function previewQuotaPoint(pt: ChapterPointOption) {
+  if (!single.value || !pt.pages.length) return
+  selected.value = {
+    qid: selected.value?.chapterId === scope.value ? selected.value.qid : '',
+    chapterId: scope.value,
+    page: pt.pages[0],
+    highlight: pt.title,
+  }
+}
+
+watch(chapterPointOptions, (pts) => {
+  if (!pts.length && genMode.value === 'quota') genMode.value = 'chapter'
+  const valid = new Set(pts.filter((p) => p.hasPages).map((p) => p.key))
+  selectedPointKeys.value = selectedPointKeys.value.filter((k) => valid.has(k))
+})
+
+async function loadChapterKnowledge() {
+  if (!single.value || !scope.value) {
+    chapterKnowledge.value = null
+    return
+  }
+  const id = scope.value
+  try {
+    const detail = live.detail
+    const k = detail?.id === id && detail.knowledge ? detail.knowledge : await api.knowledge(id)
+    if (scope.value === id) chapterKnowledge.value = k
+  } catch {
+    if (scope.value === id) chapterKnowledge.value = null
+  }
+}
+
+const scopeIds = computed(() => (single.value ? [scope.value] : chapters.value))
+const items = computed<Item[]>(() => {
+  const flat = scopeIds.value.flatMap((id) =>
+    (sets.value[id]?.questions ?? []).map((q) => ({ ...q, chapterId: id })),
+  )
+  if (!recentNewKeys.value.size) return flat
+  const fresh: Item[] = []
+  const older: Item[] = []
+  for (const q of flat) {
+    if (recentNewKeys.value.has(`${q.chapterId}/${q.id}`)) fresh.push(q)
+    else older.push(q)
+  }
+  return [...fresh, ...older]
+})
+const recentNewUnreviewedCount = computed(() =>
+  items.value.filter((q) => !q.reviewed && isRecentNew(q)).length,
+)
+function pointTitlesOf(q: Question): string[] {
+  if (q.graph_points?.length) return q.graph_points.map((p) => p.title).filter(Boolean)
+  return (q.knowledge_points ?? []).map((p) => p.trim()).filter(Boolean)
+}
+
+const pointCounts = computed(() => {
+  const counts = new Map<string, number>()
+  for (const q of items.value) {
+    const uniq = new Set(pointTitlesOf(q))
+    for (const t of uniq) counts.set(t, (counts.get(t) ?? 0) + 1)
+  }
+  return counts
+})
+
+/** 有题的知识点（优先按本章知识图谱顺序排，其余按出现顺序跟在后面） */
+const availablePoints = computed(() => {
+  const counts = pointCounts.value
+  const out: string[] = []
+  const seen = new Set<string>()
+  if (single.value && chapterPointOptions.value.length) {
+    for (const pt of chapterPointOptions.value) {
+      if ((counts.get(pt.title) ?? 0) > 0 && !seen.has(pt.title)) {
+        seen.add(pt.title)
+        out.push(pt.title)
+      }
+    }
+  }
+  for (const t of counts.keys()) {
+    if (!seen.has(t)) {
+      seen.add(t)
+      out.push(t)
+    }
+  }
+  return out
+})
+
+/** 下拉框分组：单章有知识图谱时按节分组并标出每点题数（含 0 题提示）；多章或无图谱时按有题知识点平铺 */
+const pointFilterGroups = computed<{ label: string; options: { title: string; count: number }[] }[]>(() => {
+  const counts = pointCounts.value
+  if (single.value && chapterPointGroups.value.length) {
+    const groups: { label: string; options: { title: string; count: number }[] }[] = []
+    const covered = new Set<string>()
+    for (const g of chapterPointGroups.value) {
+      const opts: { title: string; count: number }[] = []
+      const localSeen = new Set<string>()
+      for (const pt of g.points) {
+        if (localSeen.has(pt.title)) continue
+        localSeen.add(pt.title)
+        covered.add(pt.title)
+        opts.push({ title: pt.title, count: counts.get(pt.title) ?? 0 })
+      }
+      if (opts.length) groups.push({ label: g.section || '本章知识点', options: opts })
+    }
+    const extras = availablePoints.value
+      .filter((t) => !covered.has(t))
+      .map((t) => ({ title: t, count: counts.get(t) ?? 0 }))
+    if (extras.length) groups.push({ label: '其他知识点', options: extras })
+    return groups
+  }
+  if (!availablePoints.value.length) return []
+  return [
+    {
+      label: '知识点',
+      options: availablePoints.value.map((t) => ({ title: t, count: counts.get(t) ?? 0 })),
+    },
+  ]
+})
+
+const KP_BAR_COLLAPSE_LIMIT = 10
+const kpBarPoints = computed(() => {
+  if (kpBarExpanded.value || availablePoints.value.length <= KP_BAR_COLLAPSE_LIMIT) return availablePoints.value
+  // 折叠时优先保证已选中的知识点可见，再按顺序补齐
+  const pickedSet = new Set(pointFilter.value)
+  const pickedFirst = availablePoints.value.filter((t) => pickedSet.has(t))
+  const rest = availablePoints.value.filter((t) => !pickedSet.has(t))
+  return [...pickedFirst, ...rest].slice(0, Math.max(KP_BAR_COLLAPSE_LIMIT, pickedFirst.length))
+})
+
+watch(availablePoints, (list) => {
+  if (!pointFilter.value.length) return
+  const valid = new Set(list)
+  const next = pointFilter.value.filter((t) => valid.has(t))
+  if (next.length !== pointFilter.value.length) pointFilter.value = next
+})
+
+const isFiltered = computed(
+  () => filter.value !== 'all' || typeFilter.value !== 'all' || pointFilter.value.length > 0,
+)
+
+const shown = computed(() => {
+  const picked = pointFilter.value.length ? new Set(pointFilter.value) : null
+  return items.value.filter((q) => {
+    if (filter.value !== 'all' && (filter.value === 'reviewed') !== q.reviewed) return false
+    if (typeFilter.value !== 'all' && q.type !== typeFilter.value) return false
+    if (picked && !pointTitlesOf(q).some((t) => picked.has(t))) return false
+    return true
+  })
+})
+const reviewedCount = computed(() => items.value.filter((q) => q.reviewed).length)
+const shownUnreviewedCount = computed(() => shown.value.filter((q) => !q.reviewed).length)
+
+function togglePointFilter(title: string) {
+  if (pointFilter.value.includes(title)) {
+    pointFilter.value = pointFilter.value.filter((t) => t !== title)
+  } else {
+    pointFilter.value = [...pointFilter.value, title]
+  }
+}
+
+function filterOnlyPoint(title: string) {
+  if (pointFilter.value.length === 1 && pointFilter.value[0] === title) {
+    pointFilter.value = []
+  } else {
+    pointFilter.value = [title]
+  }
+}
+
+function clearAllFilters() {
+  filter.value = 'all'
+  typeFilter.value = 'all'
+  pointFilter.value = []
+}
+const exportChapterId = computed(() => (single.value ? scope.value : (chapters.value[0] ?? '')))
+const exportScope = computed<'chapter' | 'course'>(() => (single.value ? 'chapter' : 'course'))
+const pagesOf = (id: string) => sets.value[id]?.pages ?? []
+const chapterPages = computed(() => (single.value ? pagesOf(scope.value) : []))
+const firstPage = computed(() => chapterPages.value[0] ?? 1)
+const lastPage = computed(() => chapterPages.value[chapterPages.value.length - 1] ?? 1)
+const hasNotes = computed(() => scopeIds.value.some((id) => pagesOf(id).length))
+const generating = computed(() => single.value && live.exerciseGenerating.includes(scope.value))
+
+function message(error: unknown) {
+  return error instanceof ApiError ? error.message : String(error)
+}
+
+/** 读题。换范围时页码范围重置成全章；刷新和出题后保留老师选的范围 */
+async function load(resetRange = true): Promise<boolean> {
+  const ids = scopeIds.value
+  const key = scope.value
+  if (!ids.length) {
+    sets.value = {}
+    return false
+  }
+  loading.value = true
+  try {
+    const results = await Promise.all(ids.map((id) => api.exercises(id).then((set) => [id, set] as const)))
+    if (scope.value !== key) return false
+    sets.value = Object.fromEntries(results)
+    if (resetRange && single.value) {
+      form.pageFrom = firstPage.value
+      form.pageTo = lastPage.value
+      clearQuotaPoints()
+      void loadChapterKnowledge()
+    }
+    keepSelection()
+    await applyPendingFocus()
+    return true
+  } catch (error) {
+    ElMessage.error(`读取失败：${message(error)}`)
+    return false
+  } finally {
+    loading.value = false
+  }
+}
+
+// 左栏换了章：习题跟着换（看全部章时不动）
+watch(
+  () => live.currentId,
+  (id) => {
+    if (single.value && id && id !== scope.value) scope.value = id
+  },
+)
+// 换了课程：回到这门课的当前章
+watch(
+  () => live.currentGroup?.id,
+  () => {
+    returnToExams.value = false
+    recentNewKeys.value = new Set()
+    if (!single.value && chapters.value.length) void load()
+    else if (single.value && !chapters.value.includes(scope.value)) {
+      scope.value = chapters.value.includes(live.currentId) ? live.currentId : (chapters.value[0] ?? ALL)
+    }
+  },
+)
+watch(scope, (value) => {
+  selected.value = null
+  kpBarExpanded.value = false
+  if (value !== ALL && value !== live.currentId) void live.selectCourse(value)
+  void load()
+})
+// 章节增删或新章生成完成：同步范围并刷新题库，避免残留已删除章节的旧题
+watch(
+  () => chapters.value.join(','),
+  () => {
+    if (single.value && !chapters.value.includes(scope.value)) {
+      scope.value = chapters.value.includes(live.currentId) ? live.currentId : (chapters.value[0] ?? ALL)
+      return
+    }
+    void load(false)
+  },
+)
+// 出题或知识图谱更新（不管是不是这一栏发起的）：重读题库与知识点，保证标签实时对齐
+watch(() => live.exerciseVersion, () => void load(false))
+watch(
+  () => live.knowledgeVersion,
+  () => {
+    void loadChapterKnowledge()
+    void load(false)
+  },
+)
+
+async function refresh() {
+  if (await load(false)) ElMessage.success(`已刷新：${items.value.length} 道习题`)
+}
+
+async function generate() {
+  const id = scope.value
+  if (!single.value || live.exerciseGenerating.includes(id)) return
+  live.exerciseGenerating = [...live.exerciseGenerating, id]
+  try {
+    const result = await api.generateExercises(id, { ...form })
+    sets.value = { ...sets.value, [id]: result }
+    if (result.added) {
+      const addedIds = result.addedIds?.length
+        ? result.addedIds
+        : result.questions.slice(0, result.added).map((q) => q.id)
+      markRecentNew(id, addedIds)
+      genOpen.value = false
+      if (filter.value === 'reviewed') filter.value = 'all'
+      if (typeFilter.value !== 'all' && form[typeFilter.value] === 0) typeFilter.value = 'all'
+      if (pointFilter.value.length) pointFilter.value = []
+      await nextTick()
+      const firstNew = shown.value.find((q) => q.chapterId === id && addedIds.includes(q.id))
+      if (firstNew) selectQuestion(firstNew)
+      scrollEl.value?.scrollTo({ top: 0, behavior: 'smooth' })
+      ElMessage.success(`已生成 ${result.added} 道`)
+    } else ElMessage.warning(result.notes[0] ?? '未生成新题')
+    for (const note of result.added ? result.notes : result.notes.slice(1)) ElMessage.warning(note)
+  } catch (error) {
+    ElMessage.error(`生成失败：${message(error)}`)
+  } finally {
+    live.exerciseGenerating = live.exerciseGenerating.filter((x) => x !== id)
+    live.exerciseVersion += 1
+  }
+}
+
+async function generateByQuotas() {
+  const id = scope.value
+  if (!single.value || live.exerciseGenerating.includes(id)) return
+  const pointQuotas: PointExerciseQuota[] = selectedQuotaRows.value
+    .filter((r) => r.total > 0)
+    .map((r) => ({
+      title: r.title,
+      section: r.sectionNumber,
+      single: r.single,
+      multiple: r.multiple,
+      judge: r.judge,
+      blank: r.blank,
+      short: r.short,
+    }))
+  const total = quotaTotal.value
+  if (!pointQuotas.length || total <= 0 || total > 120) return
+  const requestedTitles = [...new Set(pointQuotas.map((p) => p.title))]
+  const isSubset = requestedTitles.length > 0 && requestedTitles.length < selectablePointOptions.value.length
+
+  live.exerciseGenerating = [...live.exerciseGenerating, id]
+  try {
+    const result = await api.generateExercises(id, {
+      single: quotaSums.value.single,
+      multiple: quotaSums.value.multiple,
+      judge: quotaSums.value.judge,
+      blank: quotaSums.value.blank,
+      short: quotaSums.value.short,
+      pointQuotas,
+    })
+    sets.value = { ...sets.value, [id]: result }
+    if (result.added) {
+      const addedIds = result.addedIds?.length
+        ? result.addedIds
+        : result.questions.slice(0, result.added).map((q) => q.id)
+      markRecentNew(id, addedIds)
+      genOpen.value = false
+      if (filter.value === 'reviewed') filter.value = 'all'
+      if (typeFilter.value !== 'all' && quotaSums.value[typeFilter.value] === 0) typeFilter.value = 'all'
+      if (isSubset) {
+        const hit = requestedTitles.filter((t) => availablePoints.value.includes(t))
+        pointFilter.value = hit
+      } else {
+        pointFilter.value = []
+      }
+      await nextTick()
+      const firstNew = shown.value.find((q) => q.chapterId === id && addedIds.includes(q.id))
+      if (firstNew) selectQuestion(firstNew)
+      scrollEl.value?.scrollTo({ top: 0, behavior: 'smooth' })
+      ElMessage.success(`已生成 ${result.added} 道`)
+    } else ElMessage.warning(result.notes[0] ?? '未生成新题')
+    for (const note of result.added ? result.notes : result.notes.slice(1)) ElMessage.warning(note)
+  } catch (error) {
+    ElMessage.error(`生成失败：${message(error)}`)
+  } finally {
+    live.exerciseGenerating = live.exerciseGenerating.filter((x) => x !== id)
+    live.exerciseVersion += 1
+  }
+}
+
+async function runValidate() {
+  if (!exportChapterId.value || validating.value) return
+  validating.value = true
+  try {
+    const res = await api.validateExercises(exportChapterId.value, exportScope.value)
+    if (res.ok && !res.warnings.length) {
+      ElMessage.success(`已审核 ${res.total} 道题，学习通导入格式校验全部通过`)
+      return
+    }
+    const lines: string[] = [`已校验 ${res.total} 道已审核习题：`]
+    if (res.errors.length) {
+      lines.push(`发现 ${res.errors.length} 项错误（请修正后再导出）：`)
+      for (const e of res.errors.slice(0, 12)) {
+        lines.push(`• ${e}`)
+      }
+      if (res.errors.length > 12) lines.push(`… 其余 ${res.errors.length - 12} 项错误已省略`)
+    }
+    if (res.warnings.length) {
+      lines.push(`发现 ${res.warnings.length} 项提示：`)
+      for (const w of res.warnings.slice(0, 12)) {
+        lines.push(`• ${w}`)
+      }
+      if (res.warnings.length > 12) lines.push(`… 其余 ${res.warnings.length - 12} 项提示已省略`)
+    }
+    await ElMessageBox.alert(lines.join('\n'), res.ok ? '格式校验提示' : '格式校验未通过', {
+      type: res.ok ? 'warning' : 'error',
+      confirmButtonText: '知道了',
+      customClass: 'ex-validate-alert',
+    })
+  } catch (error) {
+    ElMessage.error(`校验失败：${message(error)}`)
+  } finally {
+    validating.value = false
+  }
+}
+
+function answerBlanks(q: Question): string[] {
+  if (Array.isArray(q.answer)) return q.answer.map((x) => String(x).trim()).filter(Boolean)
+  const text = String(q.answer ?? '').trim()
+  return text ? [text] : []
+}
+
+function answerShort(q: Question): string {
+  return Array.isArray(q.answer) ? q.answer.join('\n') : String(q.answer ?? '')
+}
+
+async function patch(q: Item, body: Record<string, unknown>) {
+  try {
+    const set = await api.updateQuestion(q.chapterId, q.id, body)
+    sets.value = { ...sets.value, [q.chapterId]: set }
+    if (body.reviewed === true || body.delete === true) {
+      clearRecentNew([itemKey(q)])
+    }
+    return true
+  } catch (error) {
+    ElMessage.error(message(error))
+    return false
+  }
+}
+
+async function remove(q: Item) {
+  try {
+    await ElMessageBox.confirm('将删除这道题。', '删除习题', {
+      confirmButtonText: '删除',
+      cancelButtonText: '取消',
+      type: 'warning',
+      confirmButtonClass: 'el-button--danger',
+    })
+  } catch {
+    return
+  }
+  if ((await patch(q, { delete: true })) && selected.value?.qid === q.id) selected.value = null
+  keepSelection()
+}
+
+async function reviewAll() {
+  try {
+    if (!isFiltered.value) {
+      const ids = scopeIds.value.filter((id) => (sets.value[id]?.questions ?? []).some((q) => !q.reviewed))
+      const results = await Promise.all(ids.map((id) => api.reviewAllQuestions(id, true).then((set) => [id, set] as const)))
+      sets.value = { ...sets.value, ...Object.fromEntries(results) }
+      clearRecentNew(items.value.filter((q) => ids.includes(q.chapterId)).map(itemKey))
+      return
+    }
+    const byChapter = new Map<string, string[]>()
+    const markedKeys: string[] = []
+    for (const q of shown.value) {
+      if (q.reviewed) continue
+      markedKeys.push(itemKey(q))
+      const list = byChapter.get(q.chapterId)
+      if (list) list.push(q.id)
+      else byChapter.set(q.chapterId, [q.id])
+    }
+    if (!byChapter.size) return
+    const results = await Promise.all(
+      [...byChapter.entries()].map(([id, qids]) => api.reviewAllQuestions(id, true, qids).then((set) => [id, set] as const)),
+    )
+    sets.value = { ...sets.value, ...Object.fromEntries(results) }
+    clearRecentNew(markedKeys)
+  } catch (error) {
+    ElMessage.error(message(error))
+  }
+}
+
+function isCorrect(q: Question, key: string) {
+  return Array.isArray(q.answer) ? q.answer.includes(key) : q.answer === key
+}
+
+/* ------------------------------------------------------------ 右侧预览 */
+
+const selected = ref<{ qid: string; chapterId: string; page: number; highlight: string } | null>(null)
+
+/** 题目列表或筛选条件变了：选中的题不在当前可见列表里就切到第一道匹配题，同步更新右侧预览 */
+function keepSelection() {
+  const list = shown.value
+  const current = selected.value
+  if (current && list.some((q) => q.id === current.qid && q.chapterId === current.chapterId)) {
+    if (pointFilter.value.length === 1 && current.highlight !== pointFilter.value[0]) {
+      selected.value = { ...current, highlight: pointFilter.value[0] }
+    }
+    return
+  }
+  const first = list.find((q) => q.page) ?? list[0]
+  const highlight = pointFilter.value.length === 1 ? pointFilter.value[0] : ''
+  selected.value = first
+    ? { qid: first.id, chapterId: first.chapterId, page: first.page || pagesOf(first.chapterId)[0] || 1, highlight }
+    : null
+}
+
+watch(
+  () => [shown.value.map((q) => `${q.chapterId}/${q.id}`).join(','), pointFilter.value.join(',')] as const,
+  () => keepSelection(),
+)
+
+function selectQuestion(q: Item) {
+  selected.value = { qid: q.id, chapterId: q.chapterId, page: q.page || pagesOf(q.chapterId)[0] || 1, highlight: '' }
+}
+
+async function applyPendingFocus() {
+  const handoff = pendingNewExercises.current
+  if (handoff) {
+    pendingNewExercises.current = null
+    if (handoff.keys.length) {
+      const next = new Set(recentNewKeys.value)
+      for (const k of handoff.keys) next.add(k)
+      recentNewKeys.value = next
+    }
+    returnToExams.value = Boolean(handoff.fromExams)
+    filter.value = 'open'
+    typeFilter.value = 'all'
+    pointFilter.value = []
+    await nextTick()
+    keepSelection()
+    scrollEl.value?.scrollTo({ top: 0, behavior: 'smooth' })
+    return
+  }
+  const focus = pendingExerciseFocus.current
+  if (!focus) return
+  const { chapterId, qid } = focus
+  const hit = items.value.find((q) => q.chapterId === chapterId && q.id === qid)
+  if (!hit) return
+  pendingExerciseFocus.current = null
+  filter.value = 'all'
+  typeFilter.value = 'all'
+  pointFilter.value = []
+  selectQuestion(hit)
+  await nextTick()
+  document.querySelector(`[data-qid="${CSS.escape(`${chapterId}/${qid}`)}"]`)?.scrollIntoView({ block: 'center', behavior: 'smooth' })
+}
+
+/** 点图谱里的知识点：翻到它讲到的页（题目出处页在里面就停在出处页），讲义里标出它的名字 */
+function selectGraphPoint(q: Item, point: GraphPoint) {
+  const page = q.page && point.pages.includes(q.page) ? q.page : (point.pages[0] ?? q.page)
+  selected.value = { qid: q.id, chapterId: q.chapterId, page: page || pagesOf(q.chapterId)[0] || 1, highlight: point.title }
+}
+
+/** 还没有知识图谱时点题目自带的知识点：题目标了页码就用它；没标就到这一章里找主题含这个词的页 */
+function selectPoint(q: Item, point: string) {
+  let page = q.page
+  if (!page && live.detail?.id === q.chapterId) {
+    page = live.detail.pageRows.find((r) => r.topic.includes(point))?.index ?? 0
+  }
+  selected.value = { qid: q.id, chapterId: q.chapterId, page: page || pagesOf(q.chapterId)[0] || 1, highlight: point }
+}
+
+function setPreviewPage(page: number) {
+  if (selected.value) selected.value = { ...selected.value, page, highlight: selected.value.highlight }
+}
+
+/* ------------------------------------------------------------ 编辑 */
+
+const editing = ref<Item | null>(null)
+const draft = reactive({
+  question: '',
+  options: { a: '', b: '', c: '', d: '' } as Record<string, string>,
+  single: 'a',
+  multiple: [] as string[],
+  blankText: '',
+  shortText: '',
+  explanation: '',
+  points: '',
+  pointList: [] as string[],
+  page: 0,
+})
+const saving = ref(false)
+/** 编辑的这道题所在章的知识图谱（按节分组的知识点名字）；空 = 这一章还没生成知识点，知识点照旧手填 */
+const editCatalog = ref<{ section: string; titles: string[] }[]>([])
+const editLastPage = computed(() => {
+  const pages = editing.value ? pagesOf(editing.value.chapterId) : []
+  return pages[pages.length - 1] ?? 1
+})
+
+async function edit(q: Item) {
+  // 先取图谱再打开，免得知识点一栏先出手填框、再换成下拉
+  const k = q.graph_points ? await api.knowledge(q.chapterId).catch(() => null) : null
+  editCatalog.value = k && k.source !== 'auto'
+    ? k.sections
+        .map((s) => ({ section: stripSectionPrefix(s.title) || s.number || '本节', titles: s.points.map((p) => p.title).filter(Boolean) }))
+        .filter((s) => s.titles.length)
+    : []
+  editing.value = q
+  draft.question = q.question
+  draft.options = { a: '', b: '', c: '', d: '', ...q.options }
+  draft.single = Array.isArray(q.answer) ? (q.answer[0] ?? 'a') : q.answer
+  draft.multiple = Array.isArray(q.answer) ? [...q.answer] : [q.answer]
+  draft.blankText = q.type === 'blank' ? answerBlanks(q).join('；') : ''
+  draft.shortText = q.type === 'short' ? answerShort(q) : ''
+  draft.explanation = q.explanation
+  draft.points = q.knowledge_points.join('、')
+  draft.pointList = (q.graph_points ?? []).map((p) => p.title)
+  draft.page = q.page
+}
+
+async function saveEdit() {
+  const q = editing.value
+  if (!q) return
+  saving.value = true
+  let answer: string | string[] = draft.single
+  let options: Record<string, string> = draft.options
+  if (q.type === 'multiple') {
+    answer = draft.multiple
+  } else if (q.type === 'judge') {
+    options = q.options
+  } else if (q.type === 'blank') {
+    options = {}
+    answer = draft.blankText
+      .split(/[;；\r\n]+/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+  } else if (q.type === 'short') {
+    options = {}
+    answer = draft.shortText.trim()
+  }
+  const ok = await patch(q, {
+    question: draft.question,
+    options,
+    answer,
+    explanation: draft.explanation,
+    knowledge_points: editCatalog.value.length ? draft.pointList : draft.points,
+    page: draft.page,
+  })
+  saving.value = false
+  if (ok) editing.value = null
+}
+
+function scrollToQuestion(chapterId: string, qid: string) {
+  void nextTick(() => {
+    document.querySelector(`[data-qid="${CSS.escape(`${chapterId}/${qid}`)}"]`)?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+  })
+}
+
+/** 键盘快捷审题：J/K（或 ↑/↓）切题并同步右侧课件预览，R 切换已审核状态 */
+function onKeydown(event: KeyboardEvent) {
+  if (editing.value || event.ctrlKey || event.metaKey || event.altKey) return
+  const target = event.target as HTMLElement | null
+  if (target && target.closest('input, textarea, select, [contenteditable="true"], .el-select, .el-overlay, [role="dialog"]')) return
+  const list = shown.value
+  if (!list.length) return
+  const key = event.key.toLowerCase()
+  if (key === 'j' || event.key === 'ArrowDown' || key === 'k' || event.key === 'ArrowUp') {
+    event.preventDefault()
+    const step = key === 'j' || event.key === 'ArrowDown' ? 1 : -1
+    const curIdx = selected.value
+      ? list.findIndex((q) => q.id === selected.value?.qid && q.chapterId === selected.value?.chapterId)
+      : -1
+    const nextIdx = curIdx < 0 ? (step > 0 ? 0 : list.length - 1) : Math.min(Math.max(0, curIdx + step), list.length - 1)
+    const nextQ = list[nextIdx]
+    if (nextQ) {
+      selectQuestion(nextQ)
+      scrollToQuestion(nextQ.chapterId, nextQ.id)
+    }
+    return
+  }
+  if (key === 'r' && selected.value) {
+    const cur = list.find((q) => q.id === selected.value?.qid && q.chapterId === selected.value?.chapterId)
+    if (!cur) return
+    event.preventDefault()
+    void patch(cur, { reviewed: !cur.reviewed })
+  }
+}
+
+onMounted(() => window.addEventListener('keydown', onKeydown))
+onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
+
+void load()
+</script>
+
+<template>
+  <EmptyState v-if="!chapters.length" icon="list-tree" title="本课程暂无已生成的课件" />
+
+  <div v-else class="ex">
+    <div class="ex-list">
+      <div class="toolbar">
+        <div class="toolbar-left">
+          <el-select v-model="scope" size="small" class="scope-select">
+            <el-option v-if="chapters.length > 1" :value="ALL" label="全部章" />
+            <el-option v-for="id in chapters" :key="id" :value="id" :label="id" />
+          </el-select>
+          <div class="seg" role="tablist" aria-label="审核状态筛选">
+            <button type="button" role="tab" :aria-selected="filter === 'all'" :class="{ on: filter === 'all' }" @click="filter = 'all'">全部</button>
+            <button type="button" role="tab" :aria-selected="filter === 'open'" :class="{ on: filter === 'open' }" @click="filter = 'open'">未审核</button>
+            <button type="button" role="tab" :aria-selected="filter === 'reviewed'" :class="{ on: filter === 'reviewed' }" @click="filter = 'reviewed'">已审核</button>
+          </div>
+          <el-select v-model="typeFilter" size="small" class="type-select" aria-label="题型筛选">
+            <el-option value="all" label="全部题型" />
+            <el-option value="single" label="单选题" />
+            <el-option value="multiple" label="多选题" />
+            <el-option value="judge" label="判断题" />
+            <el-option value="blank" label="填空题" />
+            <el-option value="short" label="简答题" />
+          </el-select>
+          <el-select
+            v-model="pointFilter"
+            multiple
+            filterable
+            clearable
+            collapse-tags
+            collapse-tags-tooltip
+            :max-collapse-tags="1"
+            size="small"
+            :disabled="!availablePoints.length"
+            :placeholder="availablePoints.length ? '按知识点筛选' : '暂无知识点'"
+            class="point-select"
+            aria-label="知识点筛选"
+          >
+            <template #prefix>
+              <AppIcon name="funnel" :size="12" class="point-select-icon" />
+            </template>
+            <el-option-group v-for="g in pointFilterGroups" :key="g.label" :label="g.label">
+              <el-option
+                v-for="opt in g.options"
+                :key="`${g.label}/${opt.title}`"
+                :value="opt.title"
+                :label="opt.title"
+                :disabled="opt.count === 0"
+              >
+                <span class="kp-opt">
+                  <span class="kp-opt-title">{{ opt.title }}</span>
+                  <span class="kp-opt-count num" :class="{ zero: opt.count === 0 }">{{ opt.count }} 题</span>
+                </span>
+              </el-option>
+            </el-option-group>
+          </el-select>
+          <span class="toolbar-stat num">
+            <AppIcon name="circle-check" :size="13" class="stat-icon" :class="{ ok: reviewedCount > 0 }" />
+            <span>
+              <template v-if="shown.length !== items.length">筛选 {{ shown.length }} / </template>{{ items.length }} 道 · 已审核 {{ reviewedCount }} 道
+            </span>
+          </span>
+        </div>
+        <div class="toolbar-ops">
+          <el-button size="small" :loading="loading" @click="refresh"><AppIcon name="refresh" :size="13" /> 刷新</el-button>
+          <el-button
+            size="small"
+            :disabled="isFiltered ? !shownUnreviewedCount : (!items.length || reviewedCount === items.length)"
+            :title="isFiltered ? '仅将当前筛选结果中的未审核题标为已审核' : '将本范围全部题标为已审核'"
+            @click="reviewAll"
+          >
+            {{ isFiltered ? `标为已审核（${shownUnreviewedCount}）` : '全部标为已审核' }}
+          </el-button>
+          <el-button
+            v-if="exportChapterId"
+            size="small"
+            :loading="validating"
+            :disabled="!reviewedCount"
+            title="导出前按学习通规则校验已审核习题"
+            @click="runValidate"
+          >
+            <AppIcon name="shield" :size="13" /> 格式校验
+          </el-button>
+          <div v-if="exportChapterId" class="export-actions">
+            <el-tooltip
+              :content="reviewedCount ? '按超星学习通官方 20 列题库模板导出已审核习题' : '请先将至少 1 道习题标为已审核再导出'"
+              placement="top"
+            >
+              <span class="export-tip-wrap">
+                <el-button
+                  size="small"
+                  tag="a"
+                  :href="reviewedCount ? api.exercisesExportUrl(exportChapterId, 'xuexitong', exportScope) : undefined"
+                  :disabled="!reviewedCount"
+                >
+                  <AppIcon name="download" :size="13" /> 导出学习通 Excel
+                </el-button>
+              </span>
+            </el-tooltip>
+            <el-dropdown v-if="reviewedCount" trigger="click" placement="bottom-end">
+              <el-button size="small" title="其他导出格式">
+                其他格式 <AppIcon name="chevron-down" :size="12" class="drop-caret" />
+              </el-button>
+              <template #dropdown>
+                <el-dropdown-menu>
+                  <el-dropdown-item class="export-drop-item">
+                    <a class="drop-link" :href="api.exercisesExportUrl(exportChapterId, 'txt', exportScope)">
+                      智能导入文本 (.txt)
+                    </a>
+                  </el-dropdown-item>
+                  <el-dropdown-item class="export-drop-item">
+                    <a class="drop-link" :href="api.exercisesExportUrl(exportChapterId, 'generic', exportScope)">
+                      通用表格·含页码 (.xlsx)
+                    </a>
+                  </el-dropdown-item>
+                </el-dropdown-menu>
+              </template>
+            </el-dropdown>
+          </div>
+        </div>
+      </div>
+
+      <div v-if="availablePoints.length" class="kp-filter-bar" role="region" aria-label="知识点快捷筛选">
+        <span class="kp-bar-head">
+          <AppIcon name="funnel" :size="12" />
+          <span>知识点</span>
+        </span>
+        <div class="kp-bar-chips" :class="{ expanded: kpBarExpanded }">
+          <button
+            type="button"
+            class="kp-pill"
+            :class="{ on: !pointFilter.length }"
+            @click="pointFilter = []"
+          >
+            <span>全部</span>
+            <em class="num">{{ items.length }}</em>
+          </button>
+          <button
+            v-for="pt in kpBarPoints"
+            :key="pt"
+            type="button"
+            class="kp-pill"
+            :class="{ on: pointFilter.includes(pt) }"
+            :title="pointFilter.includes(pt) ? `点击取消筛选「${pt}」` : `只看「${pt}」（支持多选）`"
+            @click="togglePointFilter(pt)"
+          >
+            <span class="kp-pill-txt">{{ pt }}</span>
+            <em class="num">{{ pointCounts.get(pt) ?? 0 }}</em>
+          </button>
+          <button
+            v-if="availablePoints.length > KP_BAR_COLLAPSE_LIMIT"
+            type="button"
+            class="kp-pill kp-pill--more"
+            @click="kpBarExpanded = !kpBarExpanded"
+          >
+            <span>{{ kpBarExpanded ? '收起' : `展开全部（${availablePoints.length}）` }}</span>
+            <AppIcon :name="kpBarExpanded ? 'chevron-up' : 'chevron-down'" :size="11" />
+          </button>
+        </div>
+        <button v-if="pointFilter.length" type="button" class="kp-bar-clear" @click="pointFilter = []">
+          <AppIcon name="x" :size="11" />
+          <span>清空</span>
+        </button>
+      </div>
+
+      <div v-if="returnToExams" class="from-exams-bar">
+        <div class="from-exams-main">
+          <AppIcon name="sparkles" :size="13" class="from-exams-ico" />
+          <span v-if="recentNewUnreviewedCount > 0">
+            来自试卷补题 · <b class="num">{{ recentNewUnreviewedCount }}</b> 道新题已置顶，审核后可返回试卷继续组卷
+          </span>
+          <span v-else>来自试卷补题 · 本批新题已审核完成，可返回试卷继续组卷</span>
+        </div>
+        <div class="from-exams-ops">
+          <el-button size="small" type="primary" plain @click="backToExams">
+            <AppIcon name="arrow-left" :size="13" /> 返回试卷
+          </el-button>
+          <button type="button" class="from-exams-close" title="关闭提示" @click="returnToExams = false">
+            <AppIcon name="x" :size="12" />
+          </button>
+        </div>
+      </div>
+
+      <div ref="scrollEl" class="scroll">
+        <EmptyState v-if="!loading && !hasNotes" icon="list-tree" title="暂无讲义">
+          <el-button size="small" type="primary" @click="router.push('/courses?tab=overview&focus=generate')">前往生成</el-button>
+        </EmptyState>
+
+        <template v-else>
+          <section v-if="single" class="gen-studio" :class="{ open: genOpen }">
+            <div class="gen-bar">
+              <div class="gen-bar-main">
+                <span class="gen-title-wrap">
+                  <span class="gen-icon" aria-hidden="true"><AppIcon name="sparkles" :size="13" /></span>
+                  <span class="gen-title">生成习题</span>
+                </span>
+                <div v-if="chapterPointOptions.length" class="seg gen-mode-seg" role="tablist" aria-label="出题模式">
+                  <button
+                    type="button"
+                    role="tab"
+                    :aria-selected="genMode === 'chapter'"
+                    :class="{ on: genMode === 'chapter' }"
+                    @click="selectGenMode('chapter')"
+                  >
+                    按整章 / 页码出题
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    :aria-selected="genMode === 'quota'"
+                    :class="{ on: genMode === 'quota' }"
+                    @click="selectGenMode('quota')"
+                  >
+                    <span>按知识点定量出题</span>
+                    <span class="seg-badge num">{{ chapterPointOptions.length }}</span>
+                  </button>
+                </div>
+                <span v-if="!genOpen || !chapterPointOptions.length" class="gen-summary num" :title="genSummary">{{ genSummary }}</span>
+                <button
+                  v-if="!providers.hasOwnKey"
+                  type="button"
+                  class="gen-key-pill"
+                  title="尚未配置 API Key，点击前往设置"
+                  @click="router.push('/settings')"
+                >
+                  <AppIcon name="triangle-alert" :size="12" />
+                  <span>未配 Key</span>
+                </button>
+              </div>
+              <div class="gen-bar-actions">
+                <button
+                  type="button"
+                  class="gen-toggle"
+                  :class="{ on: genOpen }"
+                  :aria-expanded="genOpen"
+                  @click="genOpen = !genOpen"
+                >
+                  <span>配置参数</span>
+                  <AppIcon name="chevron-down" :size="13" class="gen-caret" :class="{ open: genOpen }" />
+                </button>
+                <el-button
+                  v-if="genMode === 'chapter' || !chapterPointOptions.length"
+                  size="small"
+                  type="primary"
+                  class="gen-submit"
+                  :loading="generating"
+                  :disabled="!formTotal"
+                  @click="generate"
+                >
+                  <AppIcon name="wand" :size="13" /> 生成<em class="paid">计费</em>
+                </el-button>
+                <el-button
+                  v-else-if="!genOpen"
+                  size="small"
+                  type="primary"
+                  class="gen-submit"
+                  :loading="generating"
+                  :disabled="quotaTotal <= 0 || quotaTotal > 120"
+                  @click="generateByQuotas"
+                >
+                  <AppIcon name="wand" :size="13" /> 生成 {{ quotaTotal }} 道习题<em class="paid">计费</em>
+                </el-button>
+              </div>
+            </div>
+
+            <Transition name="gen-slide">
+              <div v-show="genOpen" class="gen-drawer">
+                <div v-if="!providers.hasOwnKey" class="setup-nudge">
+                  <AppIcon name="info" :size="14" class="nudge-icon" />
+                  <span>尚未配置 API Key，无法生成习题</span>
+                  <el-button size="small" type="primary" @click="router.push('/settings')">前往设置</el-button>
+                </div>
+
+                <div v-if="genMode === 'chapter' || !chapterPointOptions.length" class="gen">
+                  <div class="gen-fields">
+                    <label class="gen-field">单选题<el-input-number v-model="form.single" :value-on-clear="0" :min="0" :max="30" size="small" controls-position="right" /></label>
+                    <label class="gen-field">多选题<el-input-number v-model="form.multiple" :value-on-clear="0" :min="0" :max="30" size="small" controls-position="right" /></label>
+                    <label class="gen-field">判断题<el-input-number v-model="form.judge" :value-on-clear="0" :min="0" :max="30" size="small" controls-position="right" /></label>
+                    <label class="gen-field">填空题<el-input-number v-model="form.blank" :value-on-clear="0" :min="0" :max="30" size="small" controls-position="right" /></label>
+                    <label class="gen-field">简答题<el-input-number v-model="form.short" :value-on-clear="0" :min="0" :max="20" size="small" controls-position="right" /></label>
+                    <label class="gen-field gen-range">
+                      讲义页码
+                      <el-input-number v-model="form.pageFrom" :value-on-clear="firstPage" :min="firstPage" :max="lastPage" size="small" controls-position="right" />
+                      <span class="muted">至</span>
+                      <el-input-number v-model="form.pageTo" :value-on-clear="lastPage" :min="firstPage" :max="lastPage" size="small" controls-position="right" />
+                    </label>
+                  </div>
+                </div>
+
+                <div v-else class="quota-studio">
+                  <!-- ① 批量快捷配额栏 -->
+                  <div class="qp-batch">
+                    <div class="qp-batch-defaults">
+                      <span class="qp-batch-label">每知识点默认：</span>
+                      <label class="qp-mini-field">
+                        <span>单选</span>
+                        <el-input-number
+                          :model-value="defaultQuota.single"
+                          :min="0"
+                          :max="20"
+                          :step="1"
+                          :precision="0"
+                          :value-on-clear="0"
+                          size="small"
+                          controls-position="right"
+                          @update:model-value="(v: number | null | undefined) => { defaultQuota.single = clampQuota(v) }"
+                        />
+                      </label>
+                      <label class="qp-mini-field">
+                        <span>多选</span>
+                        <el-input-number
+                          :model-value="defaultQuota.multiple"
+                          :min="0"
+                          :max="20"
+                          :step="1"
+                          :precision="0"
+                          :value-on-clear="0"
+                          size="small"
+                          controls-position="right"
+                          @update:model-value="(v: number | null | undefined) => { defaultQuota.multiple = clampQuota(v) }"
+                        />
+                      </label>
+                      <label class="qp-mini-field">
+                        <span>判断</span>
+                        <el-input-number
+                          :model-value="defaultQuota.judge"
+                          :min="0"
+                          :max="20"
+                          :step="1"
+                          :precision="0"
+                          :value-on-clear="0"
+                          size="small"
+                          controls-position="right"
+                          @update:model-value="(v: number | null | undefined) => { defaultQuota.judge = clampQuota(v) }"
+                        />
+                      </label>
+                      <label class="qp-mini-field">
+                        <span>填空</span>
+                        <el-input-number
+                          :model-value="defaultQuota.blank"
+                          :min="0"
+                          :max="20"
+                          :step="1"
+                          :precision="0"
+                          :value-on-clear="0"
+                          size="small"
+                          controls-position="right"
+                          @update:model-value="(v: number | null | undefined) => { defaultQuota.blank = clampQuota(v) }"
+                        />
+                      </label>
+                      <label class="qp-mini-field">
+                        <span>简答</span>
+                        <el-input-number
+                          :model-value="defaultQuota.short"
+                          :min="0"
+                          :max="20"
+                          :step="1"
+                          :precision="0"
+                          :value-on-clear="0"
+                          size="small"
+                          controls-position="right"
+                          @update:model-value="(v: number | null | undefined) => { defaultQuota.short = clampQuota(v) }"
+                        />
+                      </label>
+                    </div>
+                    <div class="qp-batch-ops">
+                      <el-button
+                        size="small"
+                        :disabled="!selectablePointOptions.length || allSelectablePicked"
+                        @click="selectAllQuotaPoints"
+                      >
+                        全选知识点
+                      </el-button>
+                      <el-button
+                        size="small"
+                        type="primary"
+                        plain
+                        :disabled="!selectedQuotaRows.length"
+                        @click="applyDefaultToSelected"
+                      >
+                        应用默认题量到已选
+                      </el-button>
+                      <el-button
+                        v-if="selectedQuotaRows.length > 0"
+                        size="small"
+                        text
+                        type="danger"
+                        @click="clearQuotaPoints"
+                      >
+                        清空已选
+                      </el-button>
+                    </div>
+                  </div>
+
+                  <!-- ② 知识点点选区（芯片网格） -->
+                  <div class="qp-tray-box">
+                    <div v-for="group in chapterPointGroups" :key="group.key" class="qp-sec-group">
+                      <div v-if="group.section && chapterPointGroups.length > 1" class="qp-sec-head">
+                        <span class="qp-sec-name" :title="group.section">{{ group.section }}</span>
+                      </div>
+                      <div class="qp-chips">
+                        <button
+                          v-for="pt in group.points"
+                          :key="pt.key"
+                          type="button"
+                          class="qp-chip"
+                          :class="{ on: isQuotaSelected(pt.key), 'is-disabled': !pt.hasPages }"
+                          :disabled="!pt.hasPages"
+                          :title="chipTooltip(pt)"
+                          @click="toggleQuotaPoint(pt)"
+                        >
+                          <AppIcon v-if="isQuotaSelected(pt.key)" name="check" :size="11" class="qp-chip-check" />
+                          <span class="qp-chip-label" :title="chipTooltip(pt)">{{ pt.label }}</span>
+                          <span v-if="!pt.hasPages" class="qp-chip-empty">(无页码)</span>
+                          <span v-else-if="isQuotaSelected(pt.key)" class="qp-chip-quota num">· {{ pointTotal(pt.key) }}道</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <!-- ③ 已选知识点配额微调表 + 生成提交栏 -->
+                  <div v-if="selectedQuotaRows.length > 0" class="qp-detail">
+                    <div class="qp-detail-head">
+                      <span class="qp-detail-title">已选知识点题量明细</span>
+                      <span class="qp-detail-hint">点击页码可在右侧预览对应讲义</span>
+                    </div>
+                    <div class="qp-rows">
+                      <div v-for="row in selectedQuotaRows" :key="row.key" class="qp-row">
+                        <div class="qp-row-left">
+                          <span class="qp-row-title" :title="`${row.section} · ${row.label}`">{{ row.label }}</span>
+                          <button
+                            v-if="row.pages.length"
+                            type="button"
+                            class="page-link qp-page-btn num"
+                            :class="{
+                              active:
+                                selected?.chapterId === scope &&
+                                selected?.highlight === row.title &&
+                                row.pages.includes(selected.page),
+                            }"
+                            :title="`点击在右侧预览 ${row.section} · 第 ${pageRanges(row.pages)} 页讲义`"
+                            @click="previewQuotaPoint(row)"
+                          >
+                            <AppIcon name="file" :size="11" />
+                            第 {{ pageRanges(row.pages) }} 页
+                          </button>
+                        </div>
+                        <div class="qp-row-right">
+                          <div class="qp-row-inputs">
+                            <label class="qp-cell">
+                              <span>单选</span>
+                              <el-input-number
+                                :model-value="row.single"
+                                :min="0"
+                                :max="20"
+                                :step="1"
+                                :precision="0"
+                                :value-on-clear="0"
+                                size="small"
+                                controls-position="right"
+                                @update:model-value="(v: number | null | undefined) => setPointQuota(row.key, 'single', v)"
+                              />
+                            </label>
+                            <label class="qp-cell">
+                              <span>多选</span>
+                              <el-input-number
+                                :model-value="row.multiple"
+                                :min="0"
+                                :max="20"
+                                :step="1"
+                                :precision="0"
+                                :value-on-clear="0"
+                                size="small"
+                                controls-position="right"
+                                @update:model-value="(v: number | null | undefined) => setPointQuota(row.key, 'multiple', v)"
+                              />
+                            </label>
+                            <label class="qp-cell">
+                              <span>判断</span>
+                              <el-input-number
+                                :model-value="row.judge"
+                                :min="0"
+                                :max="20"
+                                :step="1"
+                                :precision="0"
+                                :value-on-clear="0"
+                                size="small"
+                                controls-position="right"
+                                @update:model-value="(v: number | null | undefined) => setPointQuota(row.key, 'judge', v)"
+                              />
+                            </label>
+                            <label class="qp-cell">
+                              <span>填空</span>
+                              <el-input-number
+                                :model-value="row.blank"
+                                :min="0"
+                                :max="20"
+                                :step="1"
+                                :precision="0"
+                                :value-on-clear="0"
+                                size="small"
+                                controls-position="right"
+                                @update:model-value="(v: number | null | undefined) => setPointQuota(row.key, 'blank', v)"
+                              />
+                            </label>
+                            <label class="qp-cell">
+                              <span>简答</span>
+                              <el-input-number
+                                :model-value="row.short"
+                                :min="0"
+                                :max="20"
+                                :step="1"
+                                :precision="0"
+                                :value-on-clear="0"
+                                size="small"
+                                controls-position="right"
+                                @update:model-value="(v: number | null | undefined) => setPointQuota(row.key, 'short', v)"
+                              />
+                            </label>
+                          </div>
+                          <div class="qp-row-tail">
+                            <span class="qp-subtotal num" :class="{ zero: row.total === 0 }">{{ row.total }} 道</span>
+                            <button
+                              type="button"
+                              class="qp-remove"
+                              :title="`移除「${row.label}」`"
+                              :aria-label="`移除 ${row.label}`"
+                              @click="removeQuotaPoint(row.key)"
+                            >
+                              ×
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="qp-submit-bar">
+                    <div class="qp-submit-info">
+                      <span class="qp-submit-stat num">
+                        已选 <b>{{ selectedQuotaRows.length }}</b> 个知识点 · 合计 <b>{{ quotaTotal }}</b> 道题（{{ formatTypeBrief(quotaSums) }}）
+                      </span>
+                      <span v-if="quotaTotal > 120" class="qp-over-limit">单次最多 120 道，请分批生成</span>
+                    </div>
+                    <el-button
+                      type="primary"
+                      size="small"
+                      class="gen-submit"
+                      :loading="generating"
+                      :disabled="quotaTotal <= 0 || quotaTotal > 120"
+                      @click="generateByQuotas"
+                    >
+                      <AppIcon name="wand" :size="13" /> 生成 {{ quotaTotal }} 道习题<em class="paid">计费</em>
+                    </el-button>
+                  </div>
+                </div>
+              </div>
+            </Transition>
+          </section>
+
+          <div v-if="!shown.length" class="none-wrap">
+            <p class="none muted">{{ items.length ? '无符合条件的习题' : '暂无习题' }}</p>
+            <el-button v-if="items.length && isFiltered" size="small" @click="clearAllFilters">清除筛选</el-button>
+          </div>
+
+          <article
+            v-for="(q, i) in shown"
+            :key="`${q.chapterId}/${q.id}`"
+            :data-qid="`${q.chapterId}/${q.id}`"
+            class="q"
+            :class="{
+              on: selected?.qid === q.id && selected?.chapterId === q.chapterId,
+              reviewed: q.reviewed,
+              unreviewed: !q.reviewed,
+            }"
+            @click="selectQuestion(q)"
+          >
+            <header class="q-head">
+              <span class="q-idx num">{{ i + 1 }}</span>
+              <span class="chip chip--outline">{{ TYPE_LABEL[q.type] }}</span>
+              <span class="chip" :class="q.reviewed ? 'chip--ok' : 'chip--warn'">
+                <AppIcon :name="q.reviewed ? 'circle-check' : 'clock'" :size="11" />
+                {{ q.reviewed ? '已审核' : '未审核' }}
+              </span>
+              <span v-if="isRecentNew(q)" class="chip chip--accent">新生成</span>
+              <span v-if="!single" class="chip">{{ shortCourseName(q.chapterId) }}</span>
+              <button v-if="q.page" type="button" class="page-link num" @click.stop="selectQuestion(q)">
+                <AppIcon name="file" :size="11" />
+                第 {{ q.page }} 页
+              </button>
+              <span class="spacer" />
+              <div class="q-ops">
+                <el-button
+                  size="small"
+                  text
+                  type="primary"
+                  title="快捷键 R 切换审核状态；J / K 切换上一题、下一题"
+                  @click.stop="patch(q, { reviewed: !q.reviewed })"
+                >
+                  {{ q.reviewed ? '取消审核' : '标为已审核' }}
+                </el-button>
+                <el-button size="small" text @click.stop="edit(q)">编辑</el-button>
+                <el-button size="small" text type="danger" @click.stop="remove(q)">删除</el-button>
+              </div>
+            </header>
+            <p class="stem">{{ q.question }}</p>
+            <div v-if="q.type === 'blank'" class="ans-box">
+              <span class="ans-tag">参考答案</span>
+              <div class="ans-blanks">
+                <span v-for="(ans, ai) in answerBlanks(q)" :key="ai" class="ans-blank-chip">
+                  <em class="num">{{ ai + 1 }}</em>
+                  <span>{{ ans }}</span>
+                </span>
+              </div>
+            </div>
+            <div v-else-if="q.type === 'short'" class="ans-box ans-box--short">
+              <span class="ans-tag">参考答案</span>
+              <div class="ans-text">{{ answerShort(q) }}</div>
+            </div>
+            <ul v-else class="opts">
+              <li v-for="(text, key) in q.options" :key="key" :class="{ right: isCorrect(q, String(key)) }">
+                <b class="opt-key">{{ String(key).toUpperCase() }}</b>
+                <span class="opt-text">{{ text }}</span>
+                <AppIcon v-if="isCorrect(q, String(key))" name="check" :size="13" class="opt-check" />
+              </li>
+            </ul>
+            <div v-if="q.explanation" class="exp">
+              <span class="exp-tag">解析</span>
+              <span class="exp-body">{{ q.explanation }}</span>
+            </div>
+            <div v-if="q.graph_points?.length" class="points">
+              <span
+                v-for="p in q.graph_points"
+                :key="p.title"
+                class="point-pill"
+                :class="{
+                  on: selected?.qid === q.id && selected?.highlight === p.title,
+                  filtered: pointFilter.includes(p.title),
+                }"
+              >
+                <button
+                  type="button"
+                  class="point-main"
+                  :title="p.pages.length ? `点击在右侧定位「${p.title}」（第 ${pageRanges(p.pages)} 页）` : `点击在右侧定位「${p.title}」`"
+                  @click.stop="selectGraphPoint(q, p)"
+                >
+                  <AppIcon name="network" :size="11" />
+                  <span>{{ p.title }}</span>
+                </button>
+                <button
+                  type="button"
+                  class="point-filter-btn"
+                  :title="pointFilter.length === 1 && pointFilter[0] === p.title ? '取消只看此知识点' : `只看「${p.title}」的题目`"
+                  :aria-label="`只看 ${p.title} 的题目`"
+                  @click.stop="filterOnlyPoint(p.title)"
+                >
+                  <AppIcon name="funnel" :size="10" />
+                </button>
+              </span>
+            </div>
+            <div v-else-if="q.knowledge_points.length" class="points">
+              <span
+                v-for="p in q.knowledge_points"
+                :key="p"
+                class="point-pill"
+                :class="{
+                  on: selected?.qid === q.id && selected?.highlight === p,
+                  filtered: pointFilter.includes(p),
+                }"
+              >
+                <button
+                  type="button"
+                  class="point-main"
+                  :title="`点击在右侧定位「${p}」`"
+                  @click.stop="selectPoint(q, p)"
+                >
+                  <AppIcon name="network" :size="11" />
+                  <span>{{ p }}</span>
+                </button>
+                <button
+                  type="button"
+                  class="point-filter-btn"
+                  :title="pointFilter.length === 1 && pointFilter[0] === p ? '取消只看此知识点' : `只看「${p}」的题目`"
+                  :aria-label="`只看 ${p} 的题目`"
+                  @click.stop="filterOnlyPoint(p)"
+                >
+                  <AppIcon name="funnel" :size="10" />
+                </button>
+              </span>
+            </div>
+          </article>
+        </template>
+      </div>
+    </div>
+
+    <aside class="ex-side">
+      <div v-if="selected" class="side-frame">
+        <PagePreview
+          :chapter-id="selected.chapterId"
+          :page="selected.page"
+          :pages="pagesOf(selected.chapterId)"
+          :highlight="selected.highlight"
+          @update:page="setPreviewPage"
+        />
+      </div>
+      <div v-else class="side-empty">
+        <EmptyState icon="file" title="暂无习题" hint="生成或选择左侧习题后，在此并排预览讲义页码" />
+      </div>
+    </aside>
+
+    <el-dialog
+      :model-value="!!editing"
+      title="编辑习题"
+      width="640px"
+      append-to-body
+      @update:model-value="(open: boolean) => { if (!open) editing = null }"
+    >
+      <el-form v-if="editing" label-width="72px" class="edit">
+        <el-form-item label="题干">
+          <el-input v-model="draft.question" type="textarea" :autosize="{ minRows: 2, maxRows: 5 }" />
+        </el-form-item>
+        <template v-if="editing.type === 'single' || editing.type === 'multiple'">
+          <el-form-item v-for="key in ['a', 'b', 'c', 'd']" :key="key" :label="`选项 ${key.toUpperCase()}`">
+            <el-input v-model="draft.options[key]" />
+          </el-form-item>
+        </template>
+        <el-form-item :label="editing.type === 'short' ? '参考答案' : '正确答案'">
+          <el-checkbox-group v-if="editing.type === 'multiple'" v-model="draft.multiple">
+            <el-checkbox v-for="key in ['a', 'b', 'c', 'd']" :key="key" :value="key">{{ key.toUpperCase() }}</el-checkbox>
+          </el-checkbox-group>
+          <el-input
+            v-else-if="editing.type === 'blank'"
+            v-model="draft.blankText"
+            type="textarea"
+            :autosize="{ minRows: 2, maxRows: 4 }"
+            placeholder="多个空按顺序用中文分号「；」或换行分隔"
+          />
+          <el-input
+            v-else-if="editing.type === 'short'"
+            v-model="draft.shortText"
+            type="textarea"
+            :autosize="{ minRows: 3, maxRows: 8 }"
+            placeholder="输入参考答案与评分要点"
+          />
+          <el-radio-group v-else v-model="draft.single">
+            <el-radio v-for="(text, key) in editing.type === 'judge' ? editing.options : draft.options" :key="key" :value="String(key)">
+              {{ editing.type === 'judge' ? text : String(key).toUpperCase() }}
+            </el-radio>
+          </el-radio-group>
+        </el-form-item>
+        <el-form-item label="解析">
+          <el-input v-model="draft.explanation" type="textarea" :autosize="{ minRows: 2, maxRows: 6 }" />
+        </el-form-item>
+        <el-form-item label="知识点">
+          <el-select
+            v-if="editCatalog.length"
+            v-model="draft.pointList"
+            multiple
+            :multiple-limit="3"
+            filterable
+            placeholder="最多 3 个"
+            style="width: 100%"
+          >
+            <el-option-group v-for="g in editCatalog" :key="g.section" :label="g.section">
+              <el-option v-for="t in g.titles" :key="`${g.section}/${t}`" :label="t" :value="t" />
+            </el-option-group>
+          </el-select>
+          <el-input v-else v-model="draft.points" placeholder="以顿号分隔" />
+        </el-form-item>
+        <el-form-item label="讲义页码">
+          <el-input-number v-model="draft.page" :value-on-clear="0" :min="0" :max="editLastPage" size="small" controls-position="right" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="editing = null">取消</el-button>
+        <el-button type="primary" :loading="saving" @click="saveEdit">保存</el-button>
+      </template>
+    </el-dialog>
+  </div>
+</template>
+
+<style scoped>
+.ex {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) clamp(310px, 34%, 416px);
+  gap: var(--sp-4);
+  height: 100%;
+  min-height: 0;
+  padding: var(--sp-4) var(--sp-5);
+}
+
+.ex-list {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.toolbar {
+  flex: 0 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 8px 12px;
+  margin-bottom: var(--sp-3);
+  border: 1px solid var(--border);
+  border-radius: var(--r-card);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-1);
+}
+
+.toolbar-left {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  min-width: 0;
+}
+
+.scope-select {
+  flex: 0 1 200px;
+  min-width: 148px;
+  max-width: 100%;
+}
+
+.type-select {
+  flex: 0 0 96px;
+  width: 96px;
+}
+
+.point-select {
+  flex: 0 1 210px;
+  min-width: 156px;
+  max-width: 100%;
+}
+
+.point-select-icon {
+  color: var(--text-3);
+}
+
+:global(.kp-opt) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+}
+
+:global(.kp-opt-title) {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+:global(.kp-opt-count) {
+  flex: 0 0 auto;
+  padding: 0 6px;
+  border-radius: var(--r-pill);
+  background: var(--bg-subtle);
+  color: var(--text-2);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 17px;
+}
+
+:global(.kp-opt-count.zero) {
+  background: transparent;
+  color: var(--text-3);
+  font-weight: 400;
+}
+
+.kp-filter-bar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 7px 11px;
+  margin-bottom: var(--sp-3);
+  border: 1px solid var(--border);
+  border-radius: var(--r-card);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-1);
+}
+
+.kp-bar-head {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding-top: 3px;
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.kp-bar-chips {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 6px;
+}
+
+.kp-bar-chips.expanded {
+  max-height: 124px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.kp-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 220px;
+  padding: 2px 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-pill);
+  background: var(--bg-elevated);
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  line-height: 18px;
+  cursor: pointer;
+  transition: border-color var(--dur-fast), background-color var(--dur-fast), color var(--dur-fast);
+}
+
+.kp-pill:hover {
+  border-color: var(--accent);
+  background: var(--bg-surface);
+  color: var(--accent);
+}
+
+.kp-pill.on {
+  border-color: var(--accent);
+  background: var(--accent-weak);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.kp-pill-txt {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.kp-pill em {
+  flex: 0 0 auto;
+  padding: 0 5px;
+  border-radius: var(--r-pill);
+  background: color-mix(in srgb, var(--border) 60%, transparent);
+  color: var(--text-3);
+  font-size: 11px;
+  font-style: normal;
+  font-weight: 600;
+  line-height: 15px;
+}
+
+.kp-pill.on em {
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  color: var(--accent);
+}
+
+.kp-pill--more {
+  border-style: dashed;
+  background: transparent;
+  color: var(--text-3);
+}
+
+.kp-bar-clear {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 8px;
+  border: 1px solid transparent;
+  border-radius: var(--r-pill);
+  background: transparent;
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+  line-height: 18px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color var(--dur-fast), background-color var(--dur-fast), border-color var(--dur-fast);
+}
+
+.kp-bar-clear:hover {
+  border-color: var(--border);
+  background: var(--bg-app);
+  color: var(--text-1);
+}
+
+.from-exams-bar {
+  flex: 0 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 7px 12px;
+  margin-bottom: var(--sp-3);
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--border));
+  border-radius: var(--r-card);
+  background: color-mix(in srgb, var(--accent-weak) 55%, var(--bg-surface));
+  font-size: var(--fs-sm);
+  color: var(--text-1);
+}
+
+.from-exams-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.from-exams-ico {
+  flex: 0 0 auto;
+  color: var(--accent);
+}
+
+.from-exams-ops {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.from-exams-close {
+  width: 24px;
+  height: 24px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-btn);
+  background: transparent;
+  color: var(--text-3);
+  cursor: pointer;
+}
+
+.from-exams-close:hover {
+  background: var(--bg-subtle);
+  color: var(--text-1);
+}
+
+.export-tip-wrap {
+  display: inline-flex;
+}
+
+.seg {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-btn);
+  background: var(--bg-app);
+}
+
+.seg button {
+  padding: 3px 11px;
+  border: 0;
+  border-radius: var(--r-chip);
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  line-height: 20px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color var(--dur-fast), color var(--dur-fast), box-shadow var(--dur-fast);
+}
+
+.seg button:hover {
+  color: var(--text-1);
+}
+
+.seg button.on {
+  background: var(--bg-surface);
+  color: var(--accent);
+  font-weight: 600;
+  box-shadow: var(--shadow-1);
+}
+
+.toolbar-stat {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-pill);
+  background: var(--bg-app);
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.stat-icon {
+  color: var(--text-3);
+}
+
+.stat-icon.ok {
+  color: var(--ok);
+}
+
+.toolbar-ops {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  margin-left: auto;
+}
+
+.toolbar-ops .el-button + .el-button {
+  margin-left: 0;
+}
+
+.export-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+}
+
+.drop-caret {
+  margin-left: 4px;
+}
+
+:global(.el-dropdown-menu__item.export-drop-item) {
+  padding: 0;
+}
+
+:global(.el-dropdown-menu__item.export-drop-item .drop-link) {
+  display: block;
+  width: 100%;
+  padding: 6px 14px;
+  color: inherit;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+  padding-right: 4px;
+}
+
+.ex-side {
+  min-width: 0;
+  min-height: 0;
+}
+
+.side-frame {
+  height: 100%;
+  min-height: 0;
+  border-radius: var(--r-card);
+  box-shadow: var(--shadow-1);
+}
+
+.side-empty {
+  height: 100%;
+  border: 1px dashed var(--border);
+  border-radius: var(--r-card);
+  background: var(--bg-surface);
+  color: var(--text-3);
+}
+
+.muted {
+  color: var(--text-3);
+  font-size: var(--fs-sm);
+}
+
+/* ------------------------------------------------------------ 折叠式 Studio 生成条 */
+
+.gen-studio {
+  flex: 0 0 auto;
+  border: 1px solid var(--border);
+  border-radius: var(--r-card);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-1);
+  transition: border-color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease);
+}
+
+.gen-studio.open {
+  border-color: color-mix(in srgb, var(--accent) 34%, var(--border));
+  box-shadow: var(--shadow-2);
+}
+
+.gen-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 8px 12px;
+}
+
+.gen-bar-main {
+  flex: 1 1 240px;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+}
+
+.gen-title-wrap {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.gen-icon {
+  width: 24px;
+  height: 24px;
+  display: grid;
+  place-items: center;
+  border-radius: var(--r-chip);
+  background: var(--accent-weak);
+  color: var(--accent);
+}
+
+.gen-title {
+  color: var(--text-1);
+  font-size: var(--fs-md);
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.gen-summary {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+  padding: 2px 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-pill);
+  background: var(--bg-app);
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  line-height: 18px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gen-key-pill {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border: 1px solid color-mix(in srgb, var(--warn) 34%, transparent);
+  border-radius: var(--r-pill);
+  background: var(--warn-weak);
+  color: var(--warn);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  line-height: 18px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color var(--dur-fast), filter var(--dur-fast);
+}
+
+.gen-key-pill:hover {
+  border-color: var(--warn);
+}
+
+.gen-bar-actions {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.gen-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: var(--h-ctl-sm);
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-btn);
+  background: var(--bg-elevated);
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color var(--dur-fast), background-color var(--dur-fast), color var(--dur-fast);
+}
+
+.gen-toggle:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-subtle);
+  color: var(--text-1);
+}
+
+.gen-toggle.on {
+  border-color: color-mix(in srgb, var(--accent) 42%, transparent);
+  background: var(--accent-weak);
+  color: var(--accent);
+}
+
+.gen-caret {
+  transition: transform var(--dur) var(--ease);
+}
+
+.gen-caret.open {
+  transform: rotate(180deg);
+}
+
+.gen-drawer {
+  padding: 12px 14px 14px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-elevated);
+  border-radius: 0 0 var(--r-card) var(--r-card);
+}
+
+.gen-slide-enter-active,
+.gen-slide-leave-active {
+  transition: opacity var(--dur) var(--ease), transform var(--dur) var(--ease);
+}
+
+.gen-slide-enter-from,
+.gen-slide-leave-to {
+  opacity: 0;
+  transform: translateY(-4px);
+}
+
+.setup-nudge {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: var(--sp-3);
+  padding: 8px 12px;
+  border: 1px solid color-mix(in srgb, var(--warn) 32%, transparent);
+  border-radius: var(--r-btn);
+  background: var(--warn-weak);
+  color: var(--text-1);
+  font-size: var(--fs-sm);
+}
+
+.nudge-icon {
+  flex: 0 0 auto;
+  color: var(--warn);
+}
+
+.setup-nudge span {
+  flex: 1;
+  min-width: 0;
+}
+
+.gen {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2) var(--sp-3);
+}
+
+.gen-fields {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  min-width: 0;
+}
+
+.gen-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.gen-range {
+  flex-wrap: wrap;
+}
+
+.gen :deep(.el-input-number) {
+  width: 82px;
+}
+
+.gen-submit {
+  flex: 0 0 auto;
+}
+
+.gen-studio :deep(.el-button--primary.is-disabled),
+.gen-studio :deep(.el-button--primary.is-disabled:hover) {
+  background: var(--bg-subtle);
+  border-color: var(--border);
+  color: var(--text-3);
+}
+
+.gen-studio :deep(.el-button--primary.is-disabled) .paid {
+  background: var(--bg-sunken);
+  color: var(--text-3);
+}
+
+.gen-mode-seg {
+  max-width: 100%;
+  flex-wrap: wrap;
+}
+
+.gen-mode-seg button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.seg-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: var(--r-pill);
+  background: var(--bg-subtle);
+  color: var(--text-2);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 16px;
+}
+
+.gen-mode-seg button.on .seg-badge {
+  background: var(--accent-weak);
+  color: var(--accent);
+}
+
+/* ------------------------------------------------------------ 按知识点定量出题 */
+
+.quota-studio {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.qp-batch {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-btn);
+  background: var(--bg-surface);
+}
+
+.qp-batch-defaults {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  min-width: 0;
+}
+
+.qp-batch-label {
+  color: var(--text-1);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.qp-mini-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.qp-mini-field :deep(.el-input-number) {
+  width: 68px;
+}
+
+.qp-dot {
+  color: var(--text-3);
+  user-select: none;
+}
+
+.qp-batch-ops {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.qp-batch-ops :deep(.el-button + .el-button) {
+  margin-left: 0;
+}
+
+.qp-tray-box {
+  max-height: 184px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-btn);
+  background: var(--bg-surface);
+}
+
+.qp-sec-group {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.qp-sec-group + .qp-sec-group {
+  padding-top: 7px;
+  border-top: 1px dashed var(--border);
+}
+
+.qp-sec-head {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.qp-sec-name {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-3);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 16px;
+}
+
+.qp-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.qp-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  min-width: 0;
+  padding: 3px 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-pill);
+  background: var(--bg-elevated);
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  line-height: 18px;
+  cursor: pointer;
+  transition: border-color var(--dur-fast), background-color var(--dur-fast), color var(--dur-fast);
+}
+
+.qp-chip:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--bg-surface);
+  color: var(--accent);
+}
+
+.qp-chip.on {
+  border-color: var(--accent);
+  background: var(--accent-weak);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.qp-chip.is-disabled {
+  border-style: dashed;
+  background: var(--bg-app);
+  color: var(--text-3);
+  cursor: not-allowed;
+}
+
+.qp-chip-check {
+  flex: 0 0 auto;
+}
+
+.qp-chip-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.qp-chip-empty {
+  flex: 0 0 auto;
+  color: var(--text-3);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.qp-chip-quota {
+  flex: 0 0 auto;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.qp-detail {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border);
+  border-radius: var(--r-btn);
+  background: var(--bg-surface);
+  overflow: hidden;
+}
+
+.qp-detail-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 10px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-app);
+}
+
+.qp-detail-title {
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+}
+
+.qp-detail-hint {
+  color: var(--text-3);
+  font-size: 11px;
+}
+
+.qp-rows {
+  max-height: 260px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+}
+
+.qp-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  padding: 7px 10px;
+  min-width: 0;
+  transition: background-color var(--dur-fast);
+}
+
+.qp-row + .qp-row {
+  border-top: 1px solid var(--border);
+}
+
+.qp-row:hover {
+  background: color-mix(in srgb, var(--bg-subtle) 50%, transparent);
+}
+
+.qp-row-left {
+  flex: 1 1 150px;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 8px;
+}
+
+.qp-row-title {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-1);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+}
+
+.qp-page-btn {
+  flex: 0 0 auto;
+  padding: 1px 7px;
+  line-height: 16px;
+}
+
+.qp-page-btn.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.qp-row-right {
+  flex: 0 1 auto;
+  max-width: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  margin-left: auto;
+}
+
+.qp-row-inputs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+}
+
+.qp-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  white-space: nowrap;
+}
+
+.qp-cell :deep(.el-input-number) {
+  width: 64px;
+}
+
+.qp-cell :deep(.el-input-number--small .el-input__wrapper) {
+  padding-left: 6px;
+  padding-right: 24px;
+}
+
+.qp-row-tail {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.qp-subtotal {
+  min-width: 38px;
+  text-align: right;
+  color: var(--accent);
+  font-size: var(--fs-xs);
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.qp-subtotal.zero {
+  color: var(--text-3);
+  font-weight: 500;
+}
+
+.qp-remove {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid transparent;
+  border-radius: var(--r-chip);
+  background: transparent;
+  color: var(--text-3);
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  transition: background-color var(--dur-fast), color var(--dur-fast), border-color var(--dur-fast);
+}
+
+.qp-remove:hover {
+  border-color: color-mix(in srgb, var(--danger) 28%, transparent);
+  background: var(--danger-weak);
+  color: var(--danger);
+}
+
+.qp-submit-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding-top: 2px;
+}
+
+.qp-submit-info {
+  flex: 1 1 220px;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+}
+
+.qp-submit-stat {
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+}
+
+.qp-submit-stat b {
+  color: var(--text-1);
+  font-weight: 700;
+}
+
+.qp-over-limit {
+  color: var(--danger);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.paid {
+  margin-left: 6px;
+  padding: 0 5px;
+  border-radius: var(--r-xs);
+  background: rgb(0 0 0 / 22%);
+  font-size: 10px;
+  font-style: normal;
+  line-height: 15px;
+}
+
+.none-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: var(--sp-5) 0;
+}
+
+.none {
+  margin: 0;
+  text-align: center;
+}
+
+/* ------------------------------------------------------------ 习题卡片 */
+
+.q {
+  padding: 14px 16px 14px 18px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-card);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-1);
+  cursor: pointer;
+  transition: border-color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease), background-color var(--dur-fast) var(--ease);
+}
+
+.q.unreviewed {
+  box-shadow: inset 3.5px 0 0 var(--warn-fill), var(--shadow-1);
+}
+
+.q.reviewed {
+  box-shadow: inset 3.5px 0 0 var(--ok-fill), var(--shadow-1);
+}
+
+.q:hover {
+  border-color: var(--border-strong);
+}
+
+.q.unreviewed:hover {
+  box-shadow: inset 3.5px 0 0 var(--warn-fill), var(--shadow-2);
+}
+
+.q.reviewed:hover {
+  box-shadow: inset 3.5px 0 0 var(--ok-fill), var(--shadow-2);
+}
+
+.q.on {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 4%, var(--bg-surface));
+  box-shadow: inset 3.5px 0 0 var(--accent-fill), 0 0 0 1px color-mix(in srgb, var(--accent) 20%, transparent), var(--shadow-2);
+}
+
+.q-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+}
+
+.q-idx {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  height: 22px;
+  padding: 0 6px;
+  border-radius: var(--r-chip);
+  background: var(--bg-subtle);
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  font-weight: 700;
+}
+
+.q.on .q-idx {
+  background: var(--accent-fill);
+  color: var(--text-inverse);
+}
+
+.q-ops {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+}
+
+.q-ops .el-button + .el-button {
+  margin-left: 0;
+}
+
+.page-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 9px;
+  border: 1px solid color-mix(in srgb, var(--accent) 24%, transparent);
+  border-radius: var(--r-pill);
+  background: var(--accent-weak);
+  color: var(--accent);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  line-height: 18px;
+  cursor: pointer;
+  transition: background-color var(--dur-fast), border-color var(--dur-fast);
+}
+
+.page-link:hover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.stem {
+  margin: 10px 0 12px;
+  color: var(--text-1);
+  font-size: var(--fs-emph);
+  font-weight: 600;
+  line-height: 1.65;
+  letter-spacing: -0.005em;
+  overflow-wrap: anywhere;
+}
+
+.opts {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.opts li {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 9px 11px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-btn);
+  background: var(--bg-elevated);
+  color: var(--text-2);
+  font-size: var(--fs-md);
+  line-height: 1.5;
+  transition: border-color var(--dur-fast), background-color var(--dur-fast);
+}
+
+.opt-key {
+  flex: 0 0 auto;
+  width: 22px;
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--border);
+  border-radius: var(--r-pill);
+  background: var(--bg-surface);
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  font-weight: 700;
+  margin-top: 1px;
+}
+
+.opt-text {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.opt-check {
+  flex: 0 0 auto;
+  margin-top: 4px;
+  color: var(--ok);
+}
+
+.opts li.right {
+  border-color: color-mix(in srgb, var(--ok) 38%, transparent);
+  background: var(--ok-weak);
+  color: var(--ok);
+  font-weight: 500;
+}
+
+.opts li.right .opt-key {
+  border-color: color-mix(in srgb, var(--ok) 36%, transparent);
+  background: color-mix(in srgb, var(--ok) 18%, transparent);
+  color: var(--ok);
+}
+
+.ans-box {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 9px 12px;
+  border: 1px solid color-mix(in srgb, var(--ok) 34%, transparent);
+  border-radius: var(--r-btn);
+  background: var(--ok-weak);
+  color: var(--text-1);
+  font-size: var(--fs-sm);
+  line-height: 1.65;
+}
+
+.ans-tag {
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  border-radius: var(--r-xs);
+  background: color-mix(in srgb, var(--ok) 18%, transparent);
+  color: var(--ok);
+  font-size: var(--fs-xs);
+  font-weight: 700;
+  line-height: 18px;
+  margin-top: 1px;
+}
+
+.ans-blanks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+}
+
+.ans-blank-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 9px 1px 4px;
+  border: 1px solid color-mix(in srgb, var(--ok) 32%, transparent);
+  border-radius: var(--r-pill);
+  background: var(--bg-surface);
+  color: var(--text-1);
+  font-weight: 500;
+}
+
+.ans-blank-chip em {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 4px;
+  border-radius: var(--r-pill);
+  background: color-mix(in srgb, var(--ok) 18%, transparent);
+  color: var(--ok);
+  font-size: 11px;
+  font-style: normal;
+  font-weight: 700;
+}
+
+.ans-text {
+  flex: 1;
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+:global(.ex-validate-alert .el-message-box__message) {
+  white-space: pre-line;
+  max-height: 360px;
+  overflow-y: auto;
+}
+
+.exp {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  margin: 12px 0 0;
+  padding: 9px 12px;
+  border: 1px solid var(--border);
+  border-left: 3px solid color-mix(in srgb, var(--accent) 52%, var(--border));
+  border-radius: var(--r-btn);
+  background: var(--bg-app);
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  line-height: 1.65;
+}
+
+.exp-tag {
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  border-radius: var(--r-xs);
+  background: var(--accent-weak);
+  color: var(--accent);
+  font-size: var(--fs-xs);
+  font-weight: 700;
+  line-height: 18px;
+  margin-top: 1px;
+}
+
+.exp-body {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.points {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 10px;
+  padding-top: 9px;
+  border-top: 1px dashed var(--border);
+}
+
+.point-pill {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  border: 1px solid var(--border);
+  border-radius: var(--r-pill);
+  background: var(--bg-elevated);
+  color: var(--text-2);
+  overflow: hidden;
+  transition: border-color var(--dur-fast), background-color var(--dur-fast), color var(--dur-fast);
+}
+
+.point-pill:hover {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+  background: var(--bg-surface);
+}
+
+.point-pill.on,
+.point-pill.filtered {
+  border-color: var(--accent);
+  background: var(--accent-weak);
+  color: var(--accent);
+}
+
+.point-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  padding: 2px 7px 2px 9px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  line-height: 18px;
+  cursor: pointer;
+}
+
+.point-main:hover {
+  color: var(--accent);
+}
+
+.point-filter-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-left: 1px solid color-mix(in srgb, var(--border) 80%, transparent);
+  background: transparent;
+  color: var(--text-3);
+  cursor: pointer;
+  transition: background-color var(--dur-fast), color var(--dur-fast);
+}
+
+.point-filter-btn:hover {
+  background: var(--accent-weak);
+  color: var(--accent);
+}
+
+.point-pill.filtered .point-filter-btn {
+  border-left-color: color-mix(in srgb, var(--accent) 30%, transparent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent);
+}
+
+.edit {
+  padding: var(--sp-4) var(--sp-5) 0;
+}
+
+@media (max-width: 1100px) {
+  .ex {
+    grid-template-columns: minmax(0, 1fr);
+    height: auto;
+  }
+
+  .scroll {
+    overflow: visible;
+  }
+
+  .ex-side {
+    height: 560px;
+  }
+}
+
+@media (max-width: 720px) {
+  .opts {
+    grid-template-columns: 1fr;
+  }
+}
+</style>

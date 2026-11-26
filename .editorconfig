@@ -1,0 +1,30 @@
+root = true
+
+# 默认：UTF-8 + LF + 4 空格 + 去尾空格
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+trim_trailing_whitespace = true
+indent_style = space
+indent_size = 4
+
+# Python
+[*.py]
+max_line_length = 100
+
+# 前端与配置
+[*.{js,ts,jsx,tsx,vue,json,yml,yaml,css,scss,html}]
+indent_size = 2
+
+# Rust
+[*.rs]
+indent_size = 4
+
+# Markdown：保留行尾空格（两个空格 = 换行）
+[*.md]
+trim_trailing_whitespace = false
+
+# Windows 脚本
+[*.{bat,cmd,ps1}]
+end_of_line = crlf

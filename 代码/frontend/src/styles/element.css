@@ -1,0 +1,310 @@
+/* ============================================================================
+ * Element Plus 变量覆写 —— 将组件库统一映射到 Lectio 设计 token
+ * ==========================================================================*/
+
+:root {
+  --el-color-primary: var(--accent);
+  --el-color-primary-light-3: color-mix(in srgb, var(--accent) 70%, #fff);
+  --el-color-primary-light-5: color-mix(in srgb, var(--accent) 50%, #fff);
+  --el-color-primary-light-7: color-mix(in srgb, var(--accent) 30%, #fff);
+  --el-color-primary-light-8: color-mix(in srgb, var(--accent) 20%, #fff);
+  --el-color-primary-light-9: color-mix(in srgb, var(--accent) 10%, #fff);
+  --el-color-primary-dark-2: color-mix(in srgb, var(--accent) 82%, #000);
+
+  --el-color-success: var(--ok-fill);
+  --el-color-warning: var(--warn-fill);
+  --el-color-danger: var(--danger-fill);
+  --el-color-error: var(--danger-fill);
+  --el-color-info: var(--muted);
+
+  --el-bg-color: var(--bg-surface);
+  --el-bg-color-page: var(--bg-app);
+  --el-bg-color-overlay: var(--bg-elevated);
+
+  --el-text-color-primary: var(--text-1);
+  --el-text-color-regular: var(--text-2);
+  --el-text-color-secondary: var(--text-3);
+  --el-text-color-placeholder: var(--text-3);
+  --el-text-color-disabled: var(--text-3);
+
+  --el-border-color: var(--border);
+  --el-border-color-light: var(--border);
+  --el-border-color-lighter: var(--border);
+  --el-border-color-extra-light: var(--border);
+  --el-border-color-hover: var(--border-strong);
+
+  --el-fill-color: var(--bg-subtle);
+  --el-fill-color-light: var(--bg-subtle);
+  --el-fill-color-lighter: var(--bg-subtle);
+  --el-fill-color-blank: var(--bg-surface);
+
+  --el-border-radius-base: var(--r-input);
+  --el-border-radius-small: 6px;
+  --el-border-radius-round: var(--r-chip);
+
+  --el-font-size-base: var(--fs-base);
+  --el-font-size-small: var(--fs-sm);
+  --el-font-size-extra-small: var(--fs-sm);
+
+  --el-box-shadow-light: var(--shadow-1);
+  --el-box-shadow: var(--shadow-2);
+
+  --el-component-size: var(--h-ctl);
+  --el-component-size-small: var(--h-ctl-sm);
+  --el-component-size-large: var(--h-ctl-lg);
+}
+
+html.dark {
+  --el-color-primary: var(--accent);
+  --el-color-primary-light-3: color-mix(in srgb, var(--accent) 60%, var(--bg-surface));
+  --el-color-primary-light-5: color-mix(in srgb, var(--accent) 45%, var(--bg-surface));
+  --el-color-primary-light-7: color-mix(in srgb, var(--accent) 30%, var(--bg-surface));
+  --el-color-primary-light-8: color-mix(in srgb, var(--accent) 20%, var(--bg-surface));
+  --el-color-primary-light-9: color-mix(in srgb, var(--accent) 12%, var(--bg-surface));
+  --el-color-primary-dark-2: color-mix(in srgb, var(--accent) 85%, #fff);
+  --el-bg-color: var(--bg-surface);
+  --el-bg-color-page: var(--bg-app);
+  --el-bg-color-overlay: var(--bg-elevated);
+
+  --el-text-color-primary: var(--text-1);
+  --el-text-color-regular: var(--text-2);
+  --el-text-color-secondary: var(--text-3);
+  --el-text-color-placeholder: var(--text-3);
+
+  --el-border-color: var(--border);
+  --el-border-color-light: var(--border);
+  --el-border-color-lighter: var(--border);
+  --el-border-color-extra-light: var(--border);
+  --el-border-color-hover: var(--border-strong);
+
+  --el-fill-color: var(--bg-subtle);
+  --el-fill-color-light: var(--bg-subtle);
+  --el-fill-color-lighter: var(--bg-subtle);
+  --el-fill-color-blank: var(--bg-surface);
+}
+
+/* ------------------------------------------------------------ 组件精修 */
+
+.el-button {
+  font-weight: 600;
+  border-radius: var(--r-btn);
+  transition: background-color var(--dur-fast), border-color var(--dur-fast), color var(--dur-fast), box-shadow var(--dur-fast);
+}
+
+.el-button > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.el-button--default:not(.is-text):not(.is-link) {
+  background: var(--bg-surface);
+  border-color: var(--border);
+  color: var(--text-1);
+}
+
+.el-button--default:not(.is-text):not(.is-link):hover {
+  background: var(--bg-subtle);
+  border-color: var(--border-strong);
+  color: var(--text-1);
+}
+
+.el-button--primary {
+  --el-button-bg-color: var(--accent-fill);
+  --el-button-border-color: var(--accent-fill);
+  --el-button-hover-bg-color: color-mix(in srgb, var(--accent-fill) 86%, #000);
+  --el-button-hover-border-color: color-mix(in srgb, var(--accent-fill) 86%, #000);
+  --el-button-active-bg-color: color-mix(in srgb, var(--accent-fill) 76%, #000);
+  --el-button-active-border-color: color-mix(in srgb, var(--accent-fill) 76%, #000);
+  --el-button-text-color: #fff;
+  --el-button-hover-text-color: #fff;
+  --el-button-active-text-color: #fff;
+}
+
+.el-button--primary.is-text,
+.el-button--primary.is-link,
+.el-button--primary.is-plain {
+  --el-button-text-color: var(--accent);
+  --el-button-hover-text-color: var(--accent-hover);
+  --el-button-active-text-color: var(--accent-hover);
+}
+
+.el-button--primary.is-plain {
+  --el-button-bg-color: var(--accent-weak);
+  --el-button-border-color: color-mix(in srgb, var(--accent) 22%, transparent);
+  --el-button-hover-bg-color: var(--accent-fill);
+  --el-button-hover-border-color: var(--accent-fill);
+  --el-button-hover-text-color: #fff;
+}
+
+.el-button--danger:not(.is-text):not(.is-link):not(.is-plain) {
+  --el-button-bg-color: var(--danger-fill);
+  --el-button-border-color: var(--danger-fill);
+  --el-button-hover-bg-color: color-mix(in srgb, var(--danger-fill) 88%, #000);
+  --el-button-hover-border-color: color-mix(in srgb, var(--danger-fill) 88%, #000);
+}
+
+.el-radio-button {
+  --el-radio-button-checked-bg-color: var(--accent-fill);
+  --el-radio-button-checked-border-color: var(--accent-fill);
+  --el-radio-button-checked-text-color: #fff;
+}
+
+.el-button.is-text {
+  padding: 4px 8px;
+}
+
+.el-input__wrapper,
+.el-textarea__inner,
+.el-select__wrapper {
+  border-radius: var(--r-input);
+  box-shadow: 0 0 0 1px var(--border) inset;
+  background: var(--bg-surface);
+  transition: box-shadow var(--dur-fast), background-color var(--dur-fast);
+}
+
+.el-input__wrapper:hover,
+.el-select__wrapper:hover {
+  box-shadow: 0 0 0 1px var(--border-strong) inset;
+}
+
+.el-input__wrapper.is-focus,
+.el-select__wrapper.is-focused {
+  box-shadow: 0 0 0 1px var(--accent-fill) inset, 0 0 0 3px var(--focus-ring);
+}
+
+.el-input-number--small .el-input__wrapper {
+  padding-left: 8px;
+  padding-right: 28px;
+}
+
+.el-table {
+  --el-table-border-color: var(--border);
+  --el-table-header-bg-color: var(--bg-app);
+  --el-table-header-text-color: var(--text-3);
+  --el-table-row-hover-bg-color: var(--bg-subtle);
+  --el-table-bg-color: var(--bg-surface);
+  --el-table-tr-bg-color: var(--bg-surface);
+  font-size: var(--fs-md);
+}
+
+.el-table th.el-table__cell {
+  font-weight: 600;
+  font-size: var(--fs-xs);
+  letter-spacing: 0.02em;
+}
+
+.el-table .el-table__cell {
+  padding: 10px 0;
+}
+
+.el-table .cell {
+  font-variant-numeric: tabular-nums;
+}
+
+.el-tabs__item {
+  font-size: var(--fs-md);
+}
+
+.el-tabs__nav-wrap::after {
+  height: 1px;
+  background: var(--border);
+}
+
+.el-drawer,
+.el-dialog {
+  --el-drawer-padding-primary: 0;
+}
+
+.el-drawer__header {
+  margin: 0;
+  padding: var(--sp-4) var(--sp-4) var(--sp-3);
+  border-bottom: 1px solid var(--border);
+  color: var(--text-1);
+}
+
+.el-dialog {
+  border: 1px solid var(--border);
+  border-radius: var(--r-card);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-pop);
+}
+
+.el-dialog__header {
+  padding: 16px 20px 12px;
+  margin-right: 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.el-dialog__title {
+  font-size: var(--fs-lg);
+  font-weight: 700;
+  color: var(--text-1);
+}
+
+.el-dialog__body {
+  padding: 16px 20px;
+}
+
+.el-dialog__footer {
+  padding: 12px 20px 16px;
+  border-top: 1px solid var(--border);
+}
+
+.el-tag {
+  border-radius: var(--r-chip);
+  font-weight: 600;
+}
+
+.el-tag--success {
+  --el-tag-text-color: var(--ok);
+}
+.el-tag--warning {
+  --el-tag-text-color: var(--warn);
+}
+.el-tag--danger {
+  --el-tag-text-color: var(--danger);
+}
+
+.el-checkbox {
+  --el-checkbox-checked-bg-color: var(--accent-fill);
+  --el-checkbox-checked-input-border-color: var(--accent-fill);
+}
+
+.el-message-box {
+  border: 1px solid var(--border);
+  border-radius: var(--r-card);
+  box-shadow: var(--shadow-pop);
+}
+
+.el-popper,
+.el-dropdown-menu {
+  border-radius: var(--r-panel);
+  border-color: var(--border);
+  box-shadow: var(--shadow-pop);
+}
+
+.el-dropdown-menu__item.is-current {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.el-switch.is-checked .el-switch__core {
+  background: var(--accent-fill);
+  border-color: var(--accent-fill);
+}
+
+.el-progress-bar__outer {
+  background: var(--bg-subtle);
+}
+
+.el-radio-button__inner,
+.el-checkbox-button__inner {
+  border-radius: var(--r-btn);
+}
+
+.el-message {
+  border-radius: var(--r-panel);
+  border-color: var(--border);
+  box-shadow: var(--shadow-2);
+}

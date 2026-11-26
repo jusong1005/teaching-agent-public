@@ -1,0 +1,23 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "主窗口：无边框窗口的拖动与三个窗口按钮、藏到托盘、拖文件导入、在资源管理器里打开输出目录、复制到剪贴板、打开 LibreOffice 下载页",
+  "windows": ["main"],
+  "permissions": [
+    "core:default",
+    "core:window:allow-minimize",
+    "core:window:allow-toggle-maximize",
+    "core:window:allow-internal-toggle-maximize",
+    "core:window:allow-start-dragging",
+    "core:window:allow-close",
+    "core:window:allow-destroy",
+    "core:window:allow-hide",
+    "opener:allow-reveal-item-in-dir",
+    {
+      "identifier": "opener:allow-open-url",
+      "allow": [{ "url": "https://zh-cn.libreoffice.org/*" }]
+    },
+    "dialog:allow-open",
+    "clipboard-manager:allow-write-text"
+  ]
+}

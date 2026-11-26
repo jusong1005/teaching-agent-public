@@ -1,0 +1,39 @@
+[package]
+name = "lectio-desktop"
+version = "0.3.0"
+description = "Lectio 桌面壳：窗口、本机服务（Python sidecar）的启停、拖文件导入"
+authors = ["Lectio"]
+license = ""
+repository = ""
+edition = "2024"
+rust-version = "1.90"
+
+[lib]
+name = "lectio_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2.7.4", features = [] }
+
+[dependencies]
+serde_json = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+log = "0.4"
+# tray-icon：通知区域的图标（有任务在跑时可以把窗口藏到托盘，任务接着跑）
+tauri = { version = "2.12.5", features = ["tray-icon"] }
+tauri-plugin-log = "2"
+# 「在文件夹中打开」：在资源管理器里选中课程的输出目录
+tauri-plugin-opener = "2"
+# 设置页「导出位置 → 更改…」的文件夹选择框
+tauri-plugin-dialog = "2"
+# 「复制课程信息 / 输出目录 / 日志路径」：走系统剪贴板。网页的剪贴板接口要求窗口有焦点，
+# 窗口不在前台时（比如从任务栏右键菜单回来）会复制失败
+tauri-plugin-clipboard-manager = "2"
+# 只开一份：再双击图标时把已经打开的窗口提到前面，不会多起一个后端去抢 8765
+tauri-plugin-single-instance = "2"
+
+# 把自己起的后端挂进 Windows Job Object：壳不管怎么退出（包括崩溃、被结束任务），
+# 系统都会连带结束后端和它起的生成任务（见 src/job.rs）
+[target.'cfg(windows)'.dependencies]
+# Win32_Storage_FileSystem：更改数据目录时，跨盘复制前先看目标盘剩多少空间（src/datadir.rs）
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Threading"] }

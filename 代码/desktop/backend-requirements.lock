@@ -1,0 +1,37 @@
+# 桌面版本机服务的依赖锁定（build_backend.py 生成，别手改）。
+# 要升级依赖就删掉这个文件，再跑一次 build_backend.py。
+aiohappyeyeballs==2.7.1
+aiohttp==3.14.5
+aiosignal==1.4.0
+altgraph==0.17.5
+attrs==26.1.0
+blinker==1.9.0
+certifi==2026.10.23
+click==8.5.1
+edge-tts==7.3.1
+Flask==3.1.3
+frozenlist==1.8.0
+idna==3.20
+imageio-ffmpeg==0.8.1
+itsdangerous==2.2.0
+Jinja2==3.1.6
+lxml==6.1.3
+MarkupSafe==3.0.4
+multidict==7.2.1
+mutagen==1.48.1
+packaging==26.3
+pefile==2024.8.26
+pillow==13.0.0
+propcache==0.5.4
+pyinstaller==6.20.0
+pyinstaller-hooks-contrib==2026.10
+pypdfium2==5.15.2
+python-pptx==1.0.2
+pywin32==312
+pywin32-ctypes==0.2.3
+setuptools==84.2.1
+tabulate==0.10.0
+typing_extensions==4.16.0
+Werkzeug==3.1.9
+xlsxwriter==3.3.1
+yarl==1.25.1

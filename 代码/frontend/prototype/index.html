@@ -1,0 +1,48 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lectio · 界面样例</title><style>
+*{box-sizing:border-box}
+body{margin:0;background:#f7f8fa;color:#111827;
+  font:14px/1.7 "Microsoft YaHei","PingFang SC","Segoe UI",system-ui,sans-serif}
+.wrap{max-width:1180px;margin:0 auto;padding:36px 28px 70px}
+h1{font-size:24px;margin:0 0 6px;letter-spacing:-.4px}
+.lead{color:#6b7280;margin-bottom:8px}
+.meta{color:#9ca3af;font-size:12.5px;margin-bottom:26px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(255px,1fr));gap:18px}
+a.card{display:block;background:#fff;border:1px solid #e8ecf3;border-radius:14px;
+  padding:18px;text-decoration:none;color:inherit;transition:.15s}
+a.card:hover{border-color:#c7d2fe;box-shadow:0 10px 30px -14px rgba(79,70,229,.35);
+  transform:translateY(-2px)}
+.card .tag{display:inline-block;font-size:11.5px;font-weight:700;padding:2px 9px;
+  border-radius:6px;background:#eef2ff;color:#4f46e5;margin-bottom:10px}
+.card h3{margin:0 0 6px;font-size:16px}
+.card p{margin:0;color:#6b7280;font-size:13px}
+.card ul{margin:10px 0 0;padding-left:18px;color:#6b7280;font-size:12.5px}
+.card li{margin:2px 0}
+.wire{height:104px;border-radius:9px;background:#f3f4f6;margin:12px 0 0;
+  display:flex;gap:5px;padding:7px;overflow:hidden}
+.wire div{border-radius:4px}
+.note{margin-top:26px;background:#fff;border:1px solid #e8ecf3;border-radius:14px;padding:18px 22px}
+.note h3{margin:0 0 8px;font-size:15px}
+.note p{margin:6px 0;color:#4b5563;font-size:13.5px}
+kbd{background:#f3f4f6;border:1px solid #e5e7eb;border-bottom-width:2px;border-radius:4px;
+  padding:0 5px;font-size:12px;font-family:inherit}
+</style></head><body>
+<div class="wrap">
+  <h1>界面样例 · 四个方向</h1>
+  <div class="lead">四种不是为了换配色，而是四种不同的信息组织方式。点开看看，告诉我哪个方向对。</div>
+  <div class="meta">数据都是真实产物：样例-第1章渲染图，
+    28 页 · 20613 字 ·
+    85:04 · 成片 226.8 MB</div>
+  <div class="grid"><a class="card" href="a.html"><span class="tag">样例 A</span><h3>A · 深色演播室</h3><p>幻灯片是绝对主角，适合一页页审片</p><div class="wire"><div style="flex:2;background:#1f242c"></div><div style="flex:.6;background:#2a3038"></div></div><ul><li>深色界面，看久了眼睛不累</li><li>右侧常驻本页指标 + 整章进度点阵</li><li>左上讲稿抽屉，键盘 ← → 翻页</li></ul></a><a class="card" href="b.html"><span class="tag">样例 B</span><h3>B · 数据仪表盘</h3><p>一眼看全局和问题，适合生成完先体检</p><div class="wire"><div style="flex:1;display:flex;flex-direction:column;gap:5px"><div style="flex:1;background:#dbeafe"></div><div style="flex:2;background:#eff6ff"></div></div><div style="flex:1;display:flex;flex-direction:column;gap:5px"><div style="flex:1;background:#fef3c7"></div><div style="flex:1;background:#dcfce7"></div><div style="flex:2;background:#f1f5f9"></div></div></div><ul><li>4 张统计卡：页数 / 字数 / 时长 / 成片</li><li>各小节「实际 vs 目标」横条，超标自动变红</li><li>右侧列出需要留意的问题（超预算页、讲不满的节）</li></ul></a><a class="card" href="c.html"><span class="tag">样例 C</span><h3>C · 讲稿编辑器</h3><p>密集三栏，适合老师逐页改讲稿</p><div class="wire"><div style="flex:.7;background:#f1f5f9"></div><div style="flex:2;background:#fff;border:1px solid #e5e7eb"></div><div style="flex:.9;background:#f8fafc"></div></div><ul><li>左：页面大纲（按小节分组，带状态点）</li><li>中：可直接编辑的讲稿，下面实时显示字数 / 预算进度</li><li>工具条：「只重跑本页」「压缩到预算」「补足到预算」</li></ul></a><a class="card" href="d.html"><span class="tag">样例 D</span><h3>D · 故事板</h3><p>横向胶片，看节奏——哪一节多少页、每页多长</p><div class="wire"><div style="flex:1;display:flex;flex-direction:column;gap:5px"><div style="flex:3;background:#fafafa;border:1px solid #eee"></div><div style="flex:1;background:#f4f4f5"></div></div><div style="flex:1;background:#fafafa;border:1px solid #eee"></div></div><ul><li>大图 + 讲稿在左，右侧是本页信息</li><li>底部按小节分组的胶片条，每节带时长进度</li><li>点胶片格子直接跳页</li></ul></a></div>
+  <div class="note">
+    <h3>看的时候可以留意</h3>
+    <p>1. <b>信息够不够</b>——每页该看到哪些数？（字数/预算、预计时长、实际音频、字幕条数、
+      是否调用过视觉模型、停顿标记数）</p>
+    <p>2. <b>主操作是哪个</b>——「一键生成」一个大按钮，还是拆成每一环都能单独重跑？</p>
+    <p>3. <b>要不要能编辑</b>——老师改讲稿是这个产品的核心价值，编辑框要多大、放在哪？</p>
+    <p>4. <b>问题怎么暴露</b>——超预算、讲不满、调用过视觉模型的页，是列出来还是画在时间轴上？</p>
+    <p style="color:#9ca3af">（四个样例都是静态原型，除了翻页/切换没有真实功能；
+      但数据、时长、字数全是真的。键盘 <kbd>←</kbd> <kbd>→</kbd> 可翻页。）</p>
+  </div>
+</div></body></html>

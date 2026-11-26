@@ -1,0 +1,47 @@
+# 后端依赖
+#
+# 核心逻辑**只依赖 Python 标准库**，不装任何东西也能启动（--dry-run 可跑）。
+# 下面几个是可选增强，不装会降级但不会崩。启动时脚本会明确提示缺了什么。
+#
+#   pywin32      调用 PowerPoint / WPS 演示的 COM，做 .ppt → .pptx 与逐页导出 PNG。
+#                不装 → 用不了 PowerPoint / WPS 渲染，只剩 LibreOffice 一条路（见下面 pypdfium2）。
+#
+#   pypdfium2    LibreOffice 渲染路线：soffice 把课件转成 PDF 后，用它逐页出 PNG。
+#                不装 → 没装 Office 的机器上渲染不了课件。LibreOffice 本体要另装
+#                （winget install TheDocumentFoundation.LibreOffice）。装了 PowerPoint 可以不要。
+#
+#   python-pptx  抽取 PPT 文字层（喂给模型当"原文"，压制看图误读）。
+#                不装 → 退化为「只看图」模式，模型误读风险明显上升。
+#
+#   Pillow       上传前把 PNG 压成 JPEG；LibreOffice 渲染路线用它存 PNG。
+#                不装 → 直接上传 1920x1440 原图，单页约 430 KB 而不是 122 KB；
+#                LibreOffice 路线不可用。
+#
+#   edge-tts     讲稿 → 逐页音频（--tts / --tts-only）。
+#                不装 → 只能出讲稿，出不了音频。走微软的在线语音服务，需联网。
+#
+#   mutagen      读 MP3 头拿**精确**音频时长（纯 Python，不用 ffmpeg）。
+#                不装 → 按 24kHz/48kbps CBR 的字节率估算，误差可忽略。
+#
+#   imageio-ffmpeg  视频合成用的 ffmpeg（自带静态二进制，不需要管理员权限）。
+#                不装 → 出不了视频；系统 PATH 里有 ffmpeg 也行。
+#
+#   Flask         **只有本机 API 需要**（server.py，桌面端 sidecar 的后端进程）。
+#                流水线本身一行都用不到它：不装照样 `python -m backend.cli` 全链路可用，
+#                只是 `python -m backend.server` 起不来。
+#
+# 安装：
+#     pip install -r requirements.txt
+#
+# 也可以用 pyproject.toml 的 extras：
+#     pip install -e ".[all]"        # 全装（含 Flask）
+#     pip install -e ".[server]"     # 只要本机 API 的依赖
+
+pywin32>=306
+pypdfium2>=4.30
+python-pptx>=1.0.2
+Pillow>=10.0.0
+edge-tts>=7.0.0
+mutagen>=1.47
+imageio-ffmpeg>=0.5.1
+Flask>=3.0

@@ -1,0 +1,504 @@
+//! Lectio 桌面壳。
+//!
+//! 壳只管壳层的事，不含业务逻辑（业务全在 Python 后端 `代码/backend/`）：
+//!
+//! 1. **本机服务（sidecar）**：先探 `127.0.0.1:8765/api/health`——已经有一个 Lectio 后端在跑
+//!    就直接用它（不重复起，退出时也不杀它）；否则自己起一个，8765 被别的程序占了就换一个空闲端口。
+//!    - 安装版：起安装目录里的 `backend/lectio-backend.exe`（PyInstaller 打的目录版），
+//!      数据放在安装目录下的 `workspace/`（见 [`data_root`]）；
+//!    - 开发时：没有打包好的后端，起 `python 代码/backend/server.py`，数据就在仓库里。
+//!
+//!    8765 上的后端如果是一个**已经不在的壳**起的（上次崩溃留下的），先结束它再起新的，见 job.rs。
+//! 2. **端口交接**：窗口创建时注入 `window.__LECTIO_API_BASE__`，前端据此连本机服务。
+//! 3. **窗口**：无边框（标题栏由前端自绘，可拖动、带三个窗口按钮）；小屏幕直接最大化；
+//!    只开一份，再双击图标就把已经打开的窗口提到前面。
+//! 4. **导出**：界面上的导出 / 下载链接存到「导出位置」（第一次导出时老师自己选，可在设置里改），
+//!    开始和结束都通知前端（WebView2 在无边框窗口里不显示下载栏，老师会以为没反应）。
+//! 5. **收尾**：退出时把自己起的后端连同它的子进程（正在跑的生成任务）一起结束，
+//!    避免「关了窗口 Python 还占着端口」。有任务在跑时前端会先问一句：可以藏到托盘让任务接着跑。
+//!    壳崩溃、被结束任务时收不到退出事件，由 Job Object 兜底（见 job.rs）。
+//! 6. **托盘**：左键点图标显示窗口；右键菜单「显示主窗口 / 退出」。「退出」和点 × 一样经过前端的确认。
+//! 7. **数据目录**：设置页可以把数据挪到别处，或者切到另一份已有的数据（见 datadir.rs）。
+//!
+//! 环境变量（只在开发时有用）：
+//! - `LECTIO_PYTHON`：用哪个 Python（默认 `python`）；
+//! - `LECTIO_HOME`：`代码/` 目录在哪（默认按编译时的源码位置推出来）。
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
+
+mod datadir;
+mod exports;
+mod job;
+
+const DEFAULT_PORT: u16 = 8765;
+/// `/api/health` 里的 `service` 字段：用它确认对端是不是 Lectio 的后端
+const SERVICE: &str = "lectio";
+/// 等后端起来的上限。源码运行冷启动一般 2~5 秒；安装版刚装好第一次启动时，
+/// 杀毒软件会把 `_internal` 里上千个文件扫一遍，要慢得多，所以给足余量
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
+/// 安装包里的本机服务：资源目录下的 `backend/lectio-backend.exe`（tauri.release.conf.json 把它装在这里）
+const BUNDLED_BACKEND: [&str; 2] = ["backend", "lectio-backend.exe"];
+/// 安装版的数据目录名（在安装目录下）
+const WORKSPACE: &str = "workspace";
+/// 主窗口的标签：单实例回调里按它找窗口
+const MAIN_WINDOW: &str = "main";
+/// 托盘图标的 id：前端按它改提示文字（有几个任务在跑）
+const TRAY: &str = "main";
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+struct Backend {
+    /// 壳自己起的后端进程（复用别人的实例时为 None）
+    child: Mutex<Option<Child>>,
+    /// 本机服务怎么起的、在哪个端口：更改数据目录时要用同一个端口重起（见 datadir.rs）
+    plan: Mutex<Option<(Launch, u16)>>,
+}
+
+/// 本机服务从哪儿起
+#[derive(Clone)]
+enum Launch {
+    /// 安装版：打包好的 exe，数据在 `root`
+    Bundled { exe: PathBuf, root: PathBuf },
+    /// 开发时：python 跑 `代码/backend/server.py`，数据在仓库里
+    Source { code_root: PathBuf },
+}
+
+/// 用最朴素的 HTTP/1.0 探一次 `/api/health`，返回响应全文。
+/// 不引入 HTTP 客户端依赖：只在启动时探几次，标准库足够。
+fn probe_health(port: u16) -> Option<String> {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(400)).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
+    let request = format!("GET /api/health HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).ok()?;
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// 这个端口上 Lectio 后端的 `/api/health`；连不上或者不是我们的后端时是 None
+fn health(port: u16) -> Option<Value> {
+    let resp = probe_health(port)?;
+    let (head, body) = resp.split_once("\r\n\r\n")?;
+    if !head.lines().next().is_some_and(|line| line.contains(" 200")) {
+        return None;
+    }
+    let json: Value = serde_json::from_str(body.trim()).ok()?;
+    (json.get("service").and_then(Value::as_str) == Some(SERVICE)).then_some(json)
+}
+
+/// 已经在跑的后端是不是上次崩溃留下的孤儿：是就返回它的 pid（要结束它）。
+/// - 命令行里自己起的（没有 `shellPid`）→ 不是，复用，退出时也不杀；
+/// - 起它的壳还开着（开发时可能有两个壳）→ 不是，复用；
+/// - 起它的壳已经不在了 → 是。它跑的可能是升级前的旧版本，复用会读到旧结果。
+fn orphan_pid(health: &Value) -> Option<u32> {
+    let shell = health.get("shellPid").and_then(Value::as_u64)?;
+    if job::alive(shell as u32) {
+        return None;
+    }
+    health.get("pid").and_then(Value::as_u64).map(|pid| pid as u32)
+}
+
+fn port_free(port: u16) -> bool {
+    TcpListener::bind(("127.0.0.1", port)).is_ok()
+}
+
+fn wait_port_free(port: u16, limit: Duration) {
+    let deadline = Instant::now() + limit;
+    while Instant::now() < deadline && !port_free(port) {
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// 让系统分配一个空闲端口
+fn free_port() -> Option<u16> {
+    TcpListener::bind(("127.0.0.1", 0)).ok()?.local_addr().ok().map(|a| a.port())
+}
+
+/// Windows 的 canonicalize 会加上 `\\?\` 长路径前缀：Python 认，但部分工具与日志里很难看，去掉
+fn plain(path: PathBuf) -> PathBuf {
+    let text = path.to_string_lossy();
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) => PathBuf::from(rest),
+        None => path,
+    }
+}
+
+/// `代码/` 目录（开发时用）：环境变量优先，否则从源码位置（desktop/src-tauri 的上两级）推出来
+fn code_root() -> PathBuf {
+    if let Some(home) = std::env::var_os("LECTIO_HOME") {
+        return PathBuf::from(home);
+    }
+    let raw = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    raw.canonicalize().map(plain).unwrap_or(raw)
+}
+
+/// 这个目录能不能写（建得出来、能写文件）
+fn writable(dir: &Path) -> bool {
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(".write-test");
+    let ok = std::fs::write(&probe, b"").is_ok();
+    let _ = std::fs::remove_file(&probe);
+    ok
+}
+
+/// 安装版的数据目录：导入的课件、生成的讲义 / 音频 / 视频、中间文件、状态库（含加密后的 Key）都在这里。
+///
+/// 1. `desktop-settings.json` 里的 `dataDir`（手动指定，比如放到另一块盘）；
+/// 2. 安装目录下的 `workspace/`：**装在哪就存在哪**。老师安装时把程序装到 D 盘，
+///    几个 G 的视频就不会占 C 盘。卸载时安装器只删它自己装的文件，这个目录会留下；
+/// 3. 安装目录不可写时（比如被装进了 Program Files），退到 `%LOCALAPPDATA%\Lectio\workspace`。
+///    不放应用数据目录（`%LOCALAPPDATA%\com.lectio.desktop`）：卸载时勾了「删除应用数据」会连课程一起删掉。
+fn data_root(app: &AppHandle) -> PathBuf {
+    let configured = exports::read_settings(app)
+        .get("dataDir")
+        .and_then(Value::as_str)
+        .map(|s| PathBuf::from(s.trim()))
+        .filter(|p| !p.as_os_str().is_empty());
+    if let Some(dir) = configured {
+        if writable(&dir) {
+            return dir;
+        }
+        log::warn!("设置里的数据目录不可用：{}，改用默认位置", dir.display());
+    }
+    let beside_exe = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|d| d.join(WORKSPACE)));
+    if let Some(dir) = beside_exe.filter(|d| writable(d)) {
+        return dir;
+    }
+    let fallback = app
+        .path()
+        .local_data_dir()
+        .map(|d| d.join("Lectio").join(WORKSPACE))
+        .unwrap_or_else(|_| PathBuf::from(WORKSPACE));
+    let _ = std::fs::create_dir_all(&fallback);
+    fallback
+}
+
+/// 安装包里有打包好的后端就用它，否则按开发时的方式用 python 起源码
+fn launch_plan(app: &AppHandle) -> Launch {
+    if let Ok(dir) = app.path().resource_dir() {
+        let exe = BUNDLED_BACKEND.iter().fold(plain(dir), |path, part| path.join(part));
+        if exe.is_file() {
+            return Launch::Bundled { exe, root: data_root(app) };
+        }
+    }
+    Launch::Source { code_root: code_root() }
+}
+
+fn spawn_backend(plan: &Launch, port: u16) -> std::io::Result<Child> {
+    let (mut command, cwd, log_dir) = match plan {
+        Launch::Bundled { exe, root } => {
+            log::info!("启动本机服务：{} serve --port {port}（数据目录 {}）", exe.display(), root.display());
+            let mut command = Command::new(exe);
+            command.arg("serve").env("LECTIO_ROOT", root);
+            (command, root.clone(), root.join(".work"))
+        }
+        Launch::Source { code_root } => {
+            let server = code_root.join("backend").join("server.py");
+            let python = std::env::var("LECTIO_PYTHON").unwrap_or_else(|_| "python".into());
+            log::info!("启动本机服务：{python} {} --port {port}", server.display());
+            let mut command = Command::new(python);
+            command.arg(server);
+            (command, code_root.clone(), code_root.join("..").join(".work"))
+        }
+    };
+    command
+        .arg("--port")
+        .arg(port.to_string())
+        .current_dir(&cwd)
+        // 中文路径与中文日志：子进程统一按 UTF-8 输出
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8")
+        // 后端在 /api/health 里报回来：下次启动时据此认出崩溃留下的孤儿（见 orphan_pid）
+        .env(job::SHELL_PID_ENV, std::process::id().to_string())
+        .stdin(Stdio::null());
+
+    if cfg!(debug_assertions) && matches!(plan, Launch::Source { .. }) {
+        // 开发期：日志直接打在 `tauri dev` 的终端里
+        command.stdout(Stdio::inherit()).stderr(Stdio::inherit());
+    } else {
+        // 发布版没有控制台：日志写到数据目录的 .work/desktop-backend.log。
+        // 上一次的留一份：本机服务崩了、老师重开程序之后还看得到当时的报错
+        let _ = std::fs::create_dir_all(&log_dir);
+        let log_path = log_dir.join("desktop-backend.log");
+        let _ = std::fs::rename(&log_path, log_dir.join("desktop-backend.prev.log"));
+        let log = std::fs::File::create(&log_path)?;
+        command.stdout(log.try_clone()?).stderr(log);
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let child = command.spawn()?;
+    if job::adopt(&child) {
+        log::info!("本机服务（pid {}）已挂进作业对象：壳不管怎么退出，系统都会连带结束它", child.id());
+    } else {
+        log::warn!("本机服务（pid {}）没能挂进作业对象：正常退出时照旧用 taskkill 收尾", child.id());
+    }
+    Ok(child)
+}
+
+/// 结束一个进程**连同它的子进程**（后端起的生成任务、ffmpeg、LibreOffice）。
+/// Windows 上只杀父进程会留下孤儿进程继续占着端口和文件。
+fn kill_pid(pid: u32) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(windows))]
+    let _ = pid;
+}
+
+fn kill_tree(child: &mut Child) {
+    kill_pid(child.id());
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn norm_path(p: &Path) -> String {
+    let resolved = p.canonicalize().map(plain).unwrap_or_else(|_| p.to_path_buf());
+    let s = resolved.to_string_lossy().replace('/', "\\");
+    let trimmed = s.trim_end_matches('\\');
+    #[cfg(windows)]
+    {
+        trimmed.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        trimmed.to_string()
+    }
+}
+
+/// 8765 上已有 Lectio 后端时，判断是否与本次启动方案一致（避免安装版误复用开发态源码后端与仓库旧数据）
+fn matches_plan(plan: &Launch, info: &Value) -> bool {
+    match plan {
+        Launch::Source { .. } => true,
+        Launch::Bundled { root, .. } => {
+            if info.get("packaged").and_then(Value::as_bool) != Some(true) {
+                return false;
+            }
+            match info.get("repoRoot").and_then(Value::as_str) {
+                Some(running_root) => norm_path(Path::new(running_root)) == norm_path(root),
+                None => false,
+            }
+        }
+    }
+}
+
+/// 找到（或起好）本机服务，返回它的端口与「是不是我起的」那个进程
+fn ensure_backend(plan: &Launch) -> (u16, Option<Child>) {
+    if let Some(info) = health(DEFAULT_PORT) {
+        if let Some(pid) = orphan_pid(&info) {
+            log::warn!("127.0.0.1:{DEFAULT_PORT} 上的本机服务（pid {pid}）是上次没正常退出时留下的，先结束它");
+            kill_pid(pid);
+            wait_port_free(DEFAULT_PORT, Duration::from_secs(5));
+        } else if matches_plan(plan, &info) {
+            log::info!("复用已在运行的本机服务：127.0.0.1:{DEFAULT_PORT}");
+            return (DEFAULT_PORT, None);
+        } else {
+            log::info!(
+                "127.0.0.1:{DEFAULT_PORT} 上运行的是开发态或其他数据目录的后端，不复用，另选端口启动本安装版自带后端"
+            );
+        }
+    }
+    let port = if port_free(DEFAULT_PORT) {
+        DEFAULT_PORT
+    } else {
+        let p = free_port().unwrap_or(DEFAULT_PORT + 1);
+        log::warn!("端口 {DEFAULT_PORT} 被别的程序占用，改用 {p}");
+        p
+    };
+    let mut child = match spawn_backend(plan, port) {
+        Ok(child) => child,
+        Err(e) => {
+            log::error!("本机服务启动失败：{e}");
+            return (port, None);
+        }
+    };
+    let alive = wait_ready(port, &mut child);
+    (port, alive.then_some(child))
+}
+
+/// 等刚起的本机服务就绪。返回 false = 它起来就退出了；等到超时还没就绪也返回 true（界面会自己重连）
+fn wait_ready(port: u16, child: &mut Child) -> bool {
+    let started = Instant::now();
+    while started.elapsed() < STARTUP_TIMEOUT {
+        if health(port).is_some() {
+            log::info!("本机服务就绪：127.0.0.1:{port}（pid {}，用时 {:.1} 秒）", child.id(), started.elapsed().as_secs_f32());
+            return true;
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            log::error!("本机服务启动后立即退出（{status}）；界面会显示「本机服务未连接」");
+            return false;
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    log::warn!("等了 {} 秒本机服务仍未就绪，先打开窗口（界面会自己重连）", STARTUP_TIMEOUT.as_secs());
+    true
+}
+
+fn open_main_window(app: &AppHandle, port: u16) -> tauri::Result<()> {
+    // 页面脚本执行前注入：前端的 API_BASE 先认它
+    let init = format!("window.__LECTIO_API_BASE__ = \"http://127.0.0.1:{port}\";");
+    let window = WebviewWindowBuilder::new(app, MAIN_WINDOW, WebviewUrl::App("index.html".into()))
+        .title("Lectio")
+        .inner_size(1440.0, 900.0)
+        .min_inner_size(1024.0, 680.0)
+        .center()
+        // 标题栏由前端自绘（拖动区 + 最小化 / 最大化 / 关闭）
+        .decorations(false)
+        .initialization_script(&init)
+        // 导出 / 下载：存到「导出位置」，开始与结束通知前端（见 exports.rs）
+        .on_download(exports::on_download)
+        .build()?;
+
+    // 1366×768 这类小屏：1440×900 放不下，直接最大化
+    if let Ok(Some(monitor)) = window.current_monitor() {
+        let size = monitor.size().to_logical::<f64>(monitor.scale_factor());
+        if size.width < 1500.0 || size.height < 960.0 {
+            let _ = window.maximize();
+        }
+    }
+    Ok(())
+}
+
+/// 把主窗口拿到前面：托盘图标、托盘菜单、再次双击程序图标都走这里（窗口可能被藏到了托盘）
+fn show_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+/// 托盘菜单「退出」：和点 × 一样走前端的确认（有任务在跑时先问一句），所以先把窗口拿出来。
+/// `close()` 会先发 CloseRequested，前端的 onCloseRequested 能拦下
+fn quit_from_tray(app: &AppHandle) {
+    match app.get_webview_window(MAIN_WINDOW) {
+        Some(window) => {
+            show_main_window(app);
+            let _ = window.close();
+        }
+        // 窗口还没建好（本机服务还在启动）：没有要确认的，直接退
+        None => app.exit(0),
+    }
+}
+
+fn build_tray(app: &tauri::App) -> tauri::Result<()> {
+    let show = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show, &quit])?;
+    let mut tray = TrayIconBuilder::with_id(TRAY)
+        .tooltip("Lectio")
+        .menu(&menu)
+        // 左键直接显示窗口，菜单留给右键
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "show" => show_main_window(app),
+            "quit" => quit_from_tray(app),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
+                show_main_window(tray.app_handle());
+            }
+        });
+    if let Some(icon) = app.default_window_icon() {
+        tray = tray.icon(icon.clone());
+    }
+    tray.build(app)?;
+    Ok(())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let app = tauri::Builder::default()
+        // 只开一份：老师嫌启动慢再双击一次图标，不会多起一个壳和一个后端去抢 8765；
+        // 窗口已经打开（或者藏在托盘里）时把它提到前面。必须是第一个注册的插件
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main_window(app)))
+        .plugin(tauri_plugin_opener::init())
+        // 设置页「导出位置 → 更改…」用的文件夹选择框
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
+        .invoke_handler(tauri::generate_handler![
+            exports::get_export_dir,
+            exports::set_export_dir,
+            datadir::data_dir_info,
+            datadir::inspect_data_dir,
+            datadir::change_data_dir,
+        ])
+        .plugin(
+            tauri_plugin_log::Builder::default()
+                .level(log::LevelFilter::Info)
+                // 默认记 UTC，比北京时间慢 8 小时，对着老师说的「几点出的错」查日志会对不上
+                .timezone_strategy(tauri_plugin_log::TimezoneStrategy::UseLocal)
+                .build(),
+        )
+        .manage(Backend { child: Mutex::new(None), plan: Mutex::new(None) })
+        .setup(|app| {
+            // 托盘建不出来（系统禁用了通知区域）不影响主窗口
+            if let Err(e) = build_tray(app) {
+                log::warn!("托盘图标创建失败：{e}");
+            }
+            let export_dir = exports::initial_dir(app.handle());
+            match &export_dir {
+                Some(dir) => log::info!("导出位置：{}", dir.display()),
+                None => log::info!("导出位置：还没选（第一次导出时询问）"),
+            }
+            app.manage(exports::ExportDir(Mutex::new(export_dir)));
+            let handle = app.handle().clone();
+            // 等后端就绪可能要几秒：放到后台线程，不卡住事件循环
+            thread::spawn(move || {
+                let plan = launch_plan(&handle);
+                let (port, child) = ensure_backend(&plan);
+                let backend = handle.state::<Backend>();
+                if let Some(child) = child
+                    && let Ok(mut slot) = backend.child.lock()
+                {
+                    *slot = Some(child);
+                }
+                if let Ok(mut slot) = backend.plan.lock() {
+                    *slot = Some((plan, port));
+                }
+                if let Err(e) = open_main_window(&handle, port) {
+                    log::error!("主窗口创建失败：{e}");
+                    handle.exit(1);
+                }
+            });
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("桌面壳初始化失败");
+
+    app.run(|handle, event| {
+        if let RunEvent::Exit = event
+            && let Ok(mut slot) = handle.state::<Backend>().child.lock()
+            && let Some(mut child) = slot.take()
+        {
+            log::info!("关闭本机服务（pid {}）", child.id());
+            kill_tree(&mut child);
+        }
+    });
+}

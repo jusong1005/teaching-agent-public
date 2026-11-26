@@ -1,0 +1,14 @@
+{
+  "name": "lectio-desktop",
+  "private": true,
+  "version": "0.3.0",
+  "description": "Lectio 桌面壳（Tauri 2）：窗口、本机服务的启停、拖文件导入",
+  "scripts": {
+    "tauri": "tauri",
+    "dev": "tauri dev",
+    "build": "tauri build --config src-tauri/tauri.release.conf.json"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.12.4"
+  }
+}

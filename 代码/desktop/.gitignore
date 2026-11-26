@@ -1,0 +1,3 @@
+node_modules/
+# build_backend.py 的虚拟环境、PyInstaller 中间文件与打包好的本机服务
+.build/

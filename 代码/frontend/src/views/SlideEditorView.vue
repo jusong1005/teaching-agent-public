@@ -1,0 +1,3211 @@
+<script setup lang="ts">
+/** 幻灯片 · 讲义编辑器：老师的**一张工作台**。
+ *
+ *  三列各司其职（2026-11-08 按老师反馈重排过）：
+ *  - 左：真实页列表（点一下换页）；
+ *  - 中：**完整的幻灯片**（等比缩放，整页可见，不再被裁掉）+ 本页指标一行 + 时长与重跑；
+ *  - 右：**讲义**（可编辑，写回 notes/page_NNN.md）。
+ *
+ *  三条老师直接提过的意见，改在这：
+ *  1. 「ppt 看不全」→ 舞台改成按可用高度等比缩放（`object-fit: contain`），整页一眼看全；
+ *  2. 「讲义放右边，空间大一些」→ 讲义挪到右列，占满高度；原来右列的「这一页的文件」删掉；
+ *  3. 「改视频长短的地方找不到 / 生成是单独一页，麻烦」→ 时长与生成搬进这一页：
+ *     目标时长 / 单节上限 / 语速就是 CLI 的 `--chapter-minutes / --section-minutes / --speech-rate`，
+ *     点一下真起一个任务（带成本上限、能看进度、能停；改时长后重跑靠逐页缓存，只重写该变的页）。
+ */
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
+import { ElMessage, ElMessageBox } from 'element-plus'
+
+import AppIcon from '@/components/AppIcon.vue'
+import ReadingsDialog from '@/components/ReadingsDialog.vue'
+import VoicePreviewButton from '@/components/VoicePreviewButton.vue'
+import { rememberPage } from '@/components/course/SlidesPane.vue'
+import { ApiError, api, fileUrl, type SectionLevel, type StartJobPayload } from '@/api/client'
+import { chapterNumberOf, formatCount, formatDuration, sectionLevelLabel, stripSectionPrefix } from '@/lib/format'
+import { knowledgeLabel, pointsOfPage, sectionOfPage } from '@/lib/knowledge'
+import { parseNoteBlocks } from '@/lib/notes'
+import { ensureRenderer } from '@/lib/renderer'
+import { createWheelPager, stopScrollableCardWheel as onCardWheel } from '@/lib/wheel'
+import { useLiveStore } from '@/stores/live'
+import { useProviderStore } from '@/stores/providers'
+import { normalizeVoiceInput, pickVoice, voiceDisplayName, voiceEngine } from '@/lib/voices'
+
+const live = useLiveStore()
+const providerStore = useProviderStore()
+const route = useRoute()
+const router = useRouter()
+
+const courseId = computed(() => String(route.params.courseId ?? ''))
+const pages = computed(() => live.detail?.pageRows ?? [])
+const page = computed(() => live.page)
+const pageNo = computed(() => page.value?.index ?? Number(route.params.pageNo ?? 1))
+const currentRow = computed(() => pages.value.find((r) => r.index === pageNo.value))
+
+/** 翻页（键盘、搜索跳转）后，左侧缩略图跟着滚到当前页 */
+watch(
+  [pageNo, () => live.detail?.pageRows?.length],
+  () => void nextTick(() => document.querySelector('.thumbs .thumb.on')?.scrollIntoView({ block: 'nearest' })),
+  { flush: 'post', immediate: true },
+)
+const total = computed(() => pages.value.length || live.currentCourse?.pages || 0)
+
+/** 页头显示章名（去掉 .ppt/.pptx 后缀，完整文件名留在悬停提示里） */
+const pptFileName = computed(() => {
+  const title = live.currentCourse?.title ?? courseId.value
+  return live.pptNameFor(title) ?? title
+})
+const pptName = computed(() => (live.currentCourse?.title ?? courseId.value).replace(/\.(pptx?|pdf)$/i, ''))
+
+const courseGroup = computed(() => live.groupOf(courseId.value) ?? live.currentGroup)
+const workspaceTitle = computed(() => courseGroup.value?.name || pptName.value)
+const workspaceSub = computed(() => (pptName.value && pptName.value !== workspaceTitle.value ? pptName.value : ''))
+
+type WorkspaceTab = 'slides' | 'exercises' | 'exams' | 'graph' | 'overview'
+
+/** 当前页所在节与知识点（与「课件」页控制条完全同构，隐去节号前缀） */
+const whereLabel = computed(() => {
+  const k = live.detail?.id === courseId.value ? live.detail?.knowledge : undefined
+  if (k) {
+    const sec = sectionOfPage(k, pageNo.value)
+    const secTitle = sec ? stripSectionPrefix(sec.title) : ''
+    const pts = pointsOfPage(k, pageNo.value).map(knowledgeLabel)
+    const joined = [secTitle, pts.join('、')].filter(Boolean).join(' · ')
+    if (joined) return joined
+  }
+  const sec = page.value?.section ?? ''
+  return sec === '未编号' ? '' : stripSectionPrefix(sec)
+})
+
+function goWorkspace(targetTab: WorkspaceTab) {
+  if (targetTab === 'slides' && courseId.value && pageNo.value) {
+    rememberPage(courseId.value, pageNo.value)
+  }
+  try {
+    localStorage.setItem('ta.courseTab', targetTab)
+  } catch {
+    /* 存不了不影响使用 */
+  }
+  void router.push({ path: '/courses', query: { tab: targetTab } })
+}
+
+/** 左栏待复核页数与「只看待复核」筛选 */
+const reviewPageCount = computed(() => pages.value.filter((r) => (r.review?.length ?? 0) > 0).length)
+const reviewOnly = ref(false)
+watch(courseId, () => {
+  reviewOnly.value = false
+})
+watch(reviewPageCount, (cnt) => {
+  if (cnt === 0) reviewOnly.value = false
+})
+const visiblePages = computed(() =>
+  reviewOnly.value ? pages.value.filter((r) => (r.review?.length ?? 0) > 0) : pages.value,
+)
+
+/** 左栏幻灯片分组：非正文页标分类名，有知识点划分时优先按知识点分组，无知识点时按节主题分组（隐去节号） */
+const groups = computed(() => {
+  const out: { section: string; pages: typeof pages.value }[] = []
+  const k = live.detail?.id === courseId.value ? live.detail?.knowledge : undefined
+  const hasPoints = Boolean(k?.sections.some((s) => s.points.some((p) => p.pages.length)))
+  const fallbackLabel = (row: (typeof visiblePages.value)[number]) => {
+    if (row.pageKind && row.pageKind !== 'content') return row.pageKindLabel || '目录/过渡页'
+    if (row.section === '未编号') return row.pageKindLabel || '封面与目录'
+    return stripSectionPrefix(row.section) || row.pageKindLabel || ''
+  }
+  for (const row of visiblePages.value) {
+    const isNonContent = Boolean(row.pageKind && row.pageKind !== 'content')
+    let section = fallbackLabel(row)
+    if (k && hasPoints) {
+      const pts = pointsOfPage(k, row.index)
+      if (pts.length) section = pts.map(knowledgeLabel).join(' · ')
+      else if (isNonContent) section = row.pageKindLabel || '目录/过渡页'
+      else {
+        const sec = sectionOfPage(k, row.index)
+        section = sec ? knowledgeLabel(sec) : fallbackLabel(row)
+      }
+    } else if (isNonContent) {
+      section = row.pageKindLabel || '目录/过渡页'
+    } else if (k?.sections.length) {
+      const sec = sectionOfPage(k, row.index)
+      section = sec ? knowledgeLabel(sec) : fallbackLabel(row)
+    }
+    const last = out[out.length - 1]
+    if (last && last.section === section) last.pages.push(row)
+    else out.push({ section, pages: [row] })
+  }
+  return out
+})
+
+type Tab = 'notes' | 'speech' | 'subtitle' | 'raw'
+const tab = ref<Tab>('notes')
+const notesPreview = ref(false)
+const rawCharCount = computed(() => (page.value?.rawText || '').replace(/\s/g, '').length)
+
+/* -------------------------------------------------- 本页音频试听 */
+
+const pageAudioEl = ref<HTMLAudioElement | null>(null)
+const pageAudioPlaying = ref(false)
+const pageAudioTime = ref(0)
+const mediaRev = ref(0)
+watch(
+  () => live.detail,
+  () => {
+    mediaRev.value += 1
+  },
+)
+const pageAudioUrl = computed(() => {
+  const url = page.value?.audioUrl ? fileUrl(page.value.audioUrl) : ''
+  if (!url || !mediaRev.value) return url
+  return `${url}${url.includes('?') ? '&' : '?'}v=${mediaRev.value}`
+})
+
+function stopPageAudio() {
+  if (pageAudioEl.value) {
+    pageAudioEl.value.pause()
+    pageAudioEl.value.currentTime = 0
+  }
+  pageAudioPlaying.value = false
+  pageAudioTime.value = 0
+}
+
+function togglePageAudio() {
+  const el = pageAudioEl.value
+  if (!el || !pageAudioUrl.value) return
+  if (pageAudioPlaying.value) {
+    el.pause()
+    pageAudioPlaying.value = false
+  } else {
+    void el.play().then(
+      () => {
+        pageAudioPlaying.value = true
+      },
+      () => {
+        pageAudioPlaying.value = false
+        ElMessage.error('本页音频播放失败')
+      },
+    )
+  }
+}
+
+function onPageAudioTime(event: Event) {
+  const el = event.target as HTMLAudioElement
+  pageAudioTime.value = el.currentTime || 0
+}
+
+watch([courseId, pageNo], () => stopPageAudio())
+
+/* -------------------------------------------------- 讲义栏宽度（可拖动）
+
+ * 老师的要求：「PPT 预览与右边讲义之间的线能拖」。所以右列宽度是一个可调值：
+ *   - 拖动分隔线改宽（鼠标）；
+ *   - 分隔线可聚焦，← → 也能调（键盘）；
+ *   - 宽度记在 localStorage，下次打开还是这个宽。
+ * 上界同时受窗口限制（最多占 62%），免得把 PPT 挤没。
+ */
+const NOTES_MIN = 300
+const NOTES_KEY = 'ta.editor.notesWidth'
+const notesWidth = ref(Math.max(NOTES_MIN, Number(localStorage.getItem(NOTES_KEY)) || 440))
+const dragging = ref(false)
+
+/** 左侧幻灯片栏收起/展开：每次进入编辑讲义默认展开（避免历史 localStorage 记成收起导致找不到预览栏）；当前页仍可临时收起 */
+const railOpen = ref(true)
+
+function clampNotes(px: number) {
+  // ≤1400px 时 CSS 把讲义列封顶在 34vw（给幻灯片留地方），拖动上限跟着一致，免得拖了没反应
+  const share = window.innerWidth <= 1400 ? 0.34 : 0.62
+  const upper = Math.min(900, Math.round(window.innerWidth * share))
+  return Math.max(NOTES_MIN, Math.min(upper, Math.round(px)))
+}
+
+function rememberNotes() {
+  localStorage.setItem(NOTES_KEY, String(Math.round(notesWidth.value)))
+}
+
+function startDrag(event: MouseEvent) {
+  const host = (event.currentTarget as HTMLElement).parentElement
+  if (!host) return
+  event.preventDefault()
+  dragging.value = true
+  const rect = host.getBoundingClientRect()
+
+  const move = (e: MouseEvent) => {
+    // 从容器右边缘反推：右列 + 分隔线的宽度
+    notesWidth.value = clampNotes(rect.right - e.clientX)
+  }
+  const up = () => {
+    dragging.value = false
+    document.removeEventListener('mousemove', move)
+    document.removeEventListener('mouseup', up)
+    rememberNotes()
+  }
+  document.addEventListener('mousemove', move)
+  document.addEventListener('mouseup', up)
+}
+
+/** 键盘调整（分隔线聚焦时按 ← →；左移加宽右栏，右移收窄右栏） */
+function nudgeNotes(delta: number) {
+  notesWidth.value = clampNotes(clampNotes(notesWidth.value) + delta)
+  rememberNotes()
+}
+
+async function go(no: number) {
+  if (no < 1 || (total.value && no > total.value)) return
+  if (!(await confirmLeave())) return
+  await router.replace(`/courses/${encodeURIComponent(courseId.value)}/slides/${no}`)
+}
+
+function hasOpenDialog(): boolean {
+  if (readingsOpen.value) return true
+  return [...document.querySelectorAll('.el-overlay, [role="dialog"]')].some((el) => {
+    const r = el.getBoundingClientRect()
+    return r.width > 0 && r.height > 0
+  })
+}
+
+const onStageWheel = createWheelPager({
+  canTurn: () => total.value > 0 && !hasOpenDialog(),
+  onPrev: () => {
+    if (pageNo.value > 1) return go(pageNo.value - 1)
+  },
+  onNext: () => {
+    if (total.value && pageNo.value < total.value) return go(pageNo.value + 1)
+  },
+})
+
+watch(
+  [courseId, () => route.params.pageNo],
+  async () => {
+    if (!courseId.value) return
+    if (live.status === 'idle') await live.connect()
+    if (live.currentId !== courseId.value) await live.selectCourse(courseId.value)
+    const no = Number(route.params.pageNo ?? 1) || 1
+    // 页码超出范围（老书签、课程重新生成后页数变少）：换到最后一页，
+    // 以前会显示「第 99 / 39 页」和一张「本页暂无渲染图」的空舞台
+    const last = live.detail?.pageRows?.length ?? 0
+    if (last && (no > last || no < 1)) {
+      await router.replace(`/courses/${encodeURIComponent(courseId.value)}/slides/${Math.min(Math.max(no, 1), last)}`)
+      return
+    }
+    if (live.page?.index !== no) await live.selectPage(no)
+  },
+  { immediate: true },
+)
+
+onMounted(() => {
+  if (live.status === 'idle') void live.connect()
+  if (!live.jobKinds.length) void live.loadJobKinds()
+  void live.loadJobs()
+  // Ctrl/Cmd+S 保存讲义：设置页的快捷键表把它列在「已绑定」里，所以必须真的生效
+  window.addEventListener('keydown', onKeydown)
+  window.addEventListener('beforeunload', onBeforeUnload)
+})
+
+onBeforeUnmount(() => {
+  stopPageAudio()
+  window.removeEventListener('keydown', onKeydown)
+  window.removeEventListener('beforeunload', onBeforeUnload)
+})
+
+/* ------------------------------------------------------- 没保存就别悄悄走
+
+ * 老师最常见的动作是"改两笔、切去对一下 PPT、再回来"。以前没有任何拦截：
+ * 点「返回课件」、翻页、换课件，改的字直接没了，还不给提示。
+ * 现在统一走 confirmLeave()：保存并离开 / 放弃改动 / 留下继续改。
+ */
+
+async function confirmLeave(): Promise<boolean> {
+  if (!live.notesDirty && !live.scriptDirty) return true
+  const what = live.notesDirty && live.scriptDirty ? '讲义和讲稿' : live.notesDirty ? '讲义' : '讲稿'
+  try {
+    await ElMessageBox.confirm(
+      `第 ${live.page?.index ?? pageNo.value} 页的${what}尚未保存，离开后修改将丢失。`,
+      `${what}尚未保存`,
+      {
+        confirmButtonText: '保存并离开',
+        cancelButtonText: '放弃修改',
+        distinguishCancelAndClose: true,
+        type: 'warning',
+      },
+    )
+  } catch (action) {
+    // 点「放弃修改」才放行，并真的把草稿丢掉（否则回到这一页还能看到刚放弃的字）；
+    // 按 Esc / 点右上角关闭（close）视为"留下继续改"
+    if (action !== 'cancel') return false
+    live.discardDrafts()
+    return true
+  }
+  if (live.scriptDirty && !(await live.saveScript())) {
+    ElMessage.error(`保存失败：${live.error || '未知错误'}`)
+    return false
+  }
+  if (live.notesDirty && !(await live.saveNotes())) {
+    ElMessage.error(`保存失败：${live.error || '未知错误'}`)
+    return false
+  }
+  return true
+}
+
+onBeforeRouteLeave(async () => confirmLeave())
+// 同一个编辑器里换课件（标题栏的课件下拉）、浏览器前进后退只改网址参数，不算「离开」，也要拦
+onBeforeRouteUpdate(async () => confirmLeave())
+
+function onKeydown(event: KeyboardEvent) {
+  const target = event.target as HTMLElement | null
+  const typing = !!target && (['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) || target.isContentEditable)
+  const mod = event.ctrlKey || event.metaKey
+
+  // ← / → 翻页：正在输入、弹窗打开、或焦点在分隔条上时不抢键
+  if (!mod && !event.altKey && !event.shiftKey && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {
+    if (typing || target?.closest('.splitter, .el-overlay, [role="dialog"], [role="slider"]')) return
+    event.preventDefault()
+    void go(pageNo.value + (event.key === 'ArrowRight' ? 1 : -1))
+    return
+  }
+  if (!mod) return
+
+  if (event.key === 'Enter') {
+    if (typing) return
+    event.preventDefault()
+    if (running.value) ElMessage.warning('有任务正在运行')
+    else void resynthPage()
+    return
+  }
+  if (event.shiftKey && event.key.toLowerCase() === 'v') {
+    if (typing) return
+    event.preventDefault()
+    if (running.value) ElMessage.warning('有任务正在运行')
+    else if (!live.currentCourse?.artifacts.audio) ElMessage.warning('尚未合成音频')
+    else void run('video')
+    return
+  }
+  if (event.key.toLowerCase() !== 's') return
+  event.preventDefault()
+  if (tab.value === 'speech') {
+    if (live.scriptDirty) void saveScript()
+    else ElMessage.info('内容无变化')
+    return
+  }
+  if (!live.notesDirty) {
+    ElMessage.info('内容无变化')
+    return
+  }
+  void saveNotes()
+}
+
+/** 刷新 / 关窗口也要拦一下（浏览器只让我们给个通用提示） */
+function onBeforeUnload(event: BeforeUnloadEvent) {
+  if (!live.notesDirty && !live.scriptDirty) return
+  event.preventDefault()
+  event.returnValue = ''
+}
+
+/* ------------------------------------------------------------ 讲义写回 */
+
+const SYNC_KEY = 'ta.editor.syncScript'
+const syncScript = ref(localStorage.getItem(SYNC_KEY) !== '0')
+watch(syncScript, (on) => localStorage.setItem(SYNC_KEY, on ? '1' : '0'))
+
+async function saveNotes() {
+  // 讲稿页签里还有没保存的手改内容时不同步，免得把它冲掉
+  const sync = syncScript.value && !live.scriptDirty && Boolean(live.page?.script)
+  const result = await live.saveNotes(sync)
+  if (!result) {
+    ElMessage.error(`保存失败：${live.error || '未知错误'}`)
+    return
+  }
+  if (result.unchanged) {
+    ElMessage.info('内容无变化')
+    return
+  }
+  if (result.scriptSync?.synced) {
+    ElMessage.success((result.scriptSync.audioStale ?? result.scriptSync.hasAudio) ? '已保存，讲稿已同步，本页音频需重新合成' : '已保存，讲稿已同步')
+  } else if (result.scriptSync) {
+    ElMessage.warning(`讲义已保存，讲稿未同步：${result.scriptSync.reason || '未知原因'}`)
+  } else if (syncScript.value && live.scriptDirty) {
+    ElMessage.warning('讲义已保存。讲稿有未保存的修改，未同步')
+  } else {
+    ElMessage.success('已保存')
+  }
+}
+
+/* ------------------------------------------------------------ 讲稿写回 */
+
+async function saveScript() {
+  const result = await live.saveScript()
+  if (!result) {
+    ElMessage.error(`保存失败：${live.error || '未知错误'}`)
+    return
+  }
+  if (result.unchanged) {
+    ElMessage.info('内容无变化')
+    return
+  }
+  ElMessage.success((result.audioStale ?? result.hasAudio) ? '已保存，本页音频需重新合成' : '已保存')
+}
+
+async function restoreScript(name: string) {
+  try {
+    await ElMessageBox.confirm(
+      `将本页讲稿还原为「${name}」？当前内容将先行备份。`,
+      '还原历史版本',
+      { confirmButtonText: '还原', cancelButtonText: '取消', type: 'warning' },
+    )
+  } catch {
+    return
+  }
+  const result = await live.saveScript(name)
+  if (!result) {
+    ElMessage.error(`还原失败：${live.error || '未知错误'}`)
+    return
+  }
+  ElMessage.success('已还原')
+}
+
+const blocks = computed(() => parseNoteBlocks(live.notesDraft))
+
+/** 本页待复核项：直接列在讲义编辑框顶上，改完讲义可就地标记已复核 */
+const reviewItems = computed(() => page.value?.review ?? [])
+const markingReview = ref('')
+async function resolveReview(flagId: string) {
+  markingReview.value = flagId
+  const ok = await live.markReview(flagId, true)
+  markingReview.value = ''
+  if (!ok) ElMessage.error(`操作失败：${live.error || '未知错误'}`)
+}
+
+/** 历史版本展开预览（点击「预览」后再决定是否还原） */
+const previewNoteRev = ref('')
+const previewScriptRev = ref('')
+watch([courseId, pageNo], () => {
+  previewNoteRev.value = ''
+  previewScriptRev.value = ''
+})
+
+/** 还原某一页的某个历史版本（当前内容后端会先备份，所以可逆） */
+async function restore(name: string) {
+  try {
+    await ElMessageBox.confirm(
+      `将本页讲义还原为「${name}」？当前内容将先行备份。`,
+      '还原历史版本',
+      { confirmButtonText: '还原', cancelButtonText: '取消', type: 'warning' },
+    )
+  } catch {
+    return
+  }
+  const result = await live.restoreNotes(name)
+  if (!result) {
+    ElMessage.error(`还原失败：${live.error || '未知错误'}`)
+    return
+  }
+  ElMessage.success('已还原')
+}
+
+/** 这一门只预检过：有渲染图与文字层，还没有讲义/讲稿（导入 PPT 后先看页面就是这种状态） */
+const preflightOnly = computed(() => Boolean(live.currentCourse?.preflightOnly))
+
+/* -------------------------------------------------- 视频长短 + 生成（真任务） */
+
+/** 时长与语速：默认按知识点划分短视频（单知识点 1~3 分钟，整章 45 分钟），已生成课跟随产物口径 */
+const targetMinutes = ref(45)
+const minKpMinutes = ref(1)
+const sectionMinutes = ref(3)
+const speechRate = ref(244)
+/** 按几级分组：2 = 节（4.1），3 = 小节（4.1.1），4 = 按知识点 */
+const sectionLevel = ref<SectionLevel>(4)
+/**
+ * 按知识点分段：不限整章时长（后端 `pacing.audit` 这时不看它）。老师要的是一个个知识点短视频，
+ * 整章总时长只是加出来的结果，所以参数里不给「目标时长」输入框，只显示生成后的预计总时长。
+ */
+const kpMode = computed(() => sectionLevel.value === 4)
+/** 音色：只列「设置 → 模型服务 → 模型分配 → 语音合成」那家的音色 */
+const voiceOptions = computed(() => providerStore.currentTtsVoices)
+const voice = ref(providerStore.defaultVoice)
+/** 本章是否单独指定过音色；未指定且无匹配引擎的已有音频时，自动跟随全局默认音色 */
+const voiceCustom = ref(false)
+const savingDefaultVoice = ref(false)
+const isDefaultVoice = computed(() => Boolean(voice.value) && voice.value === providerStore.defaultVoice)
+
+function courseHasMatchingAudio(): boolean {
+  const audio = live.currentCourse?.audioVoice
+  return Boolean(audio && providerStore.ttsEngine && voiceEngine(audio) === providerStore.ttsEngine)
+}
+const qualityCheck = ref(false)
+const noResume = ref(false)
+const mergeChapterVideo = ref(false)
+const readingsOpen = ref(false)
+
+function levelName(lvl?: number): string {
+  return sectionLevelLabel(lvl, chapterNo.value)
+}
+function levelShort(lvl?: number): string {
+  if (lvl === 4) return '按知识点'
+  if (lvl === 3) return '按小节'
+  return '按节'
+}
+
+/**
+ * 这几个数每门课记在本机服务里（`/run-settings`），刷新、换页、重开都还在。
+ *
+ * 以前只在页面内存里：刷新就回到默认值；而且这里监听的是整个课程对象，
+ * 任务收尾刷新课程列表时也会被重置——老师刚改的数说没就没了。
+ * 现在只在**换课**时初始化：先填产物里声明的口径（没生成过就是默认值），再用保存过的覆盖。
+ */
+const settingsReady = ref(false)
+const settingsSaved = ref('')
+let saveTimer = 0
+
+watch(
+  () => live.currentCourse?.id,
+  async (id) => {
+    settingsReady.value = false
+    const course = live.currentCourse
+    if (!id || !course) return
+    const hasPacing = Boolean(course.artifacts?.pacing)
+    targetMinutes.value = Math.round((hasPacing ? course.targetMinutes : 0) || 45)
+    minKpMinutes.value = typeof course.minKpMinutes === 'number' ? course.minKpMinutes : 1
+    sectionMinutes.value = hasPacing && course.sectionMinutes ? course.sectionMinutes : 3
+    speechRate.value = Math.round(course.speechRateStandard || 244)
+    sectionLevel.value =
+      hasPacing && (course.sectionLevel === 2 || course.sectionLevel === 3 || course.sectionLevel === 4)
+        ? course.sectionLevel
+        : 4
+    // 现有音频不是分配的那家合成的（老的晓晓、换过服务商）：下拉回到那家的默认音色，旁边的「现有音频是…」提示要重新生成
+    voiceCustom.value = false
+    voice.value = pickVoice(providerStore.ttsEngine, course.audioVoice, providerStore.defaultVoice)
+    qualityCheck.value = false
+    noResume.value = false
+    mergeChapterVideo.value = false
+    settingsSaved.value = ''
+    try {
+      const saved = await api.runSettings(id)
+      if (live.currentCourse?.id !== id) return          // 取的时候老师已经换了课
+      if (saved.targetMinutes) targetMinutes.value = saved.targetMinutes
+      if (saved.sectionMinutes) sectionMinutes.value = saved.sectionMinutes
+      if (typeof saved.minKpMinutes === 'number') minKpMinutes.value = saved.minKpMinutes
+      if (saved.speechRate) speechRate.value = saved.speechRate
+      if (saved.sectionLevel === 2 || saved.sectionLevel === 3 || saved.sectionLevel === 4) {
+        sectionLevel.value = saved.sectionLevel
+      }
+      if (saved.voice && (!providerStore.ttsEngine || voiceEngine(saved.voice) === providerStore.ttsEngine)) {
+        voiceCustom.value = true
+        voice.value = saved.voice
+      } else {
+        voice.value = pickVoice(providerStore.ttsEngine, course.audioVoice, providerStore.defaultVoice)
+      }
+      if (saved.qualityCheck !== undefined) qualityCheck.value = saved.qualityCheck
+      settingsSaved.value = saved.savedAt ? '已保存' : ''
+    } catch {
+      /* 后端没有这个接口或暂时连不上：用上面的值，不影响生成 */
+    }
+    settingsReady.value = true
+  },
+  { immediate: true },
+)
+
+/** 老师在设置里换了语音合成的服务商（或者服务商配置刚从后端取到）：音色换成那家的 */
+watch(
+  () => providerStore.ttsEngine,
+  (engine) => {
+    if (!voiceCustom.value && !courseHasMatchingAudio()) {
+      voice.value = providerStore.defaultVoice
+      return
+    }
+    voice.value = pickVoice(engine, voice.value, providerStore.defaultVoice)
+  },
+)
+
+/** 全局默认音色变化时，未单独指定音色且暂无匹配音频的章节自动跟随 */
+watch(
+  () => providerStore.defaultVoice,
+  (def) => {
+    if (!voiceCustom.value && !courseHasMatchingAudio()) {
+      voice.value = def
+    }
+  },
+)
+
+/** 要合成音频时先看语音合成配好没有，没配好就别发任务，直接说去哪配 */
+function ttsBlocked(): boolean {
+  if (!providerStore.ttsProblem) return false
+  ElMessage.warning(`${providerStore.ttsProblem}，请在「设置 → 模型服务 → 模型分配」中配置`)
+  return true
+}
+
+/** 改了就存（停手 0.6 秒后），不用另找「保存」按钮 */
+function scheduleSaveSettings() {
+  if (!settingsReady.value || !live.currentId) return
+  window.clearTimeout(saveTimer)
+  settingsSaved.value = '保存中…'
+  const id = live.currentId
+  saveTimer = window.setTimeout(async () => {
+    try {
+      await api.saveRunSettings(id, {
+        targetMinutes: targetMinutes.value || undefined,
+        sectionMinutes: sectionMinutes.value || undefined,
+        minKpMinutes: kpMode.value ? minKpMinutes.value : undefined,
+        speechRate: speechRate.value || undefined,
+        sectionLevel: sectionLevel.value,
+        voice: voiceCustom.value ? voice.value : undefined,
+        qualityCheck: qualityCheck.value,
+      })
+      if (live.currentId === id) settingsSaved.value = '已保存'
+    } catch (error) {
+      if (live.currentId === id) settingsSaved.value = ''
+      ElMessage.error(`参数保存失败：${error instanceof ApiError ? error.message : String(error)}`)
+    }
+  }, 600)
+}
+
+watch(minKpMinutes, (minVal) => {
+  if (!settingsReady.value || !kpMode.value) return
+  if (minVal > sectionMinutes.value) sectionMinutes.value = minVal
+})
+
+watch(sectionMinutes, (maxVal) => {
+  if (!settingsReady.value || !kpMode.value) return
+  if (maxVal < minKpMinutes.value) minKpMinutes.value = maxVal
+})
+
+watch([targetMinutes, sectionMinutes, minKpMinutes, speechRate, sectionLevel, qualityCheck], () => {
+  scheduleSaveSettings()
+})
+
+function onVoiceChange(value?: unknown) {
+  if (typeof value === 'string') {
+    const normalized = normalizeVoiceInput(providerStore.ttsEngine, value)
+    if (normalized) voice.value = normalized
+  }
+  voiceCustom.value = true
+  scheduleSaveSettings()
+}
+
+async function setAsDefaultVoice() {
+  const target = voice.value
+  if (!target || target === providerStore.defaultVoice || savingDefaultVoice.value) return
+  savingDefaultVoice.value = true
+  const ok = await providerStore.setDefaultVoice(target)
+  savingDefaultVoice.value = false
+  if (!ok) {
+    ElMessage.error('默认音色保存失败')
+    return
+  }
+  if (!courseHasMatchingAudio()) {
+    voiceCustom.value = false
+    scheduleSaveSettings()
+  }
+  ElMessage.success(`已将「${voiceDisplayName(target)}」设为默认音色`)
+}
+
+/** 这一门课的原课件。
+ *
+ *  先用后端记下的「课程 → 源课件」（导入的 PPT 开跑就记；旧版本导入的按同名文件找），
+ *  没有记录才退回课件包，而且课件包得真的在。
+ *  以前一律用课件包 + 从课名里抠章号：对导入的单个 PPT 点「重跑」，
+ *  实际跑的是课件包的第 1 章——跑的是别人的课，还要花钱。
+ *  后来课件包不在时还写死了 `data/ppt.zip` 兜底，安装版里起的任务必定「找不到输入文件」。
+ */
+const pptForRun = computed(() => live.jobSources[live.currentId] || live.source?.zip || '')
+const pptIsZip = computed(() => pptForRun.value.toLowerCase().endsWith('.zip'))
+
+const running = computed(() => live.activeJob)
+const rendering = computed(() => running.value?.kind === 'render')
+const autoRendering = computed(() => rendering.value || live.isRenderPending(courseId.value))
+const starting = ref('')
+
+/** 还没有幻灯片画面的章：解析文字并就地把每页渲染成图片（不调模型、不花钱） */
+async function renderImages() {
+  const id = live.currentId
+  if (!id || starting.value || running.value || autoRendering.value) return
+  starting.value = 'render'
+  try {
+    await live.loadJobKinds()
+    if (!pptForRun.value) {
+      ElMessage.error('未找到本课程的课件，请重新导入')
+      return
+    }
+    if (!(await ensureRenderer('render', pptForRun.value))) return
+    const payload: StartJobPayload = {
+      kind: 'render',
+      courseId: id,
+      ppt: pptForRun.value,
+      chapter: pptIsZip.value ? chapterNo.value : undefined,
+    }
+    const job = await live.startJob(payload)
+    if (!job) ElMessage.error(`启动失败：${live.error || '未知错误'}`)
+  } finally {
+    starting.value = ''
+  }
+}
+
+/** 时长改了没（没有课的时候不算"改过"） */
+const dirtyTime = computed(() => {
+  const course = live.currentCourse
+  if (!course) return false
+  const sectionChanged = Math.abs((course.sectionMinutes ?? 0) - Number(sectionMinutes.value)) > 0.05
+  // 按知识点分段只有单知识点上限起作用
+  if (kpMode.value) return sectionChanged
+  return Math.round(course.targetMinutes ?? 0) !== Number(targetMinutes.value) || sectionChanged
+})
+
+/** 读音改了：这一页的「朗读稿」跟着变。只换这一个字段，正在改的讲义、讲稿草稿不动 */
+async function onReadingsSaved() {
+  const id = live.currentId
+  const no = live.page?.index
+  if (!id || !no) return
+  try {
+    const fresh = await api.page(id, no)
+    if (live.page && live.page.index === no) live.page.speechText = fresh.speechText
+  } catch {
+    /* 下次翻页会取到 */
+  }
+}
+
+/** 现有音频的音色和选的不一样：重新生成音频后才换 */
+const voiceDirty = computed(() => {
+  const current = live.currentCourse?.audioVoice
+  return Boolean(current) && current !== voice.value
+})
+
+/** 现有讲稿的分组层级和选的不一样（老产物多是按小节分的）：重新生成讲稿后才按新的分 */
+const dirtyLevel = computed(() => {
+  const course = live.currentCourse
+  return Boolean(course?.sectionLevel) && course?.sectionLevel !== sectionLevel.value
+})
+
+/** 生成参数抽屉：默认收起，给舞台多留 ~120px 垂直空间 */
+const paramsOpen = ref(false)
+const hasPendingParams = computed(() => {
+  if (voiceDirty.value) return true
+  return Boolean(total.value && !preflightOnly.value && (dirtyTime.value || dirtyLevel.value))
+})
+const showParamDot = computed(() => Boolean(hasPendingParams.value || (total.value && !preflightOnly.value) || voiceOptions.value.length))
+const paramsToggleTitle = computed(() => {
+  if (voiceDirty.value) return '音色已改，需重新生成音频'
+  if (total.value && !preflightOnly.value && dirtyTime.value) return '时长参数已改，重新生成讲稿后生效'
+  if (total.value && !preflightOnly.value && dirtyLevel.value) return '分段层级已改，重新生成讲稿后生效'
+  const vName = voiceDisplayName(voice.value)
+  return vName ? `展开生成参数（当前音色：${vName}）` : '展开生成参数'
+})
+
+/** 章节号：从课程名里抠（「第5章 数字视频技术与应用」→ 5） */
+const chapterNo = computed(() => chapterNumberOf(live.currentCourse?.title))
+
+async function run(kind: string, opts: { withTime?: boolean } = {}) {
+  if ((kind === 'full' || kind === 'media' || kind === 'tts') && ttsBlocked()) return
+  if (kind === 'video' && live.currentCourse?.hasAudio) {
+    const stalePages = live.currentCourse.audioStalePages ?? 0
+    const curVoice = live.currentCourse.audioVoice || ''
+    const voiceMismatch = Boolean(curVoice && voice.value && curVoice !== voice.value)
+    if (stalePages > 0 || voiceMismatch) {
+      const reasons: string[] = []
+      if (voiceMismatch) {
+        const curName = voiceDisplayName(curVoice)
+        const nextName = voiceDisplayName(voice.value)
+        reasons.push(`现有音频是「${curName}」（与所选「${nextName}」不同）`)
+      }
+      if (stalePages > 0) {
+        reasons.push(`有 ${stalePages} 页讲稿在音频合成后已更新`)
+      }
+      try {
+        await ElMessageBox.confirm(
+          `${reasons.join('，且')}。「重新生成视频」不会重新合成音频，只会沿用现有旧音频拼接画面。建议先「重新生成音频」，再合成视频。`,
+          '现有音频不是最新',
+          { confirmButtonText: '仍只合成视频', cancelButtonText: '取消', type: 'warning' },
+        )
+      } catch {
+        return
+      }
+    }
+  }
+  starting.value = kind
+  const payload: Record<string, unknown> = { kind, courseId: live.currentId }
+  if (kind === 'notes' || kind === 'full' || kind === 'dry-run') {
+    // 这门课用哪份课件以后端为准：记录可能是这次打开界面之后才记下的
+    await live.loadJobKinds()
+    if (!pptForRun.value) {
+      starting.value = ''
+      ElMessage.error('未找到本课程的课件，请重新导入')
+      return
+    }
+    payload.ppt = pptForRun.value
+    // 章节号只对课件包有意义；单个课件文件没有章可挑
+    if (pptIsZip.value) payload.chapter = chapterNo.value
+  }
+  if (kind === 'notes' || kind === 'full') {
+    payload.qualityCheck = qualityCheck.value
+    if (noResume.value) payload.noResume = true
+    if (opts.withTime) {
+      // 输入框被清空时值是 null：不传，让后端用默认值，别把 0 发过去
+      if (targetMinutes.value && !kpMode.value) payload.chapterMinutes = Number(targetMinutes.value)
+      if (sectionMinutes.value) payload.sectionMinutes = Number(sectionMinutes.value)
+      if (speechRate.value) payload.speechRate = Number(speechRate.value)
+      payload.sectionLevel = sectionLevel.value
+    }
+  }
+  if (kind === 'full' || kind === 'media' || kind === 'tts') {
+    payload.voice = voice.value
+  }
+  if (kind === 'full' || kind === 'media' || kind === 'video') {
+    payload.minKpMinutes = Number(minKpMinutes.value)
+    if (mergeChapterVideo.value) {
+      payload.mergeChapterVideo = true
+      payload.noChapterVideo = false
+    } else {
+      payload.noChapterVideo = true
+    }
+  }
+  const job = await live.startJob(payload as never)
+  starting.value = ''
+  if (!job) {
+    ElMessage.error(`启动失败：${live.error || '未知错误'}`)
+    return
+  }
+  if (kind === 'full') ElMessage.success(`已开始：${job.title}（讲义 → 音频 → 微课短视频，已完成的部分会复用）`)
+  else if (kind === 'media') ElMessage.success(`已开始：${job.title}（音频 → 微课视频，未改动页自动复用）`)
+  else ElMessage.success(opts.withTime && targetMinutes.value && !kpMode.value ? `已按 ${targetMinutes.value} 分钟重新生成` : `已开始：${job.title}`)
+}
+
+/**
+ * 音视频合并按钮的名字跟着产物状态走：还没有视频就是「生成音视频」，
+ * 已有成片是「重新生成音视频」，分页片段做了一半是「继续生成音视频」。
+ */
+const mediaLabel = computed(() => {
+  const a = live.currentCourse?.artifacts
+  if ((a?.knowledgeVideos ?? 0) > 0 || a?.video) return '重新生成音视频'
+  if (a?.clips) return '继续生成音视频'
+  return '生成音视频'
+})
+
+/** 只重做这一页的音频，并更新成片里对应的片段（其余页不动） */
+async function resynthPage() {
+  const index = live.page?.index
+  if (!index) return
+  if (live.notesDirty || live.scriptDirty) {
+    ElMessage.warning(live.scriptDirty ? '讲稿尚未保存，请先保存' : '讲义尚未保存，请先保存')
+    return
+  }
+  if (ttsBlocked()) return
+  try {
+    await ElMessageBox.confirm(
+      `将重新合成第 ${index} 页的音频并更新对应视频片段，按用量计费。是否继续？`,
+      '重新合成本页',
+      { confirmButtonText: '重新合成', cancelButtonText: '取消', type: 'warning' },
+    )
+  } catch {
+    return
+  }
+  starting.value = 'page'
+  const job = await live.startJob({
+    kind: 'page', courseId: live.currentId, pages: String(index), voice: voice.value,
+    minKpMinutes: Number(minKpMinutes.value),
+  } as never)
+  starting.value = ''
+  if (!job) {
+    ElMessage.error(`启动失败：${live.error || '未知错误'}`)
+    return
+  }
+  ElMessage.success(`已开始重新合成第 ${index} 页`)
+}
+
+/**
+ * 只重新生成这一页的讲义与讲稿，其余页不动。
+ * 时长、语速、分组都不传：后端沿用这一章上次生成时的设置（`cli.inherit_pacing_args`），这一页和别的页口径一致。
+ * 现有的讲义、讲稿后端开跑前先存进历史版本（`server._backup_before_regen`），生成完不满意能还原。
+ */
+async function regenPage() {
+  const index = live.page?.index
+  if (!index) return
+  if (live.notesDirty || live.scriptDirty) {
+    ElMessage.warning('有未保存的修改，请先保存')
+    return
+  }
+  try {
+    await ElMessageBox.confirm(
+      `将重新生成第 ${index} 页的讲义与讲稿，按用量计费。现有内容会被覆盖，可在历史版本中还原；本页音频需重新合成。`,
+      '重新生成本页讲义与讲稿',
+      { confirmButtonText: '重新生成', cancelButtonText: '取消', type: 'warning' },
+    )
+  } catch {
+    return
+  }
+  starting.value = 'page-notes'
+  // 这门课用哪份课件以后端为准（同整章生成）
+  await live.loadJobKinds()
+  if (!pptForRun.value) {
+    starting.value = ''
+    ElMessage.error('未找到本课程的课件，请重新导入')
+    return
+  }
+  const payload: StartJobPayload = {
+    kind: 'notes',
+    courseId: live.currentId,
+    ppt: pptForRun.value,
+    pages: String(index),
+    regenPages: String(index),
+    qualityCheck: qualityCheck.value,
+  }
+  if (pptIsZip.value) payload.chapter = chapterNo.value
+  const job = await live.startJob(payload)
+  starting.value = ''
+  if (!job) {
+    ElMessage.error(`启动失败：${live.error || '未知错误'}`)
+    return
+  }
+  ElMessage.success(`已开始重新生成第 ${index} 页的讲义与讲稿`)
+}
+
+/** 「重新识别本页」正在跑哪一种；空串 = 没在跑 */
+const recognizing = ref<'' | 'extract' | 'vision'>('')
+
+/**
+ * 重新取这一页的课件原文。extract = 从课件文件重新读文字层（不花钱）；
+ * vision = 读图模型把画面上的字转写出来（计费，先确认）。只换原文，讲义与讲稿不动。
+ */
+async function refreshRawText(mode: 'extract' | 'vision') {
+  const id = live.currentId
+  const index = live.page?.index
+  if (!id || !index || recognizing.value) return
+  if (mode === 'vision') {
+    try {
+      await ElMessageBox.confirm(
+        `将用读图模型识别第 ${index} 页画面上的文字，按用量计费。识别结果会替换本页的课件原文，讲义与讲稿不会改动。`,
+        '读图模型识别本页原文',
+        { confirmButtonText: '识别', cancelButtonText: '取消', type: 'warning' },
+      )
+    } catch {
+      return
+    }
+  }
+  recognizing.value = mode
+  try {
+    const payload: { mode: 'extract' | 'vision'; ppt?: string; chapter?: number } = { mode }
+    if (mode === 'extract') {
+      // 这门课用哪份课件以后端为准（同整章生成）；前端没有就让后端按上次生成的那份找
+      await live.loadJobKinds()
+      if (pptForRun.value) {
+        payload.ppt = pptForRun.value
+        if (pptIsZip.value) payload.chapter = chapterNo.value
+      }
+    }
+    const fresh = await api.refreshRawText(id, index, payload)
+    // 只换原文这两个字段，正在改的讲义、讲稿草稿不动
+    if (live.currentId === id && live.page && live.page.index === index) {
+      live.page.rawText = fresh.rawText
+      live.page.rawSource = fresh.rawSource
+    }
+    if (mode === 'vision') {
+      ElMessage.success(`已识别第 ${index} 页原文`)
+    } else {
+      ElMessage.success(`已重新提取第 ${index} 页原文`)
+    }
+  } catch (error) {
+    ElMessage.error(error instanceof ApiError ? error.message : String(error))
+  } finally {
+    recognizing.value = ''
+  }
+}
+
+async function stop() {
+  if (!running.value) return
+  const stopped = await live.stopJob(running.value.id)
+  ElMessage.warning(stopped?.note ?? '已请求停止')
+}
+</script>
+
+<template>
+  <div class="editor-shell">
+    <!-- 顶部课程工作区栏：与课程页保持同一排切换入口，左侧放幻灯片栏折叠按钮 -->
+    <header class="ws-head">
+      <div class="ws-head-left">
+        <button
+          type="button"
+          class="side-toggle"
+          :class="{ on: railOpen, collapsed: !railOpen }"
+          :aria-expanded="railOpen"
+          :title="railOpen ? '收起幻灯片栏' : '展开幻灯片栏'"
+          :aria-label="railOpen ? '收起幻灯片栏' : '展开幻灯片栏'"
+          @click="railOpen = !railOpen"
+        >
+          <AppIcon name="panel" :size="15" />
+          <span v-if="!railOpen" class="side-toggle-label">幻灯片</span>
+        </button>
+        <span class="ws-title" :title="workspaceTitle">{{ workspaceTitle }}</span>
+        <span v-if="workspaceSub" class="ws-sub" :title="pptFileName">{{ workspaceSub }}</span>
+        <span class="chip chip--accent">编辑讲义</span>
+      </div>
+      <div class="ws-head-actions">
+        <el-button size="small" @click="goWorkspace('slides')">
+          <AppIcon name="arrow-left" :size="13" /> 返回课件
+        </el-button>
+      </div>
+    </header>
+
+    <div class="editor-page" :class="{ dragging, 'rail-off': !railOpen }" :style="{ '--notes-w': `${notesWidth}px` }">
+    <!-- 左：真实页列表 -->
+    <aside class="rail">
+      <div class="rail-head">
+        <span class="panel-label">幻灯片</span>
+        <span class="mono num count">{{ total }}</span>
+        <button
+          v-if="reviewPageCount"
+          type="button"
+          class="rail-rv-filter num"
+          :class="{ on: reviewOnly }"
+          :aria-pressed="reviewOnly"
+          :title="reviewOnly ? '点击显示全部幻灯片' : `只看 ${reviewPageCount} 页待复核幻灯片`"
+          @click="reviewOnly = !reviewOnly"
+        >
+          <AppIcon name="triangle-alert" :size="11" />
+          <span>待复核 {{ reviewPageCount }}</span>
+        </button>
+        <span class="spacer" />
+        <button
+          type="button"
+          class="rail-collapse"
+          title="收起幻灯片栏"
+          aria-label="收起幻灯片栏"
+          @click="railOpen = false"
+        >
+          <AppIcon name="chevron-left" :size="14" />
+        </button>
+      </div>
+      <div class="thumbs">
+        <p v-if="!total" class="rail-empty muted">暂无页面</p>
+        <template v-for="(g, gi) in groups" :key="`${gi}-${g.section}`">
+          <div v-if="g.section" class="group" :title="g.section">{{ g.section }}</div>
+          <button
+            v-for="row in g.pages"
+            :key="row.index"
+            type="button"
+            class="thumb"
+            :class="{ on: row.index === pageNo, 'has-review': (row.review?.length ?? 0) > 0 }"
+            @click="go(row.index)"
+          >
+            <span class="no num">{{ String(row.index).padStart(2, '0') }}</span>
+            <span class="sheet">
+              <!-- 真渲染图（API 的 pageRows 里就带 imageUrl）。以前这里是几条灰色骨架，
+                   老师找"第 12 页那张图"只能靠标题猜。loading=lazy：39 页不会一起下载。 -->
+              <img
+                v-if="row.imageUrl"
+                class="thumb-img"
+                :src="fileUrl(row.imageUrl)"
+                :alt="`第 ${row.index} 页`"
+                :title="row.topic || `第 ${row.index} 页`"
+                loading="lazy"
+                decoding="async"
+              />
+              <template v-else>
+                <b :title="row.topic || `第 ${row.index} 页`">{{ row.topic || `第 ${row.index} 页` }}</b>
+                <i class="line" />
+                <i class="line short" />
+              </template>
+            </span>
+            <span class="badges">
+              <span
+                v-if="row.review?.length"
+                class="badge-rv num"
+                :title="row.review.map((f) => `${f.kind}：${f.detail}`).join('\n')"
+              >
+                复核{{ row.review.length > 1 ? row.review.length : '' }}
+              </span>
+              <span v-if="row.usedVision" class="badge-ico" title="已使用视觉模型解析">
+                <AppIcon name="eye" :size="11" />
+              </span>
+              <!-- 只标超出 10% 以上的页：10% 以内生成流程本来就不压缩，标出来只会让人以为出了问题 -->
+              <span v-if="row.severe" class="dot warn" title="超出字数上限 10% 以上" />
+            </span>
+          </button>
+        </template>
+      </div>
+    </aside>
+
+    <!-- 中：完整的幻灯片 + 统一控制条 + 本页指标与生成操作 -->
+    <main class="stage-col">
+      <div class="stage" @wheel="onStageWheel">
+        <!-- 没有逐页数据：合并文本抽取与画面渲染为一个免费入口，完成后即可直接看 PPT -->
+        <div v-if="!total" class="no-data">
+          <span class="no-data-icon"><AppIcon name="presentation" :size="22" /></span>
+          <h2>{{ autoRendering ? '正在自动渲染课件画面…' : '这一章还没有页面' }}</h2>
+          <p v-if="autoRendering">
+            正在后台抽取文字并渲染每页幻灯片画面，不调用模型、不花钱，完成后将自动显示。
+          </p>
+          <p v-else>
+            点击「解析并渲染画面」：一次性抽取每页文字并渲染幻灯片画面，不调用模型、不花钱。
+            完成后即可逐页浏览，再决定要不要生成讲义与讲稿。
+          </p>
+          <el-button
+            v-if="autoRendering"
+            type="primary"
+            loading
+            disabled
+          >
+            正在自动渲染画面…
+          </el-button>
+          <el-button
+            v-else
+            type="primary"
+            :loading="starting === 'render'"
+            :disabled="!!running"
+            @click="renderImages"
+          >
+            解析并渲染画面
+          </el-button>
+          <p v-if="running && !rendering" class="muted">有任务正在运行，结束后再开始</p>
+        </div>
+        <img
+          v-else-if="page?.imageUrl"
+          class="slide-img"
+          :src="fileUrl(page.imageUrl)"
+          :alt="`第 ${pageNo} 页渲染图`"
+        />
+        <div v-else class="slide-text-card">
+          <div class="stc-head">
+            <span class="chip chip--accent num">第 {{ pageNo }} / {{ total }} 页</span>
+            <span v-if="page?.section && page.section !== '未编号' && stripSectionPrefix(page.section)" class="stc-sec" :title="page.section">{{ stripSectionPrefix(page.section) }}</span>
+            <span class="spacer" />
+            <span v-if="autoRendering" class="chip chip--accent">正在自动渲染 PPT 画面…</span>
+            <span v-else class="chip chip--outline">课件文字预览</span>
+          </div>
+          <h2 class="stc-title" :title="page?.topic || `第 ${pageNo} 页`">
+            {{ page?.topic || `第 ${pageNo} 页` }}
+          </h2>
+          <div class="stc-body" @wheel="onCardWheel">
+            <p v-if="live.pageLoading && !page" class="muted">加载中</p>
+            <pre v-else-if="page?.rawText?.trim()" class="stc-raw">{{ page.rawText }}</pre>
+            <p v-else class="muted">本页未提取到文字内容（可能为封面或纯图片页）</p>
+          </div>
+          <div class="stc-foot">
+            <el-button v-if="autoRendering" size="small" loading disabled>
+              正在自动渲染画面，完成后自动显示…
+            </el-button>
+            <el-button v-else size="small" :loading="starting === 'render'" :disabled="!!running" @click="renderImages">
+              <AppIcon name="presentation" :size="13" /> 解析并渲染画面
+            </el-button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 翻页与试听控制条：与「课件」页控制条同构 -->
+      <div class="controls">
+        <div class="ctrl-transport">
+          <el-button size="small" title="上一页（← / 滚轮上）" :disabled="pageNo <= 1" @click="go(pageNo - 1)">
+            <AppIcon name="skip-back" :size="14" />
+          </el-button>
+          <el-button
+            v-if="pageAudioUrl"
+            size="small"
+            :type="pageAudioPlaying ? 'primary' : 'default'"
+            :plain="pageAudioPlaying"
+            @click="togglePageAudio"
+          >
+            <AppIcon :name="pageAudioPlaying ? 'pause' : 'volume'" :size="14" />
+            {{ pageAudioPlaying ? `暂停（${formatDuration(pageAudioTime)}）` : '试听本页音频' }}
+          </el-button>
+          <el-button size="small" title="下一页（→ / 滚轮下）" :disabled="total ? pageNo >= total : true" @click="go(pageNo + 1)">
+            <AppIcon name="skip-forward" :size="14" />
+          </el-button>
+        </div>
+        <span class="where" :title="[whereLabel, page?.topic].filter(Boolean).join(' · ') || undefined">
+          <span class="where-pg num"><b>{{ pageNo }}</b><span class="muted"> / {{ total }}</span></span>
+          <span v-if="currentRow?.pageKind && currentRow.pageKind !== 'content'" class="chip chip--accent">{{ currentRow.pageKindLabel }}</span>
+          <span v-if="whereLabel" class="muted" :title="whereLabel"> · {{ whereLabel }}</span>
+          <span v-if="page?.topic" class="topic" :title="page.topic"> · {{ page.topic }}</span>
+        </span>
+        <span class="spacer" />
+        <span v-if="preflightOnly" class="chip chip--warn">未生成讲义</span>
+        <span
+          v-else-if="page"
+          class="chip"
+          :class="page.severe ? 'chip--danger' : page.over ? 'chip--warn' : 'chip--ok'"
+        >
+          {{ page.severe ? '超出 10% 以上' : page.over ? '略超（10% 以内）' : '正常' }}
+        </span>
+      </div>
+
+      <div class="under">
+        <!-- 本页指标：一行紧凑的遥测条，不抢舞台空间（没有页时不显示一堆 0） -->
+        <div v-if="page" class="metrics-line">
+          <div class="metrics-items">
+            <span v-if="preflightOnly" class="m"><em>文本</em><b class="num">{{ page?.textChars ?? 0 }}</b> 字</span>
+            <span class="m"><em>讲义</em><b class="num">{{ page?.notesChars ?? 0 }}</b> 字</span>
+            <span class="m"><em>讲稿</em><b class="num">{{ page?.chars ?? 0 }}</b> 字</span>
+            <span class="m"><em>上限</em><b class="num">{{ page?.budget ?? 0 }}</b> 字</span>
+            <span class="m"><em>时长</em><b class="num">{{ formatDuration(page?.seconds ?? 0) }}</b></span>
+            <span class="m"><em>字幕</em><b class="num">{{ page?.subtitles ?? 0 }}</b> 条</span>
+            <span v-if="page?.needsVision" class="chip chip--outline">需视觉模型</span>
+            <span v-if="page?.usedVision" class="chip chip--outline">已用视觉模型</span>
+            <span v-for="(r, i) in page?.review ?? []" :key="i" class="chip chip--warn" :title="r.detail">
+              质量检查·{{ r.kind }}
+            </span>
+          </div>
+        </div>
+
+        <audio
+          v-if="pageAudioUrl"
+          ref="pageAudioEl"
+          class="hidden-audio"
+          :src="pageAudioUrl"
+          preload="none"
+          @timeupdate="onPageAudioTime"
+          @ended="stopPageAudio"
+        />
+
+        <!-- 视频长短 + 生成：默认只露出一行主操作栏，参数设置按需展开 -->
+        <div class="runbar">
+          <div class="rb-actions">
+            <el-button
+              size="small"
+              type="primary"
+              :loading="starting === 'full'"
+              :disabled="!!running"
+              title="依次生成讲义与讲稿、合成音频、合成视频；未勾选忽略缓存时已完成部分会自动复用"
+              @click="run('full', { withTime: true })"
+            >
+              <AppIcon name="film" :size="13" /> 一键生成到视频<em class="paid">计费</em>
+            </el-button>
+            <el-button
+              size="small"
+              type="primary"
+              plain
+              :loading="starting === 'notes'"
+              :disabled="!!running"
+              @click="run('notes', { withTime: true })"
+            >
+              <AppIcon name="wand" :size="13" />
+              {{ !total || preflightOnly ? '生成讲义与讲稿' : dirtyTime && targetMinutes && !kpMode ? `按 ${targetMinutes} 分钟重新生成讲稿` : '重新生成讲义与讲稿' }}<em class="paid">计费</em>
+            </el-button>
+            <el-button size="small" :disabled="!total || preflightOnly" @click="readingsOpen = true">
+              <AppIcon name="languages" :size="13" /> 读音
+            </el-button>
+            <el-button
+              size="small"
+              type="primary"
+              plain
+              :loading="starting === 'media'"
+              :disabled="!!running || !total || preflightOnly"
+              title="按最新讲稿与所选音色合成音频（未改动页自动复用），并接着合成微课视频"
+              @click="run('media')"
+            >
+              <AppIcon name="monitor-play" :size="13" /> {{ mediaLabel }}<em class="paid">计费</em>
+            </el-button>
+
+            <button
+              type="button"
+              class="params-toggle"
+              :class="{ on: paramsOpen }"
+              :aria-expanded="paramsOpen"
+              :title="paramsToggleTitle"
+              @click="paramsOpen = !paramsOpen"
+            >
+              <AppIcon name="sliders" :size="13" />
+              <span class="num">参数设置 · {{ kpMode ? (minKpMinutes > 0 ? `每知识点 ${minKpMinutes}~${sectionMinutes}分` : `每知识点 ≤${sectionMinutes}分`) : `${targetMinutes}分` }}</span>
+              <span v-if="showParamDot" class="param-dot" :class="{ warn: hasPendingParams }" />
+              <AppIcon :name="paramsOpen ? 'chevron-up' : 'chevron-down'" :size="13" />
+            </button>
+          </div>
+
+          <div class="rb-micro-hint">
+            <span class="rb-micro-text">
+              <template v-if="minKpMinutes > 0">
+                按知识点生成独立短视频（≥{{ minKpMinutes }}分钟独立成片，&lt;{{ minKpMinutes }}分钟自动并入同节相邻知识点，不合并整章长视频）
+              </template>
+              <template v-else>
+                按知识点生成独立短视频（不合并短知识点，每个知识点独立成片，不合并整章长视频）
+              </template>
+            </span>
+            <el-checkbox
+              v-model="mergeChapterVideo"
+              size="small"
+              class="merge-chap-chk"
+              title="勾选后除按知识点微课短视频外，额外合并一份整章单文件 video.mp4"
+            >
+              同时合并整章单文件视频
+            </el-checkbox>
+          </div>
+
+          <Transition name="rb-expand">
+            <div v-if="paramsOpen" class="rb-params">
+              <div class="rb-row">
+                <span v-if="!kpMode" class="rb-pair">
+                  <AppIcon name="timer" :size="14" class="rb-ico" />
+                  <span class="rb-label">目标时长</span>
+                  <el-input-number v-model="targetMinutes" :value-on-clear="45" :min="1" :max="600" size="small" controls-position="right" class="num-w-md" />
+                  <span class="rb-unit">分钟</span>
+                </span>
+                <!-- 按知识点分段不限整章时长：只把生成后的总时长写出来 -->
+                <span v-else-if="total && !preflightOnly && live.currentCourse?.time" class="rb-pair">
+                  <AppIcon name="timer" :size="14" class="rb-ico" />
+                  <span class="rb-label">预计总时长</span>
+                  <b class="num">{{ live.currentCourse.time }}</b>
+                </span>
+                <span v-if="kpMode" class="rb-pair" title="短于此时长的知识点自动并入同节相邻知识点；设为 0 表示不合并">
+                  <span class="rb-key">单知识点下限</span>
+                  <el-input-number v-model="minKpMinutes" :value-on-clear="1" :min="0" :max="30" :step="0.5" size="small" controls-position="right" class="num-w-sm" />
+                  <span class="rb-unit">分钟</span>
+                </span>
+                <span class="rb-pair">
+                  <span class="rb-key">{{ sectionLevel === 4 ? '单知识点上限' : '单节上限' }}</span>
+                  <el-input-number v-model="sectionMinutes" :value-on-clear="3" :min="0.5" :max="120" :step="0.5" size="small" controls-position="right" class="num-w-sm" />
+                  <span class="rb-unit">分钟</span>
+                </span>
+                <span class="rb-pair">
+                  <span class="rb-key">语速</span>
+                  <el-input-number v-model="speechRate" :value-on-clear="244" :min="60" :max="600" :step="1" size="small" controls-position="right" class="num-w-sm" />
+                  <span class="rb-unit">字/分</span>
+                </span>
+                <span class="rb-pair">
+                  <span class="rb-key">分段</span>
+                  <el-select v-model="sectionLevel" size="small" class="level-select">
+                    <el-option :value="2" :label="levelName(2)" />
+                    <el-option :value="3" :label="levelName(3)" />
+                    <el-option :value="4" label="按知识点" />
+                  </el-select>
+                </span>
+              </div>
+
+              <div class="rb-row">
+                <span class="rb-pair rb-pair--voice">
+                  <AppIcon name="volume" :size="14" class="rb-ico" />
+                  <span class="rb-key">音色</span>
+                  <template v-if="voiceOptions.length">
+                    <el-select
+                      v-model="voice"
+                      size="small"
+                      class="voice-select"
+                      :filterable="providerStore.ttsEngine === 'openai'"
+                      :allow-create="providerStore.ttsEngine === 'openai'"
+                      default-first-option
+                      @change="onVoiceChange"
+                    >
+                      <el-option v-for="v in voiceOptions" :key="v.id" :value="v.id" :label="v.name">
+                        <span class="voice-opt">
+                          <span>{{ v.name }}</span>
+                          <span v-if="v.id === providerStore.defaultVoice" class="voice-opt-default">默认</span>
+                        </span>
+                      </el-option>
+                    </el-select>
+                    <VoicePreviewButton :voice="voice" />
+                    <span
+                      v-if="isDefaultVoice"
+                      class="chip chip--outline"
+                      title="新建或未单独指定音色的章节默认使用此音色"
+                    >默认</span>
+                    <el-button
+                      v-else
+                      size="small"
+                      text
+                      type="primary"
+                      class="voice-default-btn"
+                      :loading="savingDefaultVoice"
+                      @click="setAsDefaultVoice"
+                    >设为默认</el-button>
+                  </template>
+                  <span v-else class="chip chip--warn" :title="providerStore.ttsProblem">未配置语音合成</span>
+                </span>
+                <span class="rb-checks">
+                  <el-checkbox v-model="qualityCheck" size="small">质量检查</el-checkbox>
+                  <el-checkbox v-model="noResume" size="small" title="忽略已生成的讲义与讲稿缓存，强制全部重新生成">忽略缓存重算</el-checkbox>
+                </span>
+                <div v-if="(total && !preflightOnly) || voiceDirty || settingsSaved" class="rb-status">
+                  <!-- 还没生成过（含只做过预检）：没有「生成结果」可比，不显示「一致 / 未生效」 -->
+                  <template v-if="total && !preflightOnly">
+                    <span v-if="dirtyTime" class="chip chip--warn" title="参数已保存；重新生成后才会用到">已修改，未生效</span>
+                    <span
+                      v-else-if="dirtyLevel"
+                      class="chip chip--warn"
+                      :title="`重新生成讲稿后${levelName(sectionLevel)}分组`"
+                    >现有讲稿{{ levelShort(live.currentCourse?.sectionLevel) }}分组</span>
+                    <span v-else class="chip chip--ok">与生成结果一致</span>
+                  </template>
+                  <span
+                    v-if="voiceDirty"
+                    class="chip chip--warn"
+                    :title="`重新生成音频后换成${voiceDisplayName(voice)}`"
+                  >现有音频是{{ voiceDisplayName(live.currentCourse?.audioVoice) }}</span>
+                  <span v-if="settingsSaved" class="saved-hint">{{ settingsSaved }}</span>
+                </div>
+              </div>
+            </div>
+          </Transition>
+
+          <!-- 正在跑的任务：进度来自进程日志 -->
+          <div v-if="running" class="rb-live">
+            <span class="chip chip--accent">{{ running.title }}</span>
+            <span class="mono live-stage">{{ running.progress.stage || '启动中' }}</span>
+            <span class="num live-pages">
+              {{ running.progress.done ?? 0 }}/{{ running.progress.total ?? '?' }} 页
+            </span>
+            <span
+              v-if="(running.promptTokens ?? 0) + (running.completionTokens ?? 0) > 0"
+              class="num live-cost"
+            >{{ formatCount(running.promptTokens ?? 0) }} 输入 · {{ formatCount(running.completionTokens ?? 0) }} 输出</span>
+            <el-progress
+              :percentage="running.progress.percent ?? 0"
+              :stroke-width="6"
+              :show-text="false"
+              style="flex: 1; min-width: 80px"
+            />
+            <el-button size="small" @click="stop">停止</el-button>
+          </div>
+          <!-- 别的课在跑：只提示，不挡这门课（不同课程的任务可以同时进行） -->
+          <p v-for="j in live.otherJobs" :key="j.id" class="other-job muted">
+            另一门课正在运行：{{ j.courseId }} · {{ j.title }}
+            <span v-if="j.progress.total" class="num">{{ j.progress.done ?? 0 }}/{{ j.progress.total }}</span>
+          </p>
+        </div>
+      </div>
+    </main>
+
+    <!-- 可拖动的分隔线：拖它改讲义宽度（键盘 ← → 也行） -->
+    <div
+      class="splitter"
+      :class="{ on: dragging }"
+      role="separator"
+      aria-orientation="vertical"
+      :aria-valuenow="Math.round(notesWidth)"
+      :aria-valuemin="NOTES_MIN"
+      tabindex="0"
+      title="调整讲义宽度"
+      @mousedown="startDrag"
+      @keydown.left.prevent="nudgeNotes(40)"
+      @keydown.right.prevent="nudgeNotes(-40)"
+    >
+      <span class="grip"></span>
+    </div>
+
+    <!-- 右：讲义（可编辑，占满高度）。没有页时说明"还没有讲义"，别给一个空编辑框 -->
+    <aside class="notes-col">
+      <div v-if="!total && !page" class="notes-empty">
+        <span class="notes-empty-ico"><AppIcon name="file" :size="22" /></span>
+        <p>暂无讲义</p>
+      </div>
+      <template v-else>
+        <div class="ed-head">
+          <div class="ed-tabs" role="tablist" aria-label="本页内容">
+            <button type="button" role="tab" :aria-selected="tab === 'notes'" class="ed-tab" :class="{ on: tab === 'notes' }" @click="tab = 'notes'">讲义</button>
+            <button type="button" role="tab" :aria-selected="tab === 'speech'" class="ed-tab" :class="{ on: tab === 'speech' }" @click="tab = 'speech'">讲稿</button>
+            <button type="button" role="tab" :aria-selected="tab === 'subtitle'" class="ed-tab" :class="{ on: tab === 'subtitle' }" @click="tab = 'subtitle'">字幕</button>
+            <button type="button" role="tab" :aria-selected="tab === 'raw'" class="ed-tab" :class="{ on: tab === 'raw' }" @click="tab = 'raw'">课件原文</button>
+          </div>
+          <span class="spacer" />
+          <div v-if="tab === 'notes'" class="ed-mode" role="group" aria-label="讲义视图">
+            <button type="button" :class="{ on: !notesPreview }" :aria-pressed="!notesPreview" @click="notesPreview = false">编辑</button>
+            <button type="button" :class="{ on: notesPreview }" :aria-pressed="notesPreview" @click="notesPreview = true">预览</button>
+          </div>
+        </div>
+
+        <template v-if="tab === 'notes'">
+          <ul v-if="reviewItems.length" class="ed-review">
+            <li v-for="(r, i) in reviewItems" :key="r.id ?? i">
+              <span class="chip chip--warn">{{ r.kind }}</span>
+              <span class="ed-review-text">{{ r.detail }}</span>
+              <el-button v-if="r.id" size="small" text :loading="markingReview === r.id" @click="resolveReview(r.id)">标记已复核</el-button>
+            </li>
+          </ul>
+          <textarea
+            v-if="!notesPreview"
+            v-model="live.notesDraft"
+            class="editor-area"
+            spellcheck="false"
+            placeholder="# 小节标题&#10;- 要点&#10;> AI 补充：…"
+            @input="live.notesDirty = true"
+          />
+          <div v-else class="preview">
+            <template v-for="(b, i) in blocks" :key="i">
+              <h3 v-if="b.kind === 'heading'">{{ b.text }}</h3>
+              <p v-else-if="b.kind === 'paragraph'" class="p">{{ b.text }}</p>
+              <p v-else-if="b.kind === 'bullet'" class="bullet"><i /><span>{{ b.text }}</span></p>
+              <blockquote v-else-if="b.kind === 'extra'" class="extra">
+                <span class="extra-tag">不计入视频</span>
+                <span>{{ b.text }}</span>
+              </blockquote>
+              <blockquote v-else class="ai">
+                <span class="ai-tag">AI 补充</span>
+                <span>{{ b.text }}</span>
+              </blockquote>
+            </template>
+          </div>
+          <!-- 历史版本：备份一直在磁盘上（.work/notes-backup），支持先预览内容再还原 -->
+          <details v-if="live.history?.revisions?.length" class="history">
+            <summary>
+              <AppIcon name="history" :size="13" />
+              <span>历史版本 · {{ live.history.revisions.length }}</span>
+              <AppIcon name="chevron-down" :size="13" class="hist-chev" />
+            </summary>
+            <ul class="rev-list">
+              <li v-for="rev in live.history.revisions" :key="rev.name">
+                <div class="rev-row">
+                  <span class="mono num">{{ rev.at }}</span>
+                  <span class="muted">{{ rev.chars }} 字 · {{ rev.kb }} KB</span>
+                  <span class="spacer" />
+                  <el-button
+                    v-if="rev.text !== undefined"
+                    size="small"
+                    text
+                    @click="previewNoteRev = previewNoteRev === rev.name ? '' : rev.name"
+                  >
+                    {{ previewNoteRev === rev.name ? '收起' : '预览' }}
+                  </el-button>
+                  <el-button size="small" text type="primary" :loading="live.saving" @click="restore(rev.name)">
+                    还原
+                  </el-button>
+                </div>
+                <pre v-if="previewNoteRev === rev.name" class="rev-preview">{{ rev.text || '（空）' }}</pre>
+              </li>
+            </ul>
+          </details>
+          <div class="ed-foot">
+            <el-checkbox v-if="page?.script" v-model="syncScript" size="small">同步更新讲稿</el-checkbox>
+            <span class="spacer" />
+            <span v-if="live.notesDirty" class="chip chip--warn">未保存</span>
+            <span v-else-if="live.lastSaved && !live.lastSaved.unchanged" class="chip chip--ok">已保存</span>
+            <!-- 只预检过的章没有整章讲义，单做一页会让别的页只剩课件原文：这时不给这个按钮 -->
+            <el-button
+              v-if="total && !preflightOnly"
+              size="small"
+              :loading="starting === 'page-notes'"
+              :disabled="!!running || live.notesDirty || live.scriptDirty"
+              @click="regenPage"
+            >
+              重新生成本页<em class="paid">计费</em>
+            </el-button>
+            <el-button size="small" type="primary" :loading="live.saving" :disabled="!live.notesDirty" @click="saveNotes">
+              保存讲义
+            </el-button>
+          </div>
+        </template>
+
+        <template v-else-if="tab === 'speech'">
+          <pre v-if="!page?.speechFile && !page?.script" class="readonly">本页暂无讲稿</pre>
+          <template v-else>
+            <textarea
+              v-model="live.scriptDraft"
+              class="editor-area"
+              spellcheck="false"
+              @input="live.scriptDirty = true"
+            />
+            <details v-if="page?.speechText" class="history">
+              <summary>
+                <AppIcon name="volume" :size="13" />
+                <span>朗读稿</span>
+                <AppIcon name="chevron-down" :size="13" class="hist-chev" />
+              </summary>
+              <p class="speech-text">{{ page.speechText }}</p>
+            </details>
+            <details v-if="live.scriptHistory?.revisions?.length" class="history">
+              <summary>
+                <AppIcon name="history" :size="13" />
+                <span>历史版本 · {{ live.scriptHistory.revisions.length }}</span>
+                <AppIcon name="chevron-down" :size="13" class="hist-chev" />
+              </summary>
+              <ul class="rev-list">
+                <li v-for="rev in live.scriptHistory.revisions" :key="rev.name">
+                  <div class="rev-row">
+                    <span class="mono num">{{ rev.at }}</span>
+                    <span class="muted">{{ rev.chars }} 字 · {{ rev.kb }} KB</span>
+                    <span class="spacer" />
+                    <el-button
+                      v-if="rev.text !== undefined"
+                      size="small"
+                      text
+                      @click="previewScriptRev = previewScriptRev === rev.name ? '' : rev.name"
+                    >
+                      {{ previewScriptRev === rev.name ? '收起' : '预览' }}
+                    </el-button>
+                    <el-button size="small" text type="primary" :loading="live.saving" @click="restoreScript(rev.name)">
+                      还原
+                    </el-button>
+                  </div>
+                  <pre v-if="previewScriptRev === rev.name" class="rev-preview">{{ rev.text || '（空）' }}</pre>
+                </li>
+              </ul>
+            </details>
+            <div class="ed-foot">
+              <span class="num">{{ page?.chars ?? 0 }}<template v-if="page?.budget"> / {{ page.budget }}</template> 字</span>
+              <el-button v-if="pageAudioUrl" size="small" text type="primary" @click="togglePageAudio">
+                <AppIcon :name="pageAudioPlaying ? 'pause' : 'volume'" :size="13" />
+                {{ pageAudioPlaying ? '暂停' : '试听本页' }}
+              </el-button>
+              <span class="spacer" />
+              <span v-if="live.scriptDirty" class="chip chip--warn">未保存</span>
+              <span v-else-if="live.scriptSaved && !live.scriptSaved.unchanged && (live.scriptSaved.audioStale ?? live.scriptSaved.hasAudio)" class="chip chip--warn">音频需重新合成</span>
+              <span v-else-if="live.scriptSaved && !live.scriptSaved.unchanged" class="chip chip--ok">已保存</span>
+              <el-button size="small" :loading="starting === 'page'" :disabled="!!running || live.notesDirty || live.scriptDirty" @click="resynthPage">
+                重新合成本页<em class="paid">计费</em>
+              </el-button>
+              <el-button size="small" type="primary" :loading="live.saving" :disabled="!live.scriptDirty" @click="saveScript">
+                保存讲稿
+              </el-button>
+            </div>
+          </template>
+        </template>
+
+        <template v-else-if="tab === 'subtitle'">
+          <ul v-if="page?.cues?.length" class="subs">
+            <li v-for="(cue, i) in page.cues" :key="i">
+              <span class="mono at">{{ formatDuration(cue.start) }}</span>
+              <span>{{ cue.text }}</span>
+            </li>
+          </ul>
+          <p v-else class="pad muted">本页暂无字幕</p>
+        </template>
+
+        <template v-else>
+          <pre class="readonly">{{ page?.rawText?.trim() ? page.rawText : '本页暂无提取文字' }}</pre>
+          <div class="ed-foot">
+            <span class="num">课件原文 {{ rawCharCount }} 字</span>
+            <span v-if="page?.rawSource === 'vision'" class="chip chip--outline">读图识别</span>
+            <span class="spacer" />
+            <span v-if="preflightOnly && page?.rawSource !== 'vision'" class="muted">课件文字层提取</span>
+            <el-dropdown
+              v-if="total"
+              trigger="click"
+              placement="top-end"
+              :disabled="!!running || !!recognizing"
+              @command="refreshRawText"
+            >
+              <el-button size="small" :loading="!!recognizing" :disabled="!!running">
+                重新识别本页 <AppIcon name="chevron-down" :size="12" />
+              </el-button>
+              <template #dropdown>
+                <el-dropdown-menu>
+                  <el-dropdown-item command="extract">从课件文件提取</el-dropdown-item>
+                  <el-dropdown-item command="vision" :disabled="!page?.imageUrl">读图模型识别</el-dropdown-item>
+                </el-dropdown-menu>
+              </template>
+            </el-dropdown>
+          </div>
+        </template>
+      </template>
+    </aside>
+
+    </div>
+
+    <ReadingsDialog v-if="live.currentId" v-model="readingsOpen" :course-id="live.currentId" :voice="voice" @saved="onReadingsSaved" />
+  </div>
+</template>
+
+<style scoped>
+.editor-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+  background: var(--bg-app);
+}
+
+/* 顶部工作区栏：与课程页顶栏同构（左侧折叠按钮 + 课程名，中间切换胶囊） */
+.ws-head {
+  flex: 0 0 auto;
+  min-height: var(--h-topbar);
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  padding: 8px var(--sp-5);
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-surface);
+}
+
+.ws-head-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1 1 0;
+}
+
+.ws-title {
+  font-size: var(--fs-lg);
+  font-weight: 700;
+  color: var(--text-1);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ws-sub {
+  color: var(--text-3);
+  font-size: var(--fs-sm);
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ws-head-center {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.ws-head-actions {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.ws-head-actions :deep(.el-button > span) {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.side-toggle {
+  flex: 0 0 auto;
+  min-width: 30px;
+  height: 30px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--r-btn);
+  background: var(--bg-elevated);
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color var(--dur-fast), border-color var(--dur-fast), color var(--dur-fast);
+}
+
+.side-toggle.collapsed {
+  padding: 0 9px;
+}
+
+.side-toggle:hover {
+  background: var(--bg-subtle);
+  border-color: var(--border-strong);
+  color: var(--text-1);
+}
+
+.side-toggle.on {
+  background: var(--accent-weak);
+  border-color: color-mix(in srgb, var(--accent) 32%, var(--border));
+  color: var(--accent);
+}
+
+.cmd-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-pill);
+  background: var(--bg-app);
+  box-shadow: inset 0 1px 2px rgb(0 0 0 / 4%);
+}
+
+.cmd-tab {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 12px;
+  border: 0;
+  border-radius: var(--r-pill);
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  line-height: 18px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color var(--dur-fast), background-color var(--dur-fast), box-shadow var(--dur-fast);
+}
+
+.cmd-tab:hover {
+  color: var(--text-1);
+  background: color-mix(in srgb, var(--bg-subtle) 75%, transparent);
+}
+
+.cmd-tab.on {
+  background: var(--accent-fill);
+  color: var(--text-inverse);
+  font-weight: 600;
+  box-shadow: var(--shadow-1);
+}
+
+.cmd-tab.on:hover {
+  background: var(--accent-fill);
+  color: var(--text-inverse);
+}
+
+/* 三列：页列表（可收起） / 舞台 + 控制 / 讲义（宽度可拖），与「课件」页同构浮动圆角卡片。
+   右列宽度走 CSS 变量 `--notes-w`，这样窄屏的媒体查询还能整块覆盖掉网格定义。 */
+.editor-page {
+  flex: 1;
+  display: grid;
+  grid-template-columns: 228px minmax(0, 1fr) 12px var(--notes-w, 440px);
+  gap: 0;
+  padding: var(--sp-3) var(--sp-5) var(--sp-4);
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+  background: var(--bg-app);
+  transition: grid-template-columns var(--dur) var(--ease);
+}
+
+.editor-page.rail-off {
+  grid-template-columns: 0px minmax(0, 1fr) 12px var(--notes-w, 440px);
+}
+
+/* 拖动中：别把界面文字一起选中，也不要跟列宽过渡抢帧 */
+.editor-page.dragging {
+  user-select: none;
+  cursor: col-resize;
+  transition: none;
+}
+
+/* ---------------------------------------------------------------- 分隔条（卡片间距内的柔光拖柄） */
+
+.splitter {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: col-resize;
+  background: transparent;
+  outline: none;
+}
+
+.splitter .grip {
+  position: relative;
+  width: 4px;
+  height: 44px;
+  border-radius: var(--r-pill);
+  background: var(--border-strong);
+  opacity: 0.55;
+  transition: background-color var(--dur-fast), transform var(--dur-fast), opacity var(--dur-fast);
+}
+
+.splitter:hover .grip,
+.splitter:focus-visible .grip,
+.splitter.on .grip {
+  background: var(--accent);
+  opacity: 1;
+  transform: scaleY(1.14);
+}
+
+.splitter:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--accent-weak);
+  border-radius: var(--r-xs);
+}
+
+/* ---------------------------------------------------------------- 左：分镜缩略图轨 */
+
+.rail {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  margin-right: var(--sp-3);
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--r-card);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-1);
+  transition: opacity var(--dur-fast) var(--ease), margin-right var(--dur) var(--ease);
+}
+
+.editor-page.rail-off .rail {
+  margin-right: 0;
+  border-width: 0;
+  box-shadow: none;
+  opacity: 0;
+  pointer-events: none;
+  visibility: hidden;
+}
+
+.rail-head {
+  flex: 0 0 auto;
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px 8px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-elevated);
+}
+
+.rail-head .panel-label {
+  padding: 0;
+}
+
+.count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  padding: 1px 7px;
+  border-radius: var(--r-pill);
+  background: var(--bg-subtle);
+  color: var(--text-2);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 16px;
+}
+
+.rail-rv-filter {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 7px;
+  border: 1px solid color-mix(in srgb, var(--warn-fill) 36%, var(--border));
+  border-radius: var(--r-pill);
+  background: var(--warn-weak);
+  color: var(--warn);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 16px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color var(--dur-fast), border-color var(--dur-fast), color var(--dur-fast);
+}
+
+.rail-rv-filter:hover {
+  border-color: var(--warn-fill);
+}
+
+.rail-rv-filter.on {
+  background: var(--warn-fill);
+  border-color: var(--warn-fill);
+  color: #2b1d07;
+}
+
+.rail-collapse {
+  width: 24px;
+  height: 24px;
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--r-chip);
+  background: transparent;
+  color: var(--text-2);
+  cursor: pointer;
+  transition: background-color var(--dur-fast), border-color var(--dur-fast), color var(--dur-fast);
+}
+
+.rail-collapse:hover {
+  border-color: var(--border);
+  background: var(--bg-elevated);
+  color: var(--text-1);
+}
+
+.thumbs {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 6px 8px 16px;
+}
+
+.group {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  margin: 8px 0 4px;
+  padding: 4px 6px;
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
+  border-radius: var(--r-xs) var(--r-xs) 0 0;
+  background: color-mix(in srgb, var(--bg-surface) 94%, transparent);
+  backdrop-filter: blur(6px);
+  color: var(--text-2);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  line-height: 1.4;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.group:first-child {
+  margin-top: 0;
+}
+
+.thumb {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  margin-bottom: 4px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-btn);
+  background: var(--bg-surface);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color var(--dur-fast), background-color var(--dur-fast), box-shadow var(--dur-fast);
+}
+
+.thumb:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-elevated);
+}
+
+.thumb.on {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 10%, var(--bg-surface));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 24%, transparent);
+}
+
+.thumb.on::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 6px;
+  bottom: 6px;
+  width: 3px;
+  border-radius: 0 2px 2px 0;
+  background: var(--accent);
+}
+
+.thumb .no {
+  flex: 0 0 18px;
+  text-align: right;
+  color: var(--text-3);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.thumb.on .no {
+  color: var(--accent);
+  font-weight: 700;
+}
+
+.thumb .sheet {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+/* 真缩略图：按 4:3 显示（和课件一致），左边对齐；标题走 title 悬停看全 */
+.thumb .thumb-img {
+  display: block;
+  width: 68px;
+  height: 51px;
+  object-fit: contain;
+  object-position: left center;
+  border: 1px solid var(--border);
+  border-radius: var(--r-xs);
+  background: #fff;
+  box-shadow: var(--shadow-1);
+}
+
+.thumb.on .thumb-img {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+}
+
+.thumb .sheet b {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-1);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+}
+
+.thumb .line {
+  display: block;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--border);
+}
+
+.thumb .line.short {
+  width: 60%;
+}
+
+.thumb.has-review:not(.on) {
+  border-color: color-mix(in srgb, var(--warn-fill) 42%, var(--border));
+  background: color-mix(in srgb, var(--warn-weak) 45%, var(--bg-surface));
+}
+
+.thumb .badges {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+  color: var(--text-3);
+}
+
+.thumb .badge-rv {
+  padding: 1px 5px;
+  border-radius: var(--r-xs);
+  background: var(--warn-weak);
+  color: var(--warn);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 15px;
+  white-space: nowrap;
+}
+
+.thumb .badge-ico {
+  display: inline-flex;
+  color: var(--text-3);
+}
+
+.thumb .dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+}
+
+.thumb .dot.warn {
+  background: var(--warn-fill);
+}
+
+.thumb .dot.danger {
+  background: var(--danger-fill);
+}
+
+.rail-empty {
+  padding: 16px 10px;
+  font-size: var(--fs-sm);
+  line-height: 1.8;
+  text-align: center;
+}
+
+/* ---------------------------------------------------------------- 中：影院画廊舞台 + 控制底座 */
+
+.stage-col {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  min-width: 0;
+  min-height: 0;
+}
+
+/* 影院画廊舞台：**整页可见**——深沉画廊底色衬出 4:3 白底 PPT，等比缩放不裁不滚，与「课件」页舞台同构 */
+.stage {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--sp-4) var(--sp-5);
+  border: 1px solid color-mix(in srgb, var(--border-strong) 45%, #000);
+  border-radius: var(--r-card);
+  background-color: var(--bg-stage);
+  background-image: radial-gradient(ellipse at 50% 42%, rgba(255, 255, 255, 0.04), transparent 72%);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 6%), var(--shadow-2);
+  overflow: hidden;
+}
+
+.slide-img {
+  max-width: 100%;
+  max-height: 100%;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: var(--r-panel);
+  box-shadow: 0 22px 54px rgba(0, 0, 0, 0.48), 0 4px 14px rgba(0, 0, 0, 0.28);
+  background: #fff;
+}
+
+.hidden-audio {
+  display: none;
+}
+
+/* 免渲染预检的课件原文预览卡：保持高对比宣纸卡面 */
+.slide-text-card {
+  width: min(760px, 100%);
+  max-height: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 18px 22px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-card);
+  background: var(--bg-surface);
+  box-shadow: 0 22px 54px rgba(0, 0, 0, 0.42), 0 4px 12px rgba(0, 0, 0, 0.22);
+  min-height: 0;
+}
+
+.stc-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+  min-width: 0;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border);
+}
+
+.stc-sec {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-3);
+  font-size: var(--fs-sm);
+}
+
+.stc-title {
+  margin: 0;
+  flex: 0 0 auto;
+  color: var(--text-1);
+  font-size: var(--fs-lg);
+  font-weight: 700;
+  line-height: 1.4;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.stc-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 14px 16px;
+  border-radius: var(--r-btn);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+}
+
+.stc-raw {
+  margin: 0;
+  color: var(--text-1);
+  font-family: inherit;
+  font-size: var(--fs-md);
+  line-height: 1.85;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.stc-foot {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-top: 2px;
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+}
+
+/* 「这一章还没有生成过」：把动作说清楚，别给一堆 0 */
+.no-data {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  max-width: 460px;
+  padding: 28px 24px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-card);
+  background: var(--bg-surface);
+  box-shadow: 0 22px 54px rgba(0, 0, 0, 0.42), 0 4px 12px rgba(0, 0, 0, 0.22);
+  text-align: center;
+  color: var(--text-2);
+}
+
+.no-data-icon {
+  width: 44px;
+  height: 44px;
+  display: grid;
+  place-items: center;
+  border-radius: var(--r-card);
+  border: 1px solid var(--border);
+  background: var(--accent-weak);
+  color: var(--accent);
+}
+
+.no-data h2 {
+  margin: 0;
+  font-size: var(--fs-lg);
+  color: var(--text-1);
+}
+
+.no-data p {
+  margin: 0;
+  font-size: var(--fs-md);
+  line-height: 1.7;
+}
+
+/* ---------------------------------------------------------------- 翻页控制条（与「课件」页同构） */
+
+.controls {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 7px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-panel);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-1);
+}
+
+.ctrl-transport {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.controls :deep(.el-button) {
+  flex-shrink: 0;
+}
+
+.controls :deep(.el-button + .el-button) {
+  margin-left: 0;
+}
+
+.controls :deep(.el-button > span) {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.where {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-md);
+}
+
+.where-pg {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 2px;
+}
+
+.where .topic {
+  color: var(--text-2);
+}
+
+/* ---------------------------------------------------------------- 底部控制台 */
+
+.under {
+  flex: 0 0 auto;
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--r-panel);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-1);
+  overflow: hidden;
+}
+
+.metrics-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  flex-wrap: wrap;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-elevated);
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+}
+
+.metrics-items {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.metrics-line .m {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-chip);
+  background: var(--bg-surface);
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.metrics-line .m em {
+  font-style: normal;
+  color: var(--text-3);
+}
+
+.metrics-line .m b {
+  color: var(--text-1);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.runbar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding: 8px 12px 10px;
+}
+
+.rb-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px 8px;
+}
+
+.rb-actions :deep(.el-button + .el-button) {
+  margin-left: 0;
+}
+
+.rb-actions :deep(.el-button > span),
+.metrics-line :deep(.el-button > span) {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.paid {
+  margin-left: 4px;
+  padding: 0 5px;
+  border-radius: var(--r-xs);
+  background: var(--bg-subtle);
+  color: var(--text-2);
+  font-size: 10px;
+  font-style: normal;
+  line-height: 16px;
+}
+
+:deep(.el-button--primary:not(.is-plain)) .paid {
+  background: rgb(0 0 0 / 22%);
+  color: var(--text-inverse);
+}
+
+:deep(.el-button--primary.is-plain) .paid {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+:deep(.el-button--primary.is-plain:hover) .paid {
+  background: rgb(0 0 0 / 22%);
+  color: var(--text-inverse);
+}
+
+.params-toggle {
+  margin-left: auto;
+  flex: 0 0 auto;
+  min-height: var(--h-ctl-sm);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-btn);
+  background: var(--bg-elevated);
+  color: var(--text-1);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color var(--dur-fast), border-color var(--dur-fast), color var(--dur-fast);
+}
+
+.params-toggle:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-subtle);
+}
+
+.params-toggle.on {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, var(--bg-surface));
+  color: var(--accent);
+}
+
+.param-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ok-fill);
+  flex: 0 0 auto;
+}
+
+.param-dot.warn {
+  background: var(--warn-fill);
+}
+
+.rb-micro-hint {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 12px;
+  padding: 0 2px;
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+}
+
+.rb-micro-text {
+  min-width: 0;
+}
+
+.merge-chap-chk {
+  margin-right: 0;
+  height: 22px;
+}
+
+.merge-chap-chk :deep(.el-checkbox__label) {
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+}
+
+.rb-expand-enter-active,
+.rb-expand-leave-active {
+  transition: opacity 150ms var(--ease), transform 150ms var(--ease);
+}
+
+.rb-expand-enter-from,
+.rb-expand-leave-to {
+  opacity: 0;
+  transform: translateY(-4px);
+}
+
+.rb-params {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+  padding: 9px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-panel);
+  background: var(--bg-elevated);
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+}
+
+.rb-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px 14px;
+  min-width: 0;
+}
+
+/* 标签、输入框、单位绑在一起换行，单位不会单独掉到下一行 */
+.rb-pair {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.rb-pair--voice {
+  flex-wrap: wrap;
+}
+
+.rb-ico {
+  color: var(--text-3);
+  flex: 0 0 auto;
+}
+
+.rb-label {
+  font-weight: 600;
+  color: var(--text-1);
+}
+
+.rb-key {
+  font-weight: 500;
+  color: var(--text-2);
+}
+
+.rb-unit {
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+}
+
+.num-w-md {
+  width: 92px;
+}
+
+.num-w-sm {
+  width: 82px;
+}
+
+.voice-select {
+  width: 182px;
+}
+
+.voice-default-btn {
+  padding: 0 6px;
+  margin-left: 0;
+}
+
+.level-select {
+  width: 146px;
+}
+
+.rb-checks {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.rb-checks :deep(.el-checkbox) {
+  margin-right: 0;
+  height: 24px;
+}
+
+.rb-status {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.saved-hint {
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+  white-space: nowrap;
+}
+
+.rb-live {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--border));
+  border-radius: var(--r-btn);
+  background: var(--accent-weak);
+  color: var(--text-1);
+  font-size: var(--fs-sm);
+}
+
+.rb-live .chip--accent {
+  background: var(--bg-surface);
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, transparent);
+}
+
+.live-stage {
+  color: var(--text-1);
+  font-weight: 600;
+}
+
+.live-pages,
+.live-cost {
+  color: var(--text-2);
+}
+
+.other-job {
+  margin: 0;
+  font-size: var(--fs-xs);
+}
+
+/* ---------------------------------------------------------------- 右：讲义 / 讲稿编辑区（温润纸面，与「课件」页右栏同构） */
+
+.notes-col {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--r-card);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-1);
+  overflow: hidden;
+}
+
+.notes-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  height: 100%;
+  padding: 24px;
+  text-align: center;
+  color: var(--text-3);
+}
+
+.notes-empty-ico {
+  width: 44px;
+  height: 44px;
+  display: grid;
+  place-items: center;
+  border-radius: var(--r-card);
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text-3);
+}
+
+.notes-empty p {
+  margin: 0;
+  max-width: 260px;
+  line-height: 1.8;
+  font-size: var(--fs-sm);
+}
+
+.ed-head {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-elevated);
+}
+
+.ed-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-pill);
+  background: var(--bg-app);
+}
+
+.ed-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border: 0;
+  border-radius: var(--r-pill);
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color var(--dur-fast), color var(--dur-fast), box-shadow var(--dur-fast);
+}
+
+.ed-tab:hover {
+  color: var(--text-1);
+}
+
+.ed-tab.on {
+  background: var(--bg-surface);
+  color: var(--accent);
+  font-weight: 600;
+  box-shadow: var(--shadow-1);
+}
+
+.ed-mode {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-pill);
+  background: var(--bg-app);
+  flex: 0 0 auto;
+}
+
+.ed-mode button {
+  padding: 3px 8px;
+  border: 0;
+  border-radius: var(--r-pill);
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color var(--dur-fast), color var(--dur-fast), box-shadow var(--dur-fast);
+}
+
+.ed-mode button:hover {
+  color: var(--text-1);
+}
+
+.ed-mode button.on {
+  background: var(--accent-fill);
+  color: var(--text-inverse);
+  font-weight: 600;
+  box-shadow: var(--shadow-1);
+}
+
+.editor-area {
+  flex: 1;
+  min-height: 0;
+  padding: 18px 20px;
+  border: 0;
+  background: var(--bg-surface);
+  color: var(--text-1);
+  font-family: inherit;
+  font-size: var(--fs-md);
+  line-height: 1.88;
+  letter-spacing: 0.01em;
+  caret-color: var(--accent);
+  resize: none;
+  outline: none;
+}
+
+.editor-area::placeholder {
+  color: var(--text-3);
+}
+
+.readonly {
+  flex: 1;
+  min-height: 0;
+  margin: 0;
+  padding: 18px 20px;
+  overflow: auto;
+  color: var(--text-1);
+  font-family: inherit;
+  font-size: var(--fs-md);
+  line-height: 1.88;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.preview {
+  flex: 1;
+  min-height: 0;
+  padding: 18px 20px 24px;
+  overflow: auto;
+}
+
+.preview h3 {
+  margin: 18px 0 9px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border);
+  color: var(--text-1);
+  font-size: var(--fs-lg);
+  font-weight: 700;
+  line-height: 1.45;
+}
+
+.preview h3:first-child {
+  margin-top: 0;
+}
+
+.preview .p,
+.preview .bullet {
+  margin: 8px 0;
+  color: var(--text-1);
+  font-size: var(--fs-md);
+  line-height: 1.88;
+}
+
+.preview .bullet {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+}
+
+.preview .bullet i {
+  flex: 0 0 6px;
+  width: 6px;
+  height: 6px;
+  margin-top: 10px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+.preview blockquote {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin: 12px 0;
+  padding: 11px 14px;
+  border-left: 3px solid var(--accent-fill);
+  border-radius: 0 var(--r-btn) var(--r-btn) 0;
+  background: var(--accent-weak);
+  color: var(--text-1);
+  font-size: var(--fs-md);
+  line-height: 1.78;
+}
+
+.preview blockquote.extra {
+  border-left-color: var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text-2);
+}
+
+.preview .ai-tag,
+.preview .extra-tag {
+  flex: 0 0 auto;
+  margin-top: 2px;
+  padding: 1px 7px;
+  height: 20px;
+  border-radius: var(--r-xs);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.preview .ai-tag {
+  background: var(--accent-fill);
+  color: #fff;
+}
+
+.preview .extra-tag {
+  border: 1px solid var(--border-strong);
+  background: var(--bg-subtle);
+  color: var(--text-2);
+}
+
+/* 历史版本 / 朗读稿：默认收着，展开后是一行一条的还原列表 */
+.history {
+  flex: 0 0 auto;
+  margin: 0 14px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-btn);
+  background: var(--bg-elevated);
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+}
+
+.history summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 10px;
+  cursor: pointer;
+  list-style: none;
+  color: var(--text-2);
+  font-weight: 600;
+}
+
+.history summary::-webkit-details-marker {
+  display: none;
+}
+
+.history summary:hover {
+  color: var(--text-1);
+}
+
+.hist-chev {
+  margin-left: auto;
+  color: var(--text-3);
+  transition: transform var(--dur-fast) var(--ease);
+}
+
+.history[open] .hist-chev {
+  transform: rotate(180deg);
+}
+
+/* 本页待复核：列在讲义编辑框顶上，改完就地标已复核 */
+.ed-review {
+  flex: 0 0 auto;
+  max-height: 28%;
+  overflow: auto;
+  margin: 0;
+  padding: 9px 14px;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  border-bottom: 1px solid var(--border);
+  background: var(--warn-weak);
+  font-size: var(--fs-sm);
+  line-height: 1.55;
+}
+
+.ed-review li {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.ed-review .chip {
+  flex: 0 0 auto;
+}
+
+.ed-review-text {
+  flex: 1;
+  min-width: 0;
+  color: var(--text-1);
+  overflow-wrap: anywhere;
+}
+
+.ed-review .el-button {
+  flex: 0 0 auto;
+}
+
+.rev-list {
+  margin: 0;
+  padding: 4px 10px 8px;
+  border-top: 1px solid var(--border);
+  list-style: none;
+  max-height: 240px;
+  overflow: auto;
+}
+
+.rev-list li {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 5px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.rev-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.rev-preview {
+  margin: 0;
+  max-height: 160px;
+  overflow: auto;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-xs);
+  background: var(--bg-surface);
+  color: var(--text-1);
+  font-family: inherit;
+  font-size: var(--fs-xs);
+  line-height: 1.65;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.rev-list li:last-child {
+  border-bottom: 0;
+}
+
+.speech-text {
+  margin: 0;
+  padding: 9px 12px 11px;
+  border-top: 1px solid var(--border);
+  color: var(--text-2);
+  font-size: var(--fs-md);
+  line-height: 1.78;
+  white-space: pre-wrap;
+}
+
+.subs {
+  flex: 1;
+  min-height: 0;
+  margin: 0;
+  padding: 12px 16px;
+  overflow: auto;
+  list-style: none;
+}
+
+.subs li {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 8px 6px;
+  border-bottom: 1px solid var(--border);
+  border-radius: var(--r-xs);
+  color: var(--text-1);
+  font-size: var(--fs-md);
+  line-height: 1.75;
+  transition: background-color var(--dur-fast);
+}
+
+.subs li:hover {
+  background: var(--bg-elevated);
+}
+
+.subs .at {
+  flex: 0 0 auto;
+  margin-top: 2px;
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-xs);
+  background: var(--bg-subtle);
+  color: var(--text-2);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 18px;
+}
+
+.ed-foot {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 9px 14px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+}
+
+.ed-foot :deep(.el-button + .el-button) {
+  margin-left: 0;
+}
+
+.pad {
+  padding: 16px;
+}
+
+/* 1201–1400px（1366×768 这类最常见的笔记本）：仍然三列并排，只把讲义列限制在窗口宽度的 34%。
+   以前这一档就把讲义挪到下面，舞台那一行再减去控制区只剩 ~130px 高，
+   幻灯片缩成 182×137，老师根本看不清 PPT。三列时舞台能拿到整列的高度。 */
+@media (max-width: 1400px) {
+  .editor-page {
+    grid-template-columns: 198px minmax(0, 1fr) 12px min(var(--notes-w, 440px), 34vw);
+  }
+
+  .editor-page.rail-off {
+    grid-template-columns: 0px minmax(0, 1fr) 12px min(var(--notes-w, 440px), 34vw);
+  }
+}
+
+/* 更窄（≤1200px）才上下排：讲义挪到下面占满宽度，分隔线不适用。
+   舞台那一行给 520px 下限（减去控制区后图还有 300px 以上），整页可滚动，给下限是安全的。 */
+@media (max-width: 1200px) {
+  .ws-head {
+    flex-wrap: wrap;
+    row-gap: 8px;
+  }
+
+  .ws-head-left {
+    flex: 1 1 auto;
+  }
+
+  .ws-head-center {
+    order: 3;
+    flex: 1 0 100%;
+    justify-content: flex-start;
+  }
+
+  .ws-head-actions {
+    flex: 0 0 auto;
+  }
+
+  .editor-page {
+    grid-template-columns: 198px minmax(0, 1fr);
+    grid-template-rows: minmax(520px, 1fr) minmax(260px, 42%);
+    row-gap: var(--sp-3);
+    overflow: auto;
+  }
+
+  .editor-page.rail-off {
+    grid-template-columns: 0px minmax(0, 1fr);
+  }
+
+  .splitter {
+    display: none;
+  }
+
+  .notes-col {
+    grid-column: 1 / -1;
+  }
+}
+</style>

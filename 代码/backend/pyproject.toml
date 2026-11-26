@@ -1,0 +1,51 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lectio"
+version = "0.3.0"
+description = "课件驱动的教学资源衍生 —— Lectio 后端"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Proprietary" }
+
+# 核心零依赖：只用标准库发 HTTP 请求。
+# 下面三个是可选增强，见 README 的说明。
+dependencies = []
+
+[project.optional-dependencies]
+# 处理老式二进制 .ppt（PowerPoint COM）—— 不装就只能处理 .pptx
+office = ["pywin32>=306"]
+# 没装 Office 时走 LibreOffice：soffice 转 PDF，pypdfium2 逐页出 PNG（还要 Pillow 存图）。
+# LibreOffice 本体要另装：winget install TheDocumentFoundation.LibreOffice
+libreoffice = ["pypdfium2>=4.30", "Pillow>=10.0.0"]
+# 抽取 PPT 文字层 —— 强烈建议装，能显著压制视觉模型误读
+textlayer = ["python-pptx>=1.0.2"]
+# 上传前压缩图片 —— 单页从 430 KB 降到 122 KB
+image = ["Pillow>=10.0.0"]
+# 讲稿 → 音频：edge-tts 合成，mutagen 读精确时长（不用 ffmpeg）
+tts = ["edge-tts>=7.0.0", "mutagen>=1.47"]
+# 音频 + 图片 → 视频：ffmpeg（imageio-ffmpeg 自带静态二进制，免管理员权限）
+video = ["imageio-ffmpeg>=0.5.1"]
+# 全都装
+all = ["pywin32>=306", "python-pptx>=1.0.2", "Pillow>=10.0.0", "pypdfium2>=4.30",
+       "edge-tts>=7.0.0", "mutagen>=1.47", "imageio-ffmpeg>=0.5.1", "Flask>=3.0"]
+# 本机 API（桌面端 sidecar，server.py）。
+#   **为什么是 Flask 而不是 FastAPI**：sidecar 只需要十来个只读端点 + 本地单进程，
+#   FastAPI/uvicorn 要额外装两个包（本机就没装），而 Flask 已在环境里、
+#   带测试客户端（app.test_client()）便于无网络单测。真需要异步/流式再换不迟。
+server = ["Flask>=3.0"]
+
+[project.scripts]
+ppt2notes = "backend.cli:main"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+# 提示词正文是数据文件，打包时要带上（否则装出来的包一启动就找不到提示词）
+[tool.setuptools.package-data]
+lectio = ["prompt_files/*.md"]

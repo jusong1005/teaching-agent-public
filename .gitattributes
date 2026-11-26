@@ -1,0 +1,46 @@
+# 统一换行符处理
+#
+# 仓库里统一存 LF（避免跨平台 diff 噪音）；
+# 检出到 Windows 时自动转成 CRLF，编辑器打开不会显示成一行。
+
+* text=auto eol=lf
+
+# 明确按文本处理
+*.py    text eol=lf
+*.md    text eol=lf
+*.json  text eol=lf
+*.toml  text eol=lf
+*.txt   text eol=lf
+*.yml   text eol=lf
+*.yaml  text eol=lf
+*.ts    text eol=lf
+*.js    text eol=lf
+*.vue   text eol=lf
+*.rs    text eol=lf
+*.css   text eol=lf
+*.html  text eol=lf
+
+# Windows 脚本保持 CRLF
+*.bat   text eol=crlf
+*.cmd   text eol=crlf
+*.ps1   text eol=crlf
+
+# 二进制，别动
+*.png   binary
+*.jpg   binary
+*.jpeg  binary
+*.gif   binary
+*.ico   binary
+*.pptx  binary
+*.ppt   binary
+*.doc   binary
+*.docx  binary
+*.pdf   binary
+*.zip   binary
+*.wav   binary
+*.mp4   binary
+
+# 让 GitHub / Git 平台正确识别语言
+*.py    linguist-language=Python
+*.vue   linguist-language=Vue
+*.rs    linguist-language=Rust

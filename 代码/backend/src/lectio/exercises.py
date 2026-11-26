@@ -1,0 +1,1743 @@
+"""习题：按讲义出单选 / 多选 / 判断题，落成一门课一个 `习题.json`，导出 Excel。
+
+链路（计划书 8.5）::
+
+    选范围（页区间）+ 各题型题量
+      ↓ 取这些页的讲义拼成上下文
+      ↓ 每个题型调一次模型（P5 提示词，要求只输出 JSON）
+      ↓ 严格解析；解析不出来重试一次并追加「仅输出 JSON」
+      ↓ 逐题校验（选项、答案、页码），和已有题目去重
+      ↓ 写进 习题.json，默认未审核
+      ↓ 老师逐题审核 / 改 / 删 → 导出已审核的题
+
+模型给的题一律当草稿：`reviewed` 默认 False，导出只带老师确认过的。
+
+知识点（`knowledge.py`，知识图谱里节下面那一级）：
+- 出题时这一章已经有知识点，就把清单（按节列名字和页码）交给模型，`knowledge_points` 只许从里面选 1～3 个；
+  回来再校验一遍：不在清单里的名字丢掉，全丢光就按出处页落在哪些知识点的页码里补上（`link_by_pages`）。
+  还没生成知识点时照旧，由模型自由写。
+- 已经出好的题用 `link_knowledge` 补一次关联：全部题目和清单一次交给模型，只改 `knowledge_points`。
+- 显示和导出时再用 `resolve_points` 把每道题的名字对到图谱上（接口里是 `graph_points`），不调模型：
+  知识图谱之前出的题、知识点重新生成过的题，标签也和图谱一致，点了能翻到那个知识点的页。
+"""
+from __future__ import annotations
+
+import concurrent.futures as futures
+import io
+import json
+import re
+import time
+import uuid
+import zipfile
+from pathlib import Path
+from typing import Any, Sequence
+from xml.sax.saxutils import escape
+
+from . import knowledge as _knowledge
+from . import pacing as _pacing
+from . import prompts
+from .llm import BudgetExceeded, LLMClient
+from .pacing import _valid_section
+
+EXERCISE_FILE = "习题.json"
+
+#: 题型 → 界面与 Excel 里的叫法
+TYPE_LABELS = {
+    "single": "单选题",
+    "multiple": "多选题",
+    "judge": "判断题",
+    "blank": "填空题",
+    "short": "简答题",
+}
+_BLANK_MARKER_RE = re.compile(r"_{2,}|[（(]\s*[)）]|【\s*】")
+#: 一次最多出多少道（每个题型）
+MAX_PER_TYPE = 30
+#: 按知识点定量出题时，单知识点单题型上限与单次总上限
+MAX_PER_POINT_TYPE = 20
+MAX_QUOTA_TOTAL = 120
+QUOTA_BATCH_MAX_POINTS = 6
+QUOTA_BATCH_MAX_QUESTIONS = 18
+QUOTA_MAX_WORKERS = 4
+#: 上下文最多放多少字的讲义；超了按页均匀抽，保证范围内每一段都出得到题
+MAX_CONTEXT_CHARS = 24000
+#: 有知识点清单时，每道题最多挂几个知识点
+MAX_LINKED_POINTS = 3
+
+_FENCE = re.compile(r"^```[a-zA-Z]*\s*|\s*```$")
+_PAGE_WORDS = re.compile(
+    r"第\s*[0-9一二三四五六七八九十百]+\s*页|(?:讲义|课件|幻灯片)\s*[0-9一二三四五六七八九十百]+|本页|上一页|下一页|该页"
+)
+_EXPLANATION_META_RE = re.compile(
+    r"(?:根据|按照|依据|结合|如|由)?"
+    r"(?:"
+    r"【?\s*(?:讲义|课件|幻灯片|教材)\s*第?\s*\d+\s*[页】]?\s*(?:内容)?(?:指出|提到|所述|可知|说明|显示|介绍|记载|写到|中指出|中提到)"
+    r"|【?\s*(?:讲义|课件|幻灯片)\s*第?\s*[一二三四五六七八九十百]+\s*[页】]?\s*(?:内容)?(?:指出|提到|所述|可知|说明|显示)"
+    r"|【\s*(?:讲义|课件|幻灯片)\s*\d+\s*】\s*(?:指出|提到|所述|可知|说明|显示)?"
+    r"|(?:讲义|课件|幻灯片)\s*(?:内容)?(?:指出|提到|所述|可知|说明|显示|中指出|中提到)"
+    r"|(?:根据|如)(?:讲义|课件|幻灯片)(?:第?\s*\d+\s*页?)?(?:内容)?"
+    r"|第\s*[0-9一二三四五六七八九十百]+\s*页(?:讲义|课件|幻灯片)?(?:内容)?(?:指出|提到|所述|可知|说明|显示)"
+    r")"
+    r"[，,：:\s]*"
+)
+_SQUEEZE = re.compile(r"[\s，,。.；;：:、！!？?（）()《》“”\"'‘’\-—·]+")
+_JUDGE_OPTIONS = {"a": "正确", "b": "错误"}
+_TRUE_WORDS = {"正确", "对", "true", "t", "√", "是"}
+_FALSE_WORDS = {"错误", "错", "false", "f", "×", "否"}
+
+_TOC_TITLE_RE = re.compile(r"^\s*(?:本[章节课]|课程|章节)?目\s*录\s*$", re.MULTILINE)
+_CHAPTER_ENUM_RE = re.compile(r"第[一二三四五六七八九十百\d]+章")
+_SECTION_ENUM_RE = re.compile(r"(?<!\d)\d{1,2}\.\d{1,2}(?:\.\d{1,2})?(?!\d)")
+_COVER_HINT_RE = re.compile(
+    r"特色教材|参考教材|普通高等教育|高等学校.*教材|主讲人?|授课教师|出版社|谢谢观看|感谢聆听"
+)
+
+
+def clean_explanation(text: Any) -> str:
+    """剥除解析中泄露的「讲义2指出」「第3页提到」「根据讲义」等内部引用字样。"""
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    cleaned = _EXPLANATION_META_RE.sub("", raw)
+    cleaned = re.sub(r"^[，,。；;：:\s]+", "", cleaned)
+    cleaned = re.sub(r"([，,；;。！？!?])[，,；;：:]+", r"\1", cleaned)
+    return cleaned.strip()
+
+
+def _is_cover_or_toc_page(page: Any, loose_pages: set[int] = frozenset()) -> bool:
+    idx = int(getattr(page, "index", 0) or 0)
+    raw = (getattr(page, "text", "") or "").strip()
+    compact = re.sub(r"\s+", "", raw)
+    if len(compact) < 35:
+        return True
+    if _TOC_TITLE_RE.search(raw):
+        return True
+    if len(set(_CHAPTER_ENUM_RE.findall(raw))) >= 3:
+        return True
+    sec_nums = {m for m in _SECTION_ENUM_RE.findall(raw) if _valid_section(m)}
+    if len(sec_nums) >= 3:
+        return True
+    if idx == 1:
+        if idx in loose_pages or _COVER_HINT_RE.search(raw):
+            return True
+        if _CHAPTER_ENUM_RE.search(raw) and len(compact) < 120:
+            return True
+    if idx in loose_pages and len(compact) < 120:
+        return True
+    return False
+
+
+def filter_content_pages(pages: Sequence[Any], knowledge: dict[str, Any] | None = None) -> list[Any]:
+    """在存在充足正文页时自动跳过明显的封面页、纯目录导航页与过短过渡页。
+
+    若传入页数 <= 2（如单测模拟短讲义）或过滤后不足 2 页正文，则原样保留不过滤。
+    """
+    non_empty = [p for p in pages if (getattr(p, "text", "") or "").strip()]
+    if len(non_empty) <= 2:
+        return non_empty
+    kp_pages: set[int] = set()
+    loose_pages: set[int] = set()
+    if isinstance(knowledge, dict):
+        for s in knowledge.get("sections") or []:
+            if not isinstance(s, dict):
+                continue
+            for pt in s.get("points") or []:
+                if isinstance(pt, dict):
+                    for v in pt.get("pages") or []:
+                        try:
+                            kp_pages.add(int(v))
+                        except (TypeError, ValueError):
+                            pass
+        for v in knowledge.get("loose") or []:
+            try:
+                loose_pages.add(int(v))
+            except (TypeError, ValueError):
+                pass
+        loose_pages -= kp_pages
+    total_pages = max((int(getattr(p, "index", 0) or 0) for p in non_empty), default=len(non_empty))
+    filtered = [
+        p for p in non_empty
+        if not _is_cover_or_toc_page(p, loose_pages)
+        and _pacing.classify_slide(
+            int(getattr(p, "index", 0) or 0),
+            total_pages,
+            str(getattr(p, "raw_text", "") or getattr(p, "text", "") or ""),
+        ) not in _pacing.NON_CONTENT_KINDS
+    ]
+    return filtered if len(filtered) >= 2 else non_empty
+
+
+# ---------------------------------------------------------------- 上下文
+
+def build_context(pages: Sequence[Any], max_chars: int = MAX_CONTEXT_CHARS, *, skip_filter: bool = False) -> str:
+    """把各页讲义拼成 `【讲义 n】` 开头的块。太长时每页按比例截，页都留着。"""
+    usable = [p for p in pages if (getattr(p, "text", "") or "").strip()] if skip_filter else filter_content_pages(pages)
+    texts = [(int(p.index), (p.text or "").strip()) for p in usable if (p.text or "").strip()]
+    total = sum(len(t) for _, t in texts)
+    ratio = 1.0 if total <= max_chars else max_chars / total
+    parts = []
+    for index, text in texts:
+        if ratio < 1.0:
+            text = text[: max(80, int(len(text) * ratio))]
+        parts.append(f"【讲义 {index}】（page_number = {index}）\n{text}")
+    return "\n\n".join(parts)
+
+
+def build_blocks(kind: str, count: int, avoid: Sequence[str] = ()) -> str:
+    """提示词里「出什么题」那一段。"""
+    lines = [f"题型：{TYPE_LABELS[kind]}（type 填 \"{kind}\"），共 {count} 道。",
+             "题目要分散在不同的知识点上，不要集中在同一页。",
+             "page_number 填题目依据的那一块讲义的编号（只填数字）。"]
+    if kind == "multiple":
+        lines.append("多选题的正确选项至少两个，answer 用数组。")
+    if kind == "judge":
+        lines.append("判断题的 options 固定为 {\"a\": \"正确\", \"b\": \"错误\"}，正确与错误的题各占一半左右。")
+    if kind == "blank":
+        lines.append("填空题的题干用连续下划线 ____ 标出空位（每题 1～3 个空），options 填 {}，answer 用按空位顺序排列的字符串数组。")
+    if kind == "short":
+        lines.append("简答题的 options 填 {}，answer 写分点清晰的参考答案（含采分要点，不少于 25 字），explanation 写评分标准或考点提示。")
+    if avoid:
+        lines.append("下面这些题已经有了，不要出重复或只换说法的题：")
+        lines.extend(f"- {q}" for q in avoid[:40])
+    return "\n".join(lines)
+
+
+def build_quota_blocks(
+    kind: str,
+    batch_items: Sequence[tuple[dict[str, Any], int]],
+    avoid: Sequence[str] = (),
+) -> str:
+    """按知识点配额命题时提示词里「出什么题」那一段。"""
+    batch_total = sum(int(n) for _, n in batch_items)
+    label = TYPE_LABELS[kind]
+    lines = [
+        f'题型：{label}（type 填 "{kind}"），共 {batch_total} 道。',
+        "page_number 填题目依据的那一块讲义的编号（只填数字）。",
+    ]
+    if kind == "multiple":
+        lines.append("多选题的正确选项至少两个，answer 用数组。")
+    if kind == "judge":
+        lines.append('判断题的 options 固定为 {"a": "正确", "b": "错误"}，正确与错误的题各占一半左右。')
+    if kind == "blank":
+        lines.append("填空题的题干用连续下划线 ____ 标出空位（每题 1～3 个空），options 填 {}，answer 用按空位顺序排列的字符串数组。")
+    if kind == "short":
+        lines.append("简答题的 options 填 {}，answer 写分点清晰的参考答案（含采分要点，不少于 25 字），explanation 写评分标准或考点提示。")
+    lines.append(
+        "请严格按照以下每个知识点的指定题量命题（每道题的 knowledge_points 数组必须包含对应的知识点原名，page_number 填该知识点对应的讲义编号）："
+    )
+    for kp, n in batch_items:
+        pages_str = "、".join(str(p) for p in (kp.get("pages") or []))
+        lines.append(f"- 知识点「{kp['title']}」（对应讲义编号：{pages_str}）：必须出 {n} 道{label}")
+    lines.append(
+        f"本批合计共 {batch_total} 道{label}，各知识点题量必须严格对齐，不得漏出或集中在单一知识点。"
+    )
+    if avoid:
+        lines.append("下面这些题已经有了，不要出重复或只换说法的题：")
+        lines.extend(f"- {q}" for q in avoid[:40])
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- 解析与校验
+
+def _extract_json(text: str) -> Any:
+    body = _FENCE.sub("", (text or "").strip()).strip()
+    try:
+        return json.loads(body)
+    except ValueError:
+        pass
+    start, end = body.find("{"), body.rfind("}")
+    if start < 0 or end <= start:
+        raise ValueError("回复里没有 JSON")
+    return json.loads(body[start: end + 1])
+
+
+def _letters(raw: Any) -> list[str]:
+    if isinstance(raw, (list, tuple)):
+        items = [str(x) for x in raw]
+    else:
+        items = re.findall(r"[A-Da-d]", str(raw or ""))
+    out = []
+    for item in items:
+        letter = item.strip().lower()[:1]
+        if letter in "abcd" and letter and letter not in out:
+            out.append(letter)
+    return sorted(out)
+
+
+def normalize_question(raw: Any, kind: str, valid_pages: set[int]) -> tuple[dict[str, Any] | None, str]:
+    """一道题 → 规整后的字典。不合格返回 (None, 原因)。"""
+    if not isinstance(raw, dict):
+        return None, "不是对象"
+    stem = str(raw.get("question") or "").strip()
+    if len(stem) < 4:
+        return None, "题干为空"
+    if _PAGE_WORDS.search(stem):
+        return None, "题干提到了页码"
+
+    options_raw = raw.get("options") if isinstance(raw.get("options"), dict) else {}
+    options = {str(k).strip().lower()[:1]: str(v).strip() for k, v in options_raw.items() if str(v).strip()}
+
+    if kind == "judge":
+        answer_raw = raw.get("answer")
+        word = str(answer_raw[0] if isinstance(answer_raw, list) and answer_raw else answer_raw or "").strip().lower()
+        if word in _TRUE_WORDS:
+            answer: Any = "a"
+        elif word in _FALSE_WORDS:
+            answer = "b"
+        elif word[:1] in ("a", "b"):
+            # 模型可能把 a/b 的含义对调，以它自己给的选项文字为准
+            text = options.get(word[:1], _JUDGE_OPTIONS[word[:1]])
+            answer = "b" if text in _FALSE_WORDS else "a"
+        else:
+            return None, "判断题答案看不懂"
+        options = dict(_JUDGE_OPTIONS)
+    elif kind == "blank":
+        if not _BLANK_MARKER_RE.search(stem):
+            return None, "填空题题干缺少空位"
+        answer_raw = raw.get("answer")
+        if isinstance(answer_raw, (list, tuple)):
+            blanks = [str(x).strip() for x in answer_raw if str(x).strip()]
+        else:
+            blanks = [s.strip() for s in re.split(r"[;；\n]+", str(answer_raw or "")) if s.strip()]
+        if not blanks:
+            return None, "填空题答案为空"
+        answer = blanks[:8]
+        options = {}
+    elif kind == "short":
+        answer_raw = raw.get("answer")
+        if isinstance(answer_raw, (list, tuple)):
+            ans_text = "\n".join(str(x).strip() for x in answer_raw if str(x).strip())
+        else:
+            ans_text = str(answer_raw or "").strip()
+        if len(ans_text) < 8:
+            return None, "简答题参考答案过短"
+        answer = ans_text
+        options = {}
+    else:
+        options = {k: options[k] for k in "abcd" if k in options}
+        if len(options) != 4:
+            return None, "选项不是四个"
+        if len({_SQUEEZE.sub("", v) for v in options.values()}) != 4:
+            return None, "选项有重复"
+        letters = _letters(raw.get("answer"))
+        if kind == "single":
+            if len(letters) != 1:
+                return None, "单选题答案不是一个"
+            answer = letters[0]
+        else:
+            if len(letters) < 2:
+                return None, "多选题答案少于两个"
+            answer = letters
+
+    match = re.search(r"\d+", str(raw.get("page_number") or ""))
+    page = int(match.group()) if match else 0
+    if page not in valid_pages:
+        page = 0
+
+    points = raw.get("knowledge_points")
+    if isinstance(points, str):
+        points = re.split(r"[、,，;；]", points)
+    points = [str(p).strip() for p in (points or []) if str(p).strip()][:6]
+
+    return {
+        "type": kind,
+        "question": stem,
+        "options": options,
+        "answer": answer,
+        "explanation": clean_explanation(raw.get("explanation")),
+        "knowledge_points": points,
+        "page": page,
+    }, ""
+
+
+def parse_questions(text: str, kind: str, valid_pages: set[int]) -> tuple[list[dict[str, Any]], str, list[str]]:
+    """模型回复 → （合格的题, 本章小结, 被丢掉的原因）。JSON 本身坏了抛 ValueError。"""
+    data = _extract_json(text)
+    if isinstance(data, list):
+        data = {"questions": data}
+    if not isinstance(data, dict) or not isinstance(data.get("questions"), list):
+        raise ValueError("JSON 里没有 questions 列表")
+    good, rejected = [], []
+    for raw in data["questions"]:
+        question, reason = normalize_question(raw, kind, valid_pages)
+        if question:
+            good.append(question)
+        else:
+            rejected.append(reason)
+    return good, str(data.get("summary") or "").strip(), rejected
+
+
+def stem_key(stem: str) -> str:
+    return _SQUEEZE.sub("", stem or "").lower()
+
+
+# ---------------------------------------------------------------- 知识点清单
+
+def point_catalog(knowledge: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """`knowledge.load()` 的结果 → 平铺的知识点清单 `[{section, title, pages}]`，按讲课顺序。
+
+    还没生成知识点（`source == "auto"`），或者一个有名字的知识点都没有，返回空列表。
+    """
+    if not knowledge or knowledge.get("source") == "auto":
+        return []
+    out: list[dict[str, Any]] = []
+    for s in knowledge.get("sections") or []:
+        head = " ".join(x for x in (s.get("number"), s.get("title")) if x) or _knowledge.WHOLE_CHAPTER
+        for p in s.get("points") or []:
+            title = str(p.get("title") or "").strip()
+            if title:
+                out.append({"section": head, "title": title, "pages": list(p.get("pages") or [])})
+    return out
+
+
+def build_point_list(catalog: Sequence[dict[str, Any]]) -> str:
+    """提示词里的知识点清单：按节分组，一个知识点一行，讲到它的页码写在括号里。"""
+    lines: list[str] = []
+    current = None
+    for p in catalog:
+        if p["section"] != current:
+            current = p["section"]
+            lines.append(f"- {current}")
+        pages = f"（第 {_knowledge._ranges(p['pages'])} 页）" if p["pages"] else ""
+        lines.append(f"  - {p['title']}{pages}")
+    return "\n".join(lines)
+
+
+def knowledge_block(catalog: Sequence[dict[str, Any]]) -> str:
+    """出题提示词里的 `{knowledge}`：有清单时是清单加选择要求（末尾带换行），没有时为空串，这一段整个不出现。"""
+    if not catalog:
+        return ""
+    return prompts.EXERCISE_KNOWLEDGE_BLOCK.format(points=build_point_list(catalog)).rstrip("\n") + "\n"
+
+
+_PARTICLES = re.compile(r"[的之]")
+_KP_SPLIT_RE = re.compile(r"[与和及、/｜|\s，,。.；;：:（）()\-—·]+")
+_GENERIC_KP_WORDS = frozenset({
+    "概念", "定义", "概述", "简介", "基础", "基本", "特点", "特性", "方法", "技术",
+    "应用", "系统", "操作", "使用", "制作", "实例", "原理", "分类", "类型", "结构",
+    "流程", "工具", "软件", "作用", "功能", "区别", "比较", "内容", "过程", "数字",
+    "定理", "定律", "法则", "标准", "模式", "模型",
+})
+
+
+def _loose_key(text: str) -> str:
+    """比对知识点名字用：`stem_key` 再去掉「的」「之」，「数字媒体技术的特点」和「数字媒体技术特点」算同一个。"""
+    return _PARTICLES.sub("", stem_key(text))
+
+
+_KP_CONJ_PARTICLES = re.compile(r"[的之与和及]")
+
+
+def _kp_norm_key(text: str) -> str:
+    """配额归位用键：在 `stem_key` 基础上忽略「的/之/与/和/及」，使「媒质和媒介」与「媒质与媒介」等价。"""
+    return _KP_CONJ_PARTICLES.sub("", stem_key(text))
+
+
+def _section_matches(cat_section: str, req_section: str) -> bool:
+    """判断传入节标识（如 `1.1` 或 `1.1 标题`）是否匹配清单中的 `section`。"""
+    req = (req_section or "").strip()
+    cat = (cat_section or "").strip()
+    if not req or not cat:
+        return False
+    if req == cat:
+        return True
+    return req.split()[0] == cat.split()[0]
+
+
+def match_catalog_point(
+    catalog: Sequence[dict[str, Any]],
+    title: str,
+    section: str = "",
+) -> dict[str, Any] | None:
+    """将 `(section, title)` 匹配到 `point_catalog` 中的知识点（优先 `(sec_num, title)`，回退 `title`）。"""
+    t = (title or "").strip()
+    if not t or not catalog:
+        return None
+    sec = (section or "").strip()
+    t_stem = stem_key(t)
+    t_loose = _loose_key(t)
+
+    if sec:
+        for c in catalog:
+            if _section_matches(c["section"], sec) and c["title"] == t:
+                return c
+        for c in catalog:
+            if _section_matches(c["section"], sec) and (
+                (t_stem and stem_key(c["title"]) == t_stem)
+                or (t_loose and _loose_key(c["title"]) == t_loose)
+            ):
+                return c
+
+    exact_hits = [c for c in catalog if c["title"] == t]
+    if exact_hits:
+        return next((c for c in exact_hits if c.get("pages")), exact_hits[0])
+
+    fuzzy_hits = [
+        c for c in catalog
+        if (t_stem and stem_key(c["title"]) == t_stem)
+        or (t_loose and _loose_key(c["title"]) == t_loose)
+    ]
+    if fuzzy_hits:
+        return next((c for c in fuzzy_hits if c.get("pages")), fuzzy_hits[0])
+    return None
+
+
+def _question_blob(question: Any, include_points: bool = True) -> str:
+    """汇总题目可用于词面匹配的文本（stem + options + explanation/analysis + raw knowledge_points）。"""
+    if question is None:
+        return ""
+    if isinstance(question, str):
+        return question
+    if not isinstance(question, dict):
+        return str(question)
+    parts: list[str] = []
+    for k in ("question", "stem", "explanation", "analysis"):
+        if question.get(k):
+            parts.append(str(question[k]))
+    opts = question.get("options")
+    if isinstance(opts, dict):
+        parts.extend(str(v) for v in opts.values() if v)
+    elif isinstance(opts, (list, tuple)):
+        parts.extend(str(v) for v in opts if v)
+    if include_points:
+        raw_pts = question.get("knowledge_points")
+        if isinstance(raw_pts, str):
+            parts.append(raw_pts)
+        elif isinstance(raw_pts, (list, tuple)):
+            parts.extend(str(p) for p in raw_pts if p)
+    return " ".join(parts)
+
+
+def _kp_roots(title: str) -> list[str]:
+    """从知识点标题提取有区分度的英文词与 >=2 字中文词根（剔除通用虚词）。"""
+    roots: list[str] = []
+    for seg in _KP_SPLIT_RE.split(title or ""):
+        if not seg:
+            continue
+        for en in re.findall(r"[A-Za-z][A-Za-z0-9+#.-]*", seg):
+            low = en.lower().strip(".-")
+            if len(low) >= 2 and low not in roots:
+                roots.append(low)
+        for cn in re.findall(r"[\u3400-\u4dbf\u4e00-\u9fff]+", seg):
+            cn_clean = _PARTICLES.sub("", cn)
+            if len(cn_clean) < 2:
+                continue
+            if cn_clean not in _GENERIC_KP_WORDS and cn_clean not in roots:
+                roots.append(cn_clean)
+            # 剥除首尾泛化后缀得到核心词根（如「数字媒体概念」→「媒体」不单独放，保留「媒质」「奈奎斯特」等专名）
+            trimmed = cn_clean
+            for g in sorted(_GENERIC_KP_WORDS, key=len, reverse=True):
+                if len(trimmed) > len(g) + 1 and trimmed.endswith(g):
+                    trimmed = trimmed[:-len(g)]
+                if len(trimmed) > len(g) + 1 and trimmed.startswith(g):
+                    trimmed = trimmed[len(g):]
+            if len(trimmed) >= 2 and trimmed not in _GENERIC_KP_WORDS and trimmed not in roots:
+                roots.append(trimmed)
+            # 2 字以上专名子词（排除通用词）
+            if len(trimmed) >= 3:
+                for step in (3, 2):
+                    for pos in range(len(trimmed) - step + 1):
+                        sub = trimmed[pos:pos + step]
+                        if sub not in _GENERIC_KP_WORDS and sub not in roots:
+                            roots.append(sub)
+    return roots
+
+
+def _kp_match_score(title: str, blob: str) -> int:
+    """计算知识点标题与题目文本的词面重合分（0 表示完全无重合）。"""
+    if not title or not blob:
+        return 0
+    blob_norm = _loose_key(blob)
+    if not blob_norm:
+        return 0
+    title_norm = _loose_key(title)
+    score = 0
+    if len(title_norm) >= 2 and title_norm in blob_norm:
+        score += 100 + len(title_norm) * 2
+    blob_lower = blob.lower()
+    for root in _kp_roots(title):
+        if re.match(r"^[a-z0-9+#.-]+$", root):
+            # 短英文缩写避免命中其它英文单词内部
+            if len(root) <= 3:
+                if re.search(rf"(?<![a-z]){re.escape(root)}(?![a-z])", blob_lower):
+                    score += 15 + len(root) * 3
+            elif root in blob_lower or _loose_key(root) in blob_norm:
+                score += 15 + len(root) * 3
+        else:
+            if root in blob_norm:
+                score += 10 + len(root) * 4
+    return score
+
+
+def link_by_pages(
+    page: int,
+    catalog: Sequence[dict[str, Any]],
+    limit: int = MAX_LINKED_POINTS,
+    question: Any = None,
+) -> list[str]:
+    """不调模型：按出处页把题对到知识点。
+
+    - 未传 `question` 时保持原契约：页数少（讲得集中）的排前面，最多 `limit` 个；
+    - 传入 `question`（题目字典或文本）且同页有多个知识点时：优先返回与题目词面有重合的知识点；
+      若完全无词面重合，只挂排第一的主知识点（1 个），绝不把同页无关知识点一并塞入。
+    """
+    if not page:
+        return []
+    hits = sorted((len(p["pages"]), i) for i, p in enumerate(catalog) if page in p["pages"])
+    candidates: list[tuple[int, int, str]] = []
+    seen_titles: set[str] = set()
+    for span_len, i in hits:
+        title = catalog[i]["title"]
+        if title not in seen_titles:
+            seen_titles.add(title)
+            candidates.append((span_len, i, title))
+    if not candidates:
+        return []
+    if question is None:
+        return [t for _, _, t in candidates[:limit]]
+    if len(candidates) == 1:
+        return [candidates[0][2]][:limit]
+
+    blob = _question_blob(question, include_points=True)
+    scored = [(_kp_match_score(title, blob), span_len, i, title) for span_len, i, title in candidates]
+    matched = [row for row in scored if row[0] > 0]
+    if matched:
+        matched.sort(key=lambda r: (-r[0], r[1], r[2]))
+        return [r[3] for r in matched[:limit]]
+    # 同页多知识点且完全无词面重合：只挂排第一的主知识点
+    return [candidates[0][2]][:limit]
+
+
+def pick_points(names: Any, catalog: Sequence[dict[str, Any]], limit: int = MAX_LINKED_POINTS) -> list[str]:
+    """只留清单里有的名字（换成清单里的写法），去重，最多 `limit` 个。比对时不管空白、标点和大小写。"""
+    if isinstance(names, str):
+        names = re.split(r"[、,，;；]", names)
+    by_key: dict[str, str] = {}
+    for p in catalog:
+        by_key.setdefault(stem_key(p["title"]), p["title"])
+    out: list[str] = []
+    for name in names if isinstance(names, (list, tuple)) else []:
+        title = by_key.get(stem_key(str(name)))
+        if title and title not in out:
+            out.append(title)
+    return out[:limit]
+
+
+def check_points(
+    names: Any,
+    page: int,
+    catalog: Sequence[dict[str, Any]],
+    question: Any = None,
+) -> tuple[list[str], bool]:
+    """出题后的校验：不在清单里的名字丢掉；全丢光就按出处页补。返回（名字, 是否用了页码兜底）。"""
+    kept = pick_points(names, catalog)
+    if kept:
+        return kept, False
+    return link_by_pages(page, catalog, question=question), True
+
+
+def resolve_points(
+    names: Any,
+    page: int,
+    catalog: Sequence[dict[str, Any]],
+    limit: int = MAX_LINKED_POINTS,
+    question: Any = None,
+) -> list[dict[str, Any]]:
+    """把一道题的知识点名字对到知识图谱上，返回图谱里的知识点 `[{section, title, pages}]`。不调模型，不改文件。
+
+    每个名字按顺序认一个：
+    1. 和图谱里的名字一样（不管空白、标点、「的」）；
+    2. 名字里含图谱知识点的全名，取最长的那个（「媒质与媒介的区别」→「媒质与媒介」）；
+    3. 名字是图谱知识点名字的一段，并且那个知识点讲到了出处页（「有损压缩」→ 第 13 页的「有损压缩与无损压缩」）；
+    4. 名字与出处页上知识点的专名词根重合。
+    一个都没认出来就按出处页智能匹配（同页多知识点时优先词面重合，无重合只挂主知识点）。
+    """
+    if isinstance(names, str):
+        names = re.split(r"[、,，;；]", names)
+    names = [str(n) for n in names] if isinstance(names, (list, tuple)) else []
+    keyed = [(_loose_key(p["title"]), p) for p in catalog]
+    page_points = [p for p in catalog if page and page in p["pages"]]
+    out: list[dict[str, Any]] = []
+    for name in names:
+        key = _loose_key(name)
+        if not key:
+            continue
+        hit = next((p for k, p in keyed if k == key), None)
+        if hit is None and len(key) >= 2:
+            inside = [(len(k), p) for k, p in keyed if len(k) >= 2 and k in key]
+            hit = max(inside, key=lambda x: x[0])[1] if inside else None
+        if hit is None and page and len(key) >= 2:
+            hit = next((p for k, p in keyed if key in k and page in p["pages"]), None)
+        if hit is None and page_points:
+            scored_page = [(_kp_match_score(p["title"], name), len(p["pages"]), idx, p)
+                           for idx, p in enumerate(page_points)]
+            scored_page = [row for row in scored_page if row[0] > 0]
+            if scored_page:
+                scored_page.sort(key=lambda r: (-r[0], r[1], r[2]))
+                hit = scored_page[0][3]
+        if hit is not None and all(hit is not p for p in out):
+            out.append(hit)
+
+    # 若原题被旧兜底塞入了同页全部知识点，结合题干正文剔除同页完全无词面重合的无关知识点
+    if len(out) > 1 and page and isinstance(question, dict):
+        body_blob = _question_blob(question, include_points=False)
+        if body_blob.strip() and all(page in p["pages"] for p in out):
+            matched_out = [p for p in out if _kp_match_score(p["title"], body_blob) > 0]
+            if matched_out:
+                out = matched_out
+
+    if not out:
+        by_title: dict[str, dict[str, Any]] = {}
+        for p in catalog:
+            by_title.setdefault(p["title"], p)
+        probe = question if question is not None else {"knowledge_points": names}
+        out = [by_title[t] for t in link_by_pages(page, catalog, limit, question=probe) if t in by_title]
+    return [{"section": p["section"], "title": p["title"], "pages": list(p["pages"])} for p in out[:limit]]
+
+
+def with_graph_points(questions: Sequence[dict[str, Any]], catalog: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """给每道题加上 `graph_points`（`resolve_points` 的结果），返回新列表。没有知识图谱时原样返回，不加这个字段。"""
+    if not catalog:
+        return list(questions)
+    out = []
+    for q in questions:
+        try:
+            page = int(q.get("page") or 0)
+        except (TypeError, ValueError):
+            page = 0
+        out.append({**q, "graph_points": resolve_points(q.get("knowledge_points") or [], page, catalog, question=q)})
+    return out
+
+
+# ---------------------------------------------------------------- 生成
+
+def _generate_kind(client: LLMClient, model: str, context: str, kind: str, count: int,
+                   valid_pages: set[int], avoid: Sequence[str],
+                   knowledge: str = "") -> tuple[list[dict[str, Any]], str, str]:
+    """出一个题型。`knowledge` 是 `knowledge_block()` 的结果。返回（题, 小结, 出错说明）。"""
+    user = prompts.PROMPT_EXERCISE_USER.format(blocks=build_blocks(kind, count, avoid),
+                                               knowledge=knowledge, notes=context)
+    messages = [{"role": "system", "content": prompts.PROMPT_EXERCISE_SYSTEM},
+                {"role": "user", "content": user}]
+    last = ""
+    for attempt in range(2):
+        try:
+            reply = client.chat(model, messages, temperature=0.4, max_tokens=max(4000, count * 600))
+            questions, summary, rejected = parse_questions(reply, kind, valid_pages)
+        except BudgetExceeded:
+            raise
+        except ValueError as e:
+            last = f"{TYPE_LABELS[kind]}：模型回复不是合法 JSON（{e}）"
+            messages = messages[:2] + [{"role": "user", "content": "上一次的回复无法解析。仅输出 JSON，不要任何其它文字。"}]
+            continue
+        except Exception as e:                      # 网络、鉴权等
+            return [], "", f"{TYPE_LABELS[kind]}：{e}"
+        note = f"{TYPE_LABELS[kind]}：有 {len(rejected)} 道不合格已丢弃（{'、'.join(sorted(set(rejected)))}）" if rejected else ""
+        return questions[:count], summary, note
+    return [], "", last
+
+
+def generate(client: LLMClient, model: str, pages: Sequence[Any], counts: dict[str, int],
+             existing: Sequence[dict[str, Any]] = (), knowledge: dict[str, Any] | None = None) -> dict[str, Any]:
+    """按各题型题量出题。返回 `{"questions": [...], "summary": str, "notes": [...]}`。
+
+    三个题型并行调用；和 `existing` 以及彼此之间按题干去重。
+    `knowledge` 是 `knowledge.load()` 的结果：已经有知识点时把清单交给模型，回来逐题 `check_points`；
+    没传或 `source == "auto"` 时和以前一样。
+    """
+    catalog = point_catalog(knowledge)
+    block = knowledge_block(catalog)
+    usable_pages = filter_content_pages(pages, knowledge)
+    context = build_context(usable_pages)
+    valid_pages = {int(p.index) for p in usable_pages}
+    avoid = [str(q.get("question") or "") for q in existing]
+    wanted = [(k, max(0, min(MAX_PER_TYPE, int(counts.get(k) or 0)))) for k in TYPE_LABELS]
+    wanted = [(k, n) for k, n in wanted if n]
+    if not context or not wanted:
+        return {"questions": [], "summary": "", "notes": ["没有可用的讲义或题量为 0"]}
+
+    results: dict[str, tuple[list[dict[str, Any]], str, str]] = {}
+    with futures.ThreadPoolExecutor(max_workers=len(wanted)) as pool:
+        tasks = {pool.submit(_generate_kind, client, model, context, k, n, valid_pages, avoid, block): k
+                 for k, n in wanted}
+        for task in futures.as_completed(tasks):
+            kind = tasks[task]
+            try:
+                results[kind] = task.result()
+            except BudgetExceeded as e:
+                results[kind] = ([], "", f"{TYPE_LABELS[kind]}：{e}")
+
+    seen = {stem_key(a) for a in avoid}
+    out, notes, summary = [], [], ""
+    fell_back = 0
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
+    for kind, _ in wanted:
+        questions, kind_summary, note = results.get(kind, ([], "", ""))
+        summary = summary or kind_summary
+        if note:
+            notes.append(note)
+        for q in questions:
+            key = stem_key(q["question"])
+            if key in seen:
+                continue
+            seen.add(key)
+            if catalog:
+                q["knowledge_points"], used_pages = check_points(q["knowledge_points"], q["page"], catalog)
+                fell_back += used_pages
+            out.append({"id": uuid.uuid4().hex[:10], **q, "reviewed": False, "created_at": now})
+    if fell_back:
+        notes.append(f"{fell_back} 道题给的知识点不在清单里，已按出处页对应")
+    return {"questions": out, "summary": summary, "notes": notes}
+
+
+def _split_quota_batches(
+    items: Sequence[tuple[dict[str, Any], int]],
+    max_points: int = QUOTA_BATCH_MAX_POINTS,
+    max_questions: int = QUOTA_BATCH_MAX_QUESTIONS,
+) -> list[list[tuple[dict[str, Any], int]]]:
+    """将同一题型的知识点按「每批最多 6 个知识点且每批总题数最多 18 道」切分为若干 batch。"""
+    batches: list[list[tuple[dict[str, Any], int]]] = []
+    cur: list[tuple[dict[str, Any], int]] = []
+    cur_total = 0
+    for kp, n in items:
+        if cur and (len(cur) >= max_points or cur_total + n > max_questions):
+            batches.append(cur)
+            cur = []
+            cur_total = 0
+        cur.append((kp, n))
+        cur_total += n
+    if cur:
+        batches.append(cur)
+    return batches
+
+
+def _generate_quota_batch(
+    client: LLMClient,
+    model: str,
+    context: str,
+    kind: str,
+    batch_items: Sequence[tuple[dict[str, Any], int]],
+    valid_pages: set[int],
+    avoid: Sequence[str],
+    knowledge_str: str = "",
+) -> tuple[list[dict[str, Any]], str, str]:
+    """按单个题型批次调用模型精准命题。返回（合格题列表, 小结, 出错或丢弃说明）。"""
+    batch_total = sum(int(n) for _, n in batch_items)
+    user = prompts.PROMPT_EXERCISE_USER.format(
+        blocks=build_quota_blocks(kind, batch_items, avoid),
+        knowledge=knowledge_str,
+        notes=context,
+    )
+    messages = [
+        {"role": "system", "content": prompts.PROMPT_EXERCISE_SYSTEM},
+        {"role": "user", "content": user},
+    ]
+    last = ""
+    max_tokens = min(8000, max(4000, batch_total * 500))
+    for _ in range(2):
+        try:
+            reply = client.chat(model, messages, temperature=0.4, max_tokens=max_tokens)
+            questions, summary, rejected = parse_questions(reply, kind, valid_pages)
+        except BudgetExceeded:
+            raise
+        except ValueError as e:
+            last = f"{TYPE_LABELS[kind]}：模型回复不是合法 JSON（{e}）"
+            messages = messages[:2] + [{"role": "user", "content": "上一次的回复无法解析。仅输出 JSON，不要任何其它文字。"}]
+            continue
+        except Exception as e:
+            return [], "", f"{TYPE_LABELS[kind]}：{e}"
+        note = (
+            f"{TYPE_LABELS[kind]}：有 {len(rejected)} 道不合格已丢弃（{'、'.join(sorted(set(rejected)))}）"
+            if rejected else ""
+        )
+        return questions, summary, note
+    return [], "", last
+
+
+def _assign_batch_questions(
+    questions: Sequence[dict[str, Any]],
+    batch_items: Sequence[tuple[dict[str, Any], int]],
+    seen: set[str],
+    valid_catalog: Sequence[dict[str, Any]],
+) -> list[list[dict[str, Any]]]:
+    """将模型返回的合格题目去重后匹配归位到本批目标知识点，并按目标题量精确截断。"""
+    candidates: list[dict[str, Any]] = []
+    local_seen: set[str] = set()
+    for q in questions:
+        key = stem_key(q["question"])
+        if not key or key in seen or key in local_seen:
+            continue
+        local_seen.add(key)
+        candidates.append(dict(q))
+
+    buckets: list[list[dict[str, Any]]] = [[] for _ in batch_items]
+    assigned = [False] * len(candidates)
+    kp_loose_keys = [_kp_norm_key(kp["title"]) for kp, _ in batch_items]
+
+    def needy_indices() -> list[int]:
+        return [i for i, (_, n) in enumerate(batch_items) if len(buckets[i]) < n]
+
+    # 1a. 优先按题目 knowledge_points 与目标 title 精确匹配
+    for q_idx, q in enumerate(candidates):
+        needy = needy_indices()
+        if not needy:
+            break
+        raw_pts = q.get("knowledge_points") or []
+        page = int(q.get("page") or 0)
+        for raw_pt in raw_pts:
+            rk = _kp_norm_key(str(raw_pt))
+            if not rk:
+                continue
+            hits = [i for i in needy if kp_loose_keys[i] == rk]
+            if hits:
+                best_i = next((i for i in hits if page and page in batch_items[i][0]["pages"]), hits[0])
+                buckets[best_i].append(q)
+                assigned[q_idx] = True
+                break
+
+    # 1b. 包含关系匹配（跳过已精确指向本批满额知识点的多余题）
+    for q_idx, q in enumerate(candidates):
+        if assigned[q_idx]:
+            continue
+        needy = needy_indices()
+        if not needy:
+            break
+        raw_pts = [str(p) for p in (q.get("knowledge_points") or [])]
+        raw_keys = [_kp_norm_key(p) for p in raw_pts if len(_kp_norm_key(p)) >= 2]
+        if any(rk in kp_loose_keys for rk in raw_keys):
+            continue
+        page = int(q.get("page") or 0)
+        for rk in raw_keys:
+            hits = [
+                i for i in needy
+                if len(kp_loose_keys[i]) >= 2 and (kp_loose_keys[i] in rk or rk in kp_loose_keys[i])
+            ]
+            if hits:
+                best_i = next((i for i in hits if page and page in batch_items[i][0]["pages"]), hits[0])
+                buckets[best_i].append(q)
+                assigned[q_idx] = True
+                break
+
+    # 2. 次选按 q["page"] 匹配到本批仍缺题的目标知识点
+    for q_idx, q in enumerate(candidates):
+        if assigned[q_idx]:
+            continue
+        needy = needy_indices()
+        if not needy:
+            break
+        page = int(q.get("page") or 0)
+        if page <= 0:
+            continue
+        page_hits = [i for i in needy if page in batch_items[i][0]["pages"]]
+        if page_hits:
+            if len(page_hits) == 1:
+                best_i = page_hits[0]
+            else:
+                blob = _question_blob(q, include_points=True)
+                best_i = max(page_hits, key=lambda i: (_kp_match_score(batch_items[i][0]["title"], blob), -i))
+            buckets[best_i].append(q)
+            assigned[q_idx] = True
+
+    # 3. 兜底分配给本批仍缺额的知识点
+    for q_idx, q in enumerate(candidates):
+        if assigned[q_idx]:
+            continue
+        needy = needy_indices()
+        if not needy:
+            break
+        blob = _question_blob(q, include_points=True)
+        best_i = max(needy, key=lambda i: (_kp_match_score(batch_items[i][0]["title"], blob), -i))
+        buckets[best_i].append(q)
+        assigned[q_idx] = True
+
+    for (kp, target_n), bucket in zip(batch_items, buckets):
+        del bucket[target_n:]
+        target_title = kp["title"]
+        for q in bucket:
+            seen.add(stem_key(q["question"]))
+            others = [
+                t for t in pick_points(q.get("knowledge_points") or [], valid_catalog, limit=MAX_LINKED_POINTS + 1)
+                if t != target_title
+            ]
+            q["knowledge_points"] = [target_title, *others][:MAX_LINKED_POINTS]
+            if not q.get("page") and kp.get("pages"):
+                q["page"] = kp["pages"][0]
+
+    return buckets
+
+
+def generate_by_point_quotas(
+    client: LLMClient,
+    model: str,
+    pages: Sequence[Any],
+    quotas: Sequence[dict[str, Any]],
+    existing: Sequence[dict[str, Any]] = (),
+    knowledge: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """按每个知识点的指定题型配额精确出题。
+
+    返回格式与 `generate()` 完全一致：`{"questions": out, "summary": summary, "notes": notes}`。
+    """
+    catalog = point_catalog(knowledge)
+    non_empty_by_index: dict[int, Any] = {}
+    for p in pages:
+        text = (getattr(p, "text", "") or "").strip()
+        if text:
+            non_empty_by_index[int(p.index)] = p
+
+    notes: list[str] = []
+    merged_kps: dict[tuple[str, str], dict[str, Any]] = {}
+
+    for raw in quotas or ():
+        if not isinstance(raw, dict):
+            continue
+        raw_title = str(raw.get("title") or "").strip()
+        if not raw_title:
+            continue
+        raw_section = str(raw.get("section") or "").strip()
+
+        counts: dict[str, int] = {}
+        for k in TYPE_LABELS:
+            try:
+                val = int(raw.get(k) or 0)
+            except (TypeError, ValueError):
+                val = 0
+            counts[k] = max(0, min(MAX_PER_POINT_TYPE, val))
+
+        if sum(counts.values()) <= 0:
+            continue
+
+        matched_cat = match_catalog_point(catalog, raw_title, raw_section)
+        title = matched_cat["title"] if matched_cat else raw_title
+        section = matched_cat["section"] if matched_cat else (raw_section or _knowledge.WHOLE_CHAPTER)
+
+        if "pages" in raw and raw.get("pages") is not None:
+            raw_pages = raw.get("pages")
+        elif matched_cat is not None:
+            raw_pages = matched_cat.get("pages") or []
+        else:
+            raw_pages = []
+
+        kp_pages: list[int] = []
+        for v in (raw_pages if isinstance(raw_pages, (list, tuple, set)) else []):
+            try:
+                pno = int(v)
+            except (TypeError, ValueError):
+                continue
+            if pno > 0 and pno in non_empty_by_index and pno not in kp_pages:
+                kp_pages.append(pno)
+        kp_pages.sort()
+
+        if not kp_pages:
+            notes.append(f"知识点「{title}」未关联有效讲义页码，已跳过")
+            continue
+
+        key = (section, title)
+        if key in merged_kps:
+            prev = merged_kps[key]
+            prev["pages"] = sorted(set(prev["pages"]) | set(kp_pages))
+            for k in TYPE_LABELS:
+                prev[k] = min(MAX_PER_POINT_TYPE, prev[k] + counts[k])
+        else:
+            merged_kps[key] = {
+                "title": title,
+                "section": section,
+                "pages": kp_pages,
+                **counts,
+            }
+
+    valid_kps = list(merged_kps.values())
+    if not valid_kps:
+        if not notes:
+            notes.append("没有可用的讲义或题量为 0")
+        return {"questions": [], "summary": "", "notes": notes}
+
+    valid_catalog: list[dict[str, Any]] = list(catalog)
+    known_stems = {stem_key(c["title"]) for c in valid_catalog}
+    for kp in valid_kps:
+        sk = stem_key(kp["title"])
+        if sk and sk not in known_stems:
+            known_stems.add(sk)
+            valid_catalog.append({"section": kp["section"], "title": kp["title"], "pages": list(kp["pages"])})
+
+    kind_batches: dict[str, list[list[tuple[dict[str, Any], int]]]] = {}
+    work_units: list[tuple[str, int, list[tuple[dict[str, Any], int]]]] = []
+    for kind in TYPE_LABELS:
+        items = [(kp, int(kp[kind])) for kp in valid_kps if int(kp[kind]) > 0]
+        if not items:
+            continue
+        batches = _split_quota_batches(items)
+        kind_batches[kind] = batches
+        for b_idx, b_items in enumerate(batches):
+            work_units.append((kind, b_idx, b_items))
+
+    if not work_units:
+        if not notes:
+            notes.append("没有可用的讲义或题量为 0")
+        return {"questions": [], "summary": "", "notes": notes}
+
+    avoid = [str(q.get("question") or "") for q in existing if str(q.get("question") or "").strip()]
+    batch_results: dict[tuple[str, int], tuple[list[dict[str, Any]], str, str]] = {}
+
+    with futures.ThreadPoolExecutor(max_workers=QUOTA_MAX_WORKERS) as pool:
+        future_map = {}
+        for kind, b_idx, b_items in work_units:
+            batch_page_nums = sorted({pno for kp, _ in b_items for pno in kp["pages"]})
+            batch_pages = [non_empty_by_index[pno] for pno in batch_page_nums if pno in non_empty_by_index]
+            context = build_context(batch_pages, skip_filter=True)
+            valid_pages = {int(p.index) for p in batch_pages}
+            batch_cat = [
+                {"section": kp["section"], "title": kp["title"], "pages": list(kp["pages"])}
+                for kp, _ in b_items
+            ]
+            k_block = knowledge_block(batch_cat)
+            fut = pool.submit(
+                _generate_quota_batch,
+                client,
+                model,
+                context,
+                kind,
+                b_items,
+                valid_pages,
+                avoid,
+                k_block,
+            )
+            future_map[fut] = (kind, b_idx)
+
+        for fut in futures.as_completed(future_map):
+            key = future_map[fut]
+            try:
+                batch_results[key] = fut.result()
+            except BudgetExceeded as e:
+                batch_results[key] = ([], "", f"{TYPE_LABELS[key[0]]}：{e}")
+
+    seen = {stem_key(a) for a in avoid if stem_key(a)}
+    out: list[dict[str, Any]] = []
+    summary = ""
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
+
+    for kind in TYPE_LABELS:
+        for b_idx, b_items in enumerate(kind_batches.get(kind, [])):
+            questions, batch_summary, batch_note = batch_results.get((kind, b_idx), ([], "", ""))
+            summary = summary or batch_summary
+            if batch_note:
+                notes.append(batch_note)
+            buckets = _assign_batch_questions(questions, b_items, seen, valid_catalog)
+            for (kp, target_n), bucket in zip(b_items, buckets):
+                for q in bucket:
+                    out.append({"id": uuid.uuid4().hex[:10], **q, "reviewed": False, "created_at": now})
+                if len(bucket) < target_n:
+                    notes.append(
+                        f"知识点「{kp['title']}」的{TYPE_LABELS[kind]}请求 {target_n} 道，实际生成 {len(bucket)} 道"
+                    )
+
+    return {"questions": out, "summary": summary, "notes": notes}
+
+
+# ---------------------------------------------------------------- 已有习题补知识点关联
+
+def build_question_list(questions: Sequence[dict[str, Any]]) -> str:
+    """补关联提示词里的习题：`【题 n】（出处：第 p 页）题干`，选择题下一行带正确答案的文字。"""
+    lines: list[str] = []
+    for no, q in enumerate(questions, 1):
+        try:
+            page = int(q.get("page") or 0)
+        except (TypeError, ValueError):
+            page = 0
+        where = f"出处：第 {page} 页" if page else "出处页不明"
+        lines.append(f"【题 {no}】（{where}）{str(q.get('question') or '').strip()}")
+        qtype = str(q.get("type") or "")
+        if qtype == "judge":
+            continue
+        if qtype in ("blank", "short"):
+            ans = answer_text(q)
+            if ans:
+                lines.append(f"  答案：{ans[:120]}")
+            continue
+        options = q.get("options") if isinstance(q.get("options"), dict) else {}
+        answer = q.get("answer")
+        texts = [str(options[a]) for a in (answer if isinstance(answer, list) else [answer])
+                 if isinstance(a, str) and options.get(a)]
+        if texts:
+            lines.append(f"  答案：{'；'.join(texts)}")
+    return "\n".join(lines)
+
+
+def parse_links(text: str, count: int, catalog: Sequence[dict[str, Any]]) -> dict[int, list[str]]:
+    """补关联的模型回复 → `{题号: 清单里的名字}`。没给出任何清单里名字的题不在结果里。
+
+    JSON 本身坏了抛 ValueError。
+    """
+    data = _extract_json(text)
+    if isinstance(data, dict):
+        data = data.get("links")
+    if isinstance(data, dict):                      # {"1": [...], "2": [...]} 这种写法也认
+        data = [{"no": k, "knowledge_points": v} for k, v in data.items()]
+    if not isinstance(data, list):
+        raise ValueError("JSON 里没有 links 列表")
+    out: dict[int, list[str]] = {}
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        match = re.search(r"\d+", str(item.get("no") or ""))
+        no = int(match.group()) if match else 0
+        if not 1 <= no <= count or no in out:
+            continue
+        names = item.get("knowledge_points", item.get("points"))
+        picked = pick_points(names, catalog)
+        if picked:
+            out[no] = picked
+    return out
+
+
+def link_knowledge(client: LLMClient, model: str, directory: Path) -> dict[str, Any]:
+    """让模型给本章已有的习题挑知识点（只能从知识点清单里选），写回 `习题.json`。
+
+    一次调用把全部习题（题干、出处页、选择题的正确答案）和清单交给模型。每道题只改 `knowledge_points`，
+    别的字段原样不动；模型没给出清单里名字的题保持原样，不拿页码兜底去盖。
+    返回 `{"questions": [...], "linked": 改了几道, "notes": [...]}`。
+
+    没有知识点、没有习题抛 ValueError；网络、鉴权出错，两次都不是合法 JSON，或者一道也没对上，
+    抛 RuntimeError，文件不动；超预算抛 BudgetExceeded。
+    """
+    directory = Path(directory)
+    catalog = point_catalog(_knowledge.load(directory))
+    if not catalog:
+        raise ValueError("先生成知识点")
+    questions = load(directory)["questions"]
+    if not questions:
+        raise ValueError("这一章还没有习题")
+
+    user = prompts.PROMPT_EXERCISE_LINK_USER.format(points=build_point_list(catalog),
+                                                    questions=build_question_list(questions))
+    messages = [{"role": "system", "content": prompts.PROMPT_EXERCISE_LINK_SYSTEM},
+                {"role": "user", "content": user}]
+    links: dict[int, list[str]] | None = None
+    problem = ""
+    for _ in range(2):
+        try:
+            reply = client.chat(model, messages, temperature=0.2,
+                                max_tokens=min(8000, 1000 + 60 * len(questions)))
+            links = parse_links(reply, len(questions), catalog)
+            break
+        except BudgetExceeded:
+            raise
+        except ValueError as e:
+            problem = f"模型回复不是合法 JSON（{e}）"
+            messages = messages[:2] + [{"role": "user", "content": "上一次的回复无法解析。仅输出 JSON，不要任何其它文字。"}]
+        except Exception as e:                      # 网络、鉴权等
+            raise RuntimeError(str(e)) from e
+    if links is None:
+        raise RuntimeError(problem or "模型没有返回关联")
+    if not links:
+        raise RuntimeError("模型给的知识点都不在清单里")
+
+    picked = {questions[no - 1]["id"]: names for no, names in links.items()}
+    # 模型调用要一阵子，期间老师可能改过别的题：写之前重新读一遍文件，只换这几道题的 knowledge_points
+    path = directory / EXERCISE_FILE
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    linked = 0
+    for q in doc.get("questions") or []:
+        if isinstance(q, dict) and q.get("id") in picked:
+            q["knowledge_points"] = picked[q["id"]]
+            linked += 1
+    _atomic_write(path, doc)
+    missed = len(questions) - len(links)
+    notes = [f"{missed} 道题模型没有给出清单里的知识点，保持原样"] if missed else []
+    return {"questions": load(directory)["questions"], "linked": linked, "notes": notes}
+
+
+# ---------------------------------------------------------------- 存取
+
+def load(directory: Path) -> dict[str, Any]:
+    try:
+        data = json.loads((Path(directory) / EXERCISE_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        data = {}
+    questions = []
+    for q in data.get("questions") or []:
+        if isinstance(q, dict) and q.get("id"):
+            if "explanation" in q:
+                q = {**q, "explanation": clean_explanation(q.get("explanation"))}
+            questions.append(q)
+    return {"questions": questions, "summary": str(data.get("summary") or "")}
+
+
+def _atomic_write(path: Path, doc: Any) -> None:
+    """先写临时文件再整个换上去，写到一半断电也不会留下半截 JSON。"""
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
+
+
+def save(directory: Path, data: dict[str, Any]) -> None:
+    cleaned = [
+        {**q, "explanation": clean_explanation(q.get("explanation"))}
+        if isinstance(q, dict) and "explanation" in q else q
+        for q in (data.get("questions") or [])
+    ]
+    _atomic_write(Path(directory) / EXERCISE_FILE,
+                  {"questions": cleaned, "summary": data.get("summary") or ""})
+
+
+def apply_edit(question: dict[str, Any], patch: dict[str, Any], valid_pages: set[int]) -> str:
+    """老师改一道题。改完重新校验；不合格返回原因且不改动。"""
+    if set(patch) <= {"reviewed"}:
+        question["reviewed"] = bool(patch.get("reviewed"))
+        return ""
+    merged = {
+        "question": patch.get("question", question.get("question")),
+        "options": patch.get("options", question.get("options")),
+        "answer": patch.get("answer", question.get("answer")),
+        "explanation": patch.get("explanation", question.get("explanation")),
+        "knowledge_points": patch.get("knowledge_points", question.get("knowledge_points")),
+        "page_number": patch.get("page", question.get("page")),
+    }
+    fixed, reason = normalize_question(merged, str(question.get("type") or "single"), valid_pages)
+    if not fixed:
+        return reason
+    question.update(fixed)
+    if "reviewed" in patch:
+        question["reviewed"] = bool(patch["reviewed"])
+    return ""
+
+
+# ---------------------------------------------------------------- 导出 Excel
+
+EXPORT_COLUMNS = ("题型", "题干", "选项A", "选项B", "选项C", "选项D", "正确答案", "答案解析", "知识点", "讲义页码")
+_EXPORT_WIDTHS = (10, 60, 24, 24, 24, 24, 10, 50, 24, 10)
+
+#: 超星学习通官方题库导入模板（20 列，按学习通导出模板对齐）
+XUEXITONG_COLUMNS = (
+    "目录", "题目类型", "自定义题型", "大题题干", "小题题型", "小题题干",
+    "正确答案", "答案解析", "难易度", "知识点", "标签", "选项数",
+    "选项A", "选项B", "选项C", "选项D", "选项E", "选项F", "选项G", "选项H",
+)
+XUEXITONG_WIDTHS = (24, 10, 12, 56, 10, 14, 12, 48, 8, 24, 16, 8, 22, 22, 22, 22, 16, 16, 16, 16)
+_INVALID_XML_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+_DIFFICULTY_MAP = {
+    "易": "易", "容易": "易", "简单": "易",
+    "中": "中", "中等": "中", "一般": "中",
+    "难": "难", "困难": "难", "较难": "难",
+}
+
+
+def _sorted_questions(questions: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """按题型顺序与讲义页码排序。"""
+    order = {k: i for i, k in enumerate(TYPE_LABELS)}
+    return sorted(questions, key=lambda q: (order.get(str(q.get("type")), 9), int(q.get("page") or 0)))
+
+
+def _point_titles(question: dict[str, Any]) -> list[str]:
+    """优先取对齐到知识图谱后的知识点名称，否则取题目自带名称。"""
+    if question.get("graph_points"):
+        return [str(p["title"]) for p in question["graph_points"]]
+    return [str(p) for p in (question.get("knowledge_points") or [])]
+
+
+def answer_text(question: dict[str, Any]) -> str:
+    """Excel 与展示里的答案写法：单选 `A`，多选 `AC`，判断 `正确` / `错误`，填空 `答案一；答案二`，简答为全文。"""
+    qtype = str(question.get("type") or "")
+    answer = question.get("answer")
+    if qtype == "judge":
+        return _JUDGE_OPTIONS.get(str(answer), "")
+    if qtype == "blank":
+        if isinstance(answer, (list, tuple)):
+            return "；".join(str(a).strip() for a in answer if str(a).strip())
+        return str(answer or "").strip()
+    if qtype == "short":
+        if isinstance(answer, (list, tuple)):
+            return "\n".join(str(a).strip() for a in answer if str(a).strip())
+        return str(answer or "").strip()
+    if isinstance(answer, list):
+        return "".join(str(a).upper() for a in answer)
+    return str(answer or "").upper()
+
+
+def export_rows(questions: Sequence[dict[str, Any]]) -> list[list[str]]:
+    rows = [list(EXPORT_COLUMNS)]
+    for q in _sorted_questions(questions):
+        qtype = str(q.get("type") or "")
+        options = q.get("options") or {}
+        judge = qtype == "judge"
+        no_opts = qtype in ("blank", "short")
+        rows.append([
+            TYPE_LABELS.get(qtype, ""),
+            str(q.get("question") or ""),
+            *["" if no_opts or (judge and k in "cd") else str(options.get(k) or "") for k in "abcd"],
+            answer_text(q),
+            str(q.get("explanation") or ""),
+            "；".join(_point_titles(q)),
+            str(q.get("page") or ""),
+        ])
+    return rows
+
+
+def _blank_answers(question: dict[str, Any]) -> list[str]:
+    """填空题逐空答案列表（最多 8 空，对应学习通模板 选项A～选项H）。"""
+    answer = question.get("answer")
+    if isinstance(answer, (list, tuple)):
+        return [str(x).strip() for x in answer if str(x).strip()][:8]
+    raw = str(answer or "").strip()
+    if not raw:
+        return []
+    return [s.strip() for s in re.split(r"[；;\r\n]+", raw) if s.strip()][:8]
+
+
+def _short_answer(question: dict[str, Any]) -> str:
+    """简答题参考答案正文。"""
+    answer = question.get("answer")
+    if isinstance(answer, (list, tuple)):
+        return "\n".join(str(x).strip() for x in answer if str(x).strip())
+    return str(answer or "").strip()
+
+
+def _xuexitong_catalog_path(catalog_name: str) -> str:
+    """学习通目录列格式：留空进根目录；非空以 `/` 开头（如 `/计算机`、`/子文件夹/子文件夹`）。"""
+    parts = [p.strip() for p in re.split(r"[/\\]+", str(catalog_name or "").strip()) if p.strip()]
+    return "/" + "/".join(parts) if parts else ""
+
+
+def _xuexitong_difficulty(raw: Any) -> str:
+    text = str(raw or "").strip()
+    return _DIFFICULTY_MAP.get(text, text if text in ("易", "中", "难") else "")
+
+
+def xuexitong_answer(question: dict[str, Any]) -> str:
+    """学习通 20 列模板里的「正确答案」列：
+
+    - 单选：大写 `A`～`D`；
+    - 多选：大写连续字母 `BCD`（无逗号空格）；
+    - 判断：大写 `A`（正确）/ `B`（错误）；
+    - 填空：留空（各空答案填在 选项A～选项H，选项数 = 空数）；
+    - 简答：`A`（参考答案正文填在 选项A，选项数 = 1）。
+    """
+    qtype = str(question.get("type") or "")
+    answer = question.get("answer")
+    if qtype == "judge":
+        val = str(answer[0] if isinstance(answer, (list, tuple)) and answer else answer or "").strip().lower()
+        if val == "a" or val in _TRUE_WORDS:
+            return "A"
+        if val == "b" or val in _FALSE_WORDS:
+            return "B"
+        return ""
+    if qtype == "multiple":
+        return "".join(a.upper() for a in _letters(answer))
+    if qtype == "blank":
+        return ""
+    if qtype == "short":
+        return "A" if _short_answer(question) else ""
+    letters = _letters(answer)
+    return letters[0].upper() if letters else ""
+
+
+def export_xuexitong_rows(questions: Sequence[dict[str, Any]], catalog_name: str = "") -> list[list[str]]:
+    """按超星学习通官方 20 列模板导出题目行（含表头）。"""
+    rows = [list(XUEXITONG_COLUMNS)]
+    catalog = _xuexitong_catalog_path(catalog_name)
+    for q in _sorted_questions(questions):
+        qtype = str(q.get("type") or "")
+        options = q.get("options") if isinstance(q.get("options"), dict) else {}
+        opt_cells = [""] * 8
+        if qtype == "blank":
+            blanks = _blank_answers(q)
+            for idx, val in enumerate(blanks[:8]):
+                opt_cells[idx] = val
+            opt_count = str(len(blanks)) if blanks else ""
+        elif qtype == "short":
+            ref = _short_answer(q)
+            if ref:
+                opt_cells[0] = ref
+                opt_count = "1"
+            else:
+                opt_count = ""
+        elif qtype == "judge":
+            opt_cells[0] = "正确"
+            opt_cells[1] = "错误"
+            opt_count = "2"
+        else:
+            for idx, k in enumerate("abcdefgh"):
+                opt_cells[idx] = str(options.get(k) or "").strip()
+            count = sum(1 for v in opt_cells if v)
+            opt_count = str(count) if count else ""
+        raw_tags = q.get("tags")
+        if isinstance(raw_tags, (list, tuple)):
+            tags_str = "；".join(str(t).strip() for t in raw_tags if str(t).strip())
+        else:
+            tags_str = str(raw_tags or "").strip()
+        rows.append([
+            catalog,
+            TYPE_LABELS.get(qtype, ""),
+            "",
+            str(q.get("question") or ""),
+            "",
+            "",
+            xuexitong_answer(q),
+            str(q.get("explanation") or ""),
+            _xuexitong_difficulty(q.get("difficulty")),
+            "；".join(_point_titles(q)),
+            tags_str,
+            opt_count,
+            *opt_cells,
+        ])
+    return rows
+
+
+def _column(index: int) -> str:
+    name = ""
+    index += 1
+    while index:
+        index, rem = divmod(index - 1, 26)
+        name = chr(65 + rem) + name
+    return name
+
+
+def _xml_text(value: Any, entities: dict[str, str] | None = None) -> str:
+    """剔除 XML 1.0 非法控制字符后再转义文本。"""
+    cleaned = _INVALID_XML_CHARS.sub("", str(value))
+    return escape(cleaned, entities or {})
+
+
+def _resolve_widths(rows: Sequence[Sequence[str]], widths: Sequence[int] | None) -> list[int]:
+    """确定每列列宽：优先用显式列宽并按最大列数对齐，否则按模板自动匹配。"""
+    max_cols = max((len(r) for r in rows), default=len(EXPORT_COLUMNS))
+    if widths is not None:
+        return (list(widths) + [18] * max_cols)[:max_cols]
+    if max_cols == len(EXPORT_COLUMNS) and (not rows or tuple(rows[0]) == EXPORT_COLUMNS):
+        return list(_EXPORT_WIDTHS)
+    if max_cols == len(XUEXITONG_WIDTHS):
+        return list(XUEXITONG_WIDTHS)
+    return [18] * max_cols
+
+
+def _styles_xml(header_fill: str = "") -> str:
+    """生成最小 `xl/styles.xml`；若指定 `header_fill`，为表头样式 `s="1"` 加上纯色填充。"""
+    color = re.sub(r"[^0-9A-Fa-f]", "", (header_fill or "").lstrip("#")).upper()
+    fills = ['<fill><patternFill patternType="none"/></fill>',
+             '<fill><patternFill patternType="gray125"/></fill>']
+    header_xf = '<xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/>'
+    if len(color) in (6, 8):
+        rgb = color if len(color) == 8 else f"FF{color}"
+        fills.append(f'<fill><patternFill patternType="solid"><fgColor rgb="{rgb}"/></patternFill></fill>')
+        header_xf = '<xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1"/>'
+    return (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        '<fonts count="2"><font><sz val="11"/><name val="微软雅黑"/></font>'
+        '<font><b/><sz val="11"/><name val="微软雅黑"/></font></fonts>'
+        f'<fills count="{len(fills)}">{"".join(fills)}</fills>'
+        '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>'
+        '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
+        f'<cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>{header_xf}</cellXfs>'
+        '</styleSheet>'
+    )
+
+
+def _build_worksheet_xml(rows: Sequence[Sequence[str]], widths: Sequence[int] | None = None) -> str:
+    col_widths = _resolve_widths(rows, widths)
+    cols = "".join(f'<col min="{i}" max="{i}" width="{w}" customWidth="1"/>' for i, w in enumerate(col_widths, 1))
+    cols_xml = f"<cols>{cols}</cols>" if cols else ""
+    body = []
+    for r, row in enumerate(rows, 1):
+        style = ' s="1"' if r == 1 else ""
+        cells = "".join(
+            f'<c r="{_column(c)}{r}" t="inlineStr"{style}>'
+            f'<is><t xml:space="preserve">{_xml_text(value)}</t></is></c>'
+            for c, value in enumerate(row))
+        body.append(f'<row r="{r}">{cells}</row>')
+    return ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            f'{cols_xml}<sheetData>{"".join(body)}</sheetData></worksheet>')
+
+
+def _safe_sheet_name(name: str, used: set[str], fallback: str) -> str:
+    """Excel 工作表名上限 31 字且禁含 : \\ / ? * [ ]，重名自动加序号。"""
+    cleaned = re.sub(r'[:\\/?*\[\]]+', "_", _INVALID_XML_CHARS.sub("", str(name or ""))).strip()[:31] or fallback
+    cand = cleaned
+    n = 2
+    while cand in used:
+        suffix = f"_{n}"
+        cand = cleaned[: max(1, 31 - len(suffix))] + suffix
+        n += 1
+    used.add(cand)
+    return cand
+
+
+def build_xlsx_sheets(
+    sheets: Sequence[tuple[str, Sequence[Sequence[str]], Sequence[int] | None]],
+    header_fill: str = "",
+) -> bytes:
+    """手写多工作表 `.xlsx`（全文本单元格），纯标准库零第三方依赖。"""
+    if not sheets:
+        return build_xlsx([[]], header_fill=header_fill)
+    used_names: set[str] = set()
+    sheet_entries: list[tuple[int, str, str]] = []
+    for idx, (raw_name, rows, widths) in enumerate(sheets, 1):
+        sname = _safe_sheet_name(raw_name, used_names, f"Sheet{idx}")
+        sheet_entries.append((idx, sname, _build_worksheet_xml(rows, widths)))
+
+    overrides = "".join(
+        f'<Override PartName="/xl/worksheets/sheet{idx}.xml" '
+        'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+        for idx, _, _ in sheet_entries
+    )
+    sheet_tags = "".join(
+        f'<sheet name="{_xml_text(sname, {chr(34): "&quot;"})}" sheetId="{idx}" r:id="rId{idx}"/>'
+        for idx, sname, _ in sheet_entries
+    )
+    style_rid = len(sheet_entries) + 1
+    wb_rels = "".join(
+        f'<Relationship Id="rId{idx}" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" '
+        f'Target="worksheets/sheet{idx}.xml"/>'
+        for idx, _, _ in sheet_entries
+    ) + (
+        f'<Relationship Id="rId{style_rid}" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>'
+    )
+
+    files: dict[str, str] = {
+        "[Content_Types].xml": (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+            f'{overrides}'
+            '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
+            '</Types>'),
+        "_rels/.rels": (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
+            '</Relationships>'),
+        "xl/workbook.xml": (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            f'<sheets>{sheet_tags}</sheets></workbook>'),
+        "xl/_rels/workbook.xml.rels": (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            f'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{wb_rels}</Relationships>'),
+        "xl/styles.xml": _styles_xml(header_fill),
+    }
+    for idx, _, xml in sheet_entries:
+        files[f"xl/worksheets/sheet{idx}.xml"] = xml
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for name, content in files.items():
+            z.writestr(name, content)
+    return buf.getvalue()
+
+
+def build_xlsx(rows: Sequence[Sequence[str]], sheet_name: str = "习题",
+               widths: Sequence[int] | None = None, header_fill: str = "") -> bytes:
+    """手写一个最小的 xlsx（只有一张表、全是文本单元格），不依赖第三方库。"""
+    return build_xlsx_sheets([(sheet_name, rows, widths)], header_fill=header_fill)
+
+
+def export_xuexitong_xlsx(questions: Sequence[dict[str, Any]], catalog_name: str = "") -> bytes:
+    """导出为超星学习通官方 20 列模板格式的 xlsx 字节流。"""
+    return build_xlsx(
+        export_xuexitong_rows(questions, catalog_name=catalog_name),
+        widths=XUEXITONG_WIDTHS,
+        header_fill="D9EAD3",
+    )
+
+
+def export_xuexitong_txt(questions: Sequence[dict[str, Any]], *, preserve_order: bool = False) -> str:
+    """导出为超星学习通「题库 → 批量导入 → 智能导入」可直接粘贴的纯文本格式。"""
+    ordered = list(questions) if preserve_order else _sorted_questions(questions)
+    blocks: list[str] = []
+    for idx, q in enumerate(ordered, 1):
+        qtype = str(q.get("type") or "")
+        stem = str(q.get("question") or "").strip()
+        exp = str(q.get("explanation") or "").strip()
+        if qtype == "judge":
+            ans_word = "对" if xuexitong_answer(q) == "A" else "错"
+            lines = [f"{idx}.【判断题】{stem}（{ans_word}）", f"答案：{ans_word}"]
+        elif qtype == "blank":
+            lines = [f"{idx}.【填空题】{stem}", f"答案：{'；'.join(_blank_answers(q))}"]
+        elif qtype == "short":
+            lines = [f"{idx}.【简答题】{stem}", f"答案：{_short_answer(q)}"]
+        else:
+            label = TYPE_LABELS.get(qtype, "单选题")
+            options = q.get("options") if isinstance(q.get("options"), dict) else {}
+            lines = [f"{idx}.【{label}】{stem}"]
+            for k in "abcd":
+                val = str(options.get(k) or "").strip()
+                if val:
+                    lines.append(f"{k.upper()}. {val}")
+            ans_letters = "".join(a.upper() for a in _letters(q.get("answer")))
+            lines.append(f"答案：{ans_letters}")
+        if exp:
+            lines.append(f"解析：{exp}")
+        blocks.append("\n".join(lines))
+    return ("\n\n".join(blocks) + "\n") if blocks else ""
+
+
+def validate_xuexitong_export(questions: Sequence[dict[str, Any]], *, preserve_order: bool = False) -> dict[str, Any]:
+    """导出学习通前做一次确定性格式校验（题号连续、选项齐全、答案合法、简答要点字数达标）。"""
+    ordered = list(questions) if preserve_order else _sorted_questions(questions)
+    errors: list[str] = []
+    warnings: list[str] = []
+    for idx, q in enumerate(ordered, 1):
+        qtype = str(q.get("type") or "")
+        stem = str(q.get("question") or "").strip()
+        if qtype not in TYPE_LABELS:
+            errors.append(f"第 {idx} 题题型不支持（{qtype}）")
+            continue
+        if len(stem) < 4:
+            errors.append(f"第 {idx} 题题干过短")
+        if qtype in ("single", "multiple"):
+            options = q.get("options") if isinstance(q.get("options"), dict) else {}
+            present = [k for k in "abcd" if str(options.get(k) or "").strip()]
+            if present != ["a", "b", "c", "d"]:
+                errors.append(f"第 {idx} 题缺少选项（仅有 {','.join(k.upper() for k in present) or '无'}）")
+            letters = _letters(q.get("answer"))
+            if qtype == "single" and len(letters) != 1:
+                errors.append(f"第 {idx} 题单选题答案不合法")
+            if qtype == "multiple" and len(letters) < 2:
+                errors.append(f"第 {idx} 题多选题答案少于两个")
+            if not set(letters) <= set(present):
+                errors.append(f"第 {idx} 题答案超出已有选项范围")
+            # 检查题干括号中是否意外夹带了与答案不一致的字母标注
+            m_paren = re.search(r"[（(]\s*([A-D]{1,4})\s*[)）]", stem)
+            if m_paren:
+                marked = "".join(sorted(set(m_paren.group(1))))
+                actual = "".join(a.upper() for a in letters)
+                if marked != actual:
+                    errors.append(f"第 {idx} 题题干标注「{marked}」与答案「{actual}」不一致")
+        elif qtype == "judge":
+            if xuexitong_answer(q) not in ("A", "B"):
+                errors.append(f"第 {idx} 题判断题答案必须为正确或错误")
+        elif qtype == "blank":
+            if not _BLANK_MARKER_RE.search(stem):
+                warnings.append(f"第 {idx} 题填空题题干建议包含下划线空位 ____")
+            blanks = _blank_answers(q)
+            if not blanks:
+                errors.append(f"第 {idx} 题填空题答案为空")
+        elif qtype == "short":
+            ans = _short_answer(q)
+            if not ans:
+                errors.append(f"第 {idx} 题简答题参考答案为空")
+            elif len(ans) < 20:
+                warnings.append(f"第 {idx} 题简答题参考答案偏短（{len(ans)} 字，建议至少 20 字）")
+        if qtype != "short" and not str(q.get("explanation") or "").strip():
+            warnings.append(f"第 {idx} 题缺少答案解析")
+
+    txt = export_xuexitong_txt(ordered, preserve_order=True)
+    blocks = [b.strip() for b in txt.split("\n\n") if b.strip()]
+    nums: list[int] = []
+    for b in blocks:
+        m = re.match(r"^(\d+)\.【(单选题|多选题|判断题|填空题|简答题)】", b)
+        if not m:
+            errors.append(f"导出文本格式异常：{b[:40]}")
+            continue
+        nums.append(int(m.group(1)))
+        if not re.search(r"^答案：.+$", b, re.M):
+            errors.append(f"导出文本第 {m.group(1)} 题缺少「答案：」行")
+    if nums != list(range(1, len(ordered) + 1)):
+        errors.append("导出文本题号不连续")
+
+    return {"ok": not errors, "total": len(ordered), "errors": errors, "warnings": warnings}

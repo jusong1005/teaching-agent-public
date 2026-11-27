@@ -67,7 +67,7 @@ pub fn data_dir_info(state: State<'_, Backend>) -> DataDirInfo {
     match plan {
         Some((Launch::Bundled { root, .. }, _)) => DataDirInfo { path: root.to_string_lossy().into_owned(), changeable: owned },
         Some((Launch::Source { code_root }, _)) => DataDirInfo {
-            path: code_root.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
+            path: code_root.to_string_lossy().into_owned(),
             changeable: false,
         },
         None => DataDirInfo { path: String::new(), changeable: false },

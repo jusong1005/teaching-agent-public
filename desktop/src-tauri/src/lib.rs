@@ -1,12 +1,12 @@
 //! Lectio 桌面壳。
 //!
-//! 壳只管壳层的事，不含业务逻辑（业务全在 Python 后端 `代码/backend/`）：
+//! 壳只管壳层的事，不含业务逻辑（业务全在 Python 后端 `backend/`）：
 //!
 //! 1. **本机服务（sidecar）**：先探 `127.0.0.1:8765/api/health`——已经有一个 Lectio 后端在跑
 //!    就直接用它（不重复起，退出时也不杀它）；否则自己起一个，8765 被别的程序占了就换一个空闲端口。
 //!    - 安装版：起安装目录里的 `backend/lectio-backend.exe`（PyInstaller 打的目录版），
 //!      数据放在安装目录下的 `workspace/`（见 [`data_root`]）；
-//!    - 开发时：没有打包好的后端，起 `python 代码/backend/server.py`，数据就在仓库里。
+//!    - 开发时：没有打包好的后端，起 `python backend/server.py`，数据就在仓库里。
 //!
 //!    8765 上的后端如果是一个**已经不在的壳**起的（上次崩溃留下的），先结束它再起新的，见 job.rs。
 //! 2. **端口交接**：窗口创建时注入 `window.__LECTIO_API_BASE__`，前端据此连本机服务。
@@ -22,7 +22,7 @@
 //!
 //! 环境变量（只在开发时有用）：
 //! - `LECTIO_PYTHON`：用哪个 Python（默认 `python`）；
-//! - `LECTIO_HOME`：`代码/` 目录在哪（默认按编译时的源码位置推出来）。
+//! - `LECTIO_HOME`：源码根目录在哪（默认按编译时的源码位置推出来）。
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -71,7 +71,7 @@ struct Backend {
 enum Launch {
     /// 安装版：打包好的 exe，数据在 `root`
     Bundled { exe: PathBuf, root: PathBuf },
-    /// 开发时：python 跑 `代码/backend/server.py`，数据在仓库里
+    /// 开发时：python 跑 `backend/server.py`，数据在仓库里
     Source { code_root: PathBuf },
 }
 
@@ -136,7 +136,7 @@ fn plain(path: PathBuf) -> PathBuf {
     }
 }
 
-/// `代码/` 目录（开发时用）：环境变量优先，否则从源码位置（desktop/src-tauri 的上两级）推出来
+/// 仓库根目录（开发时用）：环境变量优先，否则从源码位置（desktop/src-tauri 的上两级）推出来
 fn code_root() -> PathBuf {
     if let Some(home) = std::env::var_os("LECTIO_HOME") {
         return PathBuf::from(home);
@@ -213,7 +213,7 @@ fn spawn_backend(plan: &Launch, port: u16) -> std::io::Result<Child> {
             log::info!("启动本机服务：{python} {} --port {port}", server.display());
             let mut command = Command::new(python);
             command.arg(server);
-            (command, code_root.clone(), code_root.join("..").join(".work"))
+            (command, code_root.clone(), code_root.join(".work"))
         }
     };
     command

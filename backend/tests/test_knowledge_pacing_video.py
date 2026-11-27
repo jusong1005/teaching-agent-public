@@ -21,7 +21,7 @@ from lectio import prompts  # noqa: E402
 from lectio import video  # noqa: E402
 from lectio.models import Slide  # noqa: E402
 
-_REPO_ROOT = _BACKEND.parent.parent
+_REPO_ROOT = _BACKEND.parent
 _STRUCTURE_RAW = _REPO_ROOT / "data" / "勘察产物" / "structure_raw.json"
 
 

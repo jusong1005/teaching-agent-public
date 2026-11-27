@@ -83,28 +83,27 @@ flowchart TB
 - **环境要求（仅构建与源码开发需要）**：Windows 10 / 11 (x64)、Node.js ≥ 20、Python ≥ 3.11、Rust (MSVC) + VS 2022 Build Tools（C++ 工具集）。
 - **开发态一键启动**：
   ```powershell
-  cd 代码/desktop
+  cd desktop
   .\dev.cmd
   ```
 - **打包 Windows 安装包**：
   ```powershell
-  cd 代码/desktop
+  cd desktop
   .\build.cmd
   ```
-  产物输出至 `代码/desktop/src-tauri/target/release/bundle/nsis/Lectio_0.3.0_x64-setup.exe`（实测约 54 MB）。首次启动后，按界面引导配置任意 OpenAI 兼容模型服务商及 API Key 即可开始使用。
+  产物输出至 `desktop/src-tauri/target/release/bundle/nsis/Lectio_0.3.0_x64-setup.exe`（实测约 54 MB）。首次启动后，按界面引导配置任意 OpenAI 兼容模型服务商及 API Key 即可开始使用。
 
-> 详细构建、代码签名、数据目录迁移与卸载清理行为见 [代码/desktop/README.md](代码/desktop/README.md)。
+> 详细构建、代码签名、数据目录迁移与卸载清理行为见 [desktop/README.md](desktop/README.md)。
 
 ### 方式二：前后端分离开发（浏览器访问）
 
 ```powershell
 # 1. 安装后端依赖并启动本机服务（默认监听 http://127.0.0.1:8765）
-cd 代码
 pip install -r backend/requirements.txt
 python -m backend.server
 
 # 2. 新开终端启动前端开发服务（默认 http://localhost:5173）
-cd 代码/frontend
+cd frontend
 npm install
 npm run dev
 ```
@@ -114,8 +113,6 @@ npm run dev
 后端核心流水线不依赖界面，可直接在命令行运行单章或批处理任务：
 
 ```powershell
-cd 代码
-
 # 文本预检（离线运行，不消耗模型额度）
 python -m backend.cli --ppt "你的课件.pptx" --dry-run
 
@@ -124,7 +121,7 @@ $env:DASHSCOPE_API_KEY = "sk-your-key"
 python -m backend.cli --ppt "你的课件.pptx" --quality-check --tts --video --title-bar
 ```
 
-> 完整参数列表、多引擎配音与断点续跑机制见 [代码/backend/README.md](代码/backend/README.md)。
+> 完整参数列表、多引擎配音与断点续跑机制见 [backend/README.md](backend/README.md)。
 
 ---
 
@@ -141,13 +138,12 @@ python -m backend.cli --ppt "你的课件.pptx" --quality-check --tts --video --
 
 | 目录 / 文档 | 说明 |
 | --- | --- |
-| [代码/README.md](代码/README.md) | 代码目录总览、分层架构与工程约定 |
-| [代码/backend/README.md](代码/backend/README.md) | Python 后端：流水线、CLI 参数、本机 API、缓存与测试 |
-| [代码/frontend/README.md](代码/frontend/README.md) | Vue 3 前端：工作台视图、状态管理、桌面适配与 UI 回归 |
-| [代码/desktop/README.md](代码/desktop/README.md) | Tauri 2 桌面壳：Sidecar 管理、打包构建、签名与数据目录 |
-| [代码/assets/README.md](代码/assets/README.md) | 运行时静态资源（发音替换表、平台模板）与合规说明 |
-| [代码/assets/xuexitong/README.md](代码/assets/xuexitong/README.md) | 超星学习通 19 列 Excel 与智能导入 TXT 格式规范 |
-| [代码/scripts/README.md](代码/scripts/README.md) | 质量门禁（`check.py`）与辅助开发脚本说明 |
+| [backend/README.md](backend/README.md) | Python 后端：流水线、CLI 参数、本机 API、缓存与测试 |
+| [frontend/README.md](frontend/README.md) | Vue 3 前端：工作台视图、状态管理、桌面适配与 UI 回归 |
+| [desktop/README.md](desktop/README.md) | Tauri 2 桌面壳：Sidecar 管理、打包构建、签名与数据目录 |
+| [assets/README.md](assets/README.md) | 运行时静态资源（发音替换表、平台模板）与合规说明 |
+| [assets/xuexitong/README.md](assets/xuexitong/README.md) | 超星学习通 19 列 Excel 与智能导入 TXT 格式规范 |
+| [scripts/README.md](scripts/README.md) | 质量门禁（`check.py`）与辅助开发脚本说明 |
 
 ---
 
@@ -156,8 +152,7 @@ python -m backend.cli --ppt "你的课件.pptx" --quality-check --tts --video --
 提交或发布前可一键执行全部离线检查（不联网、不消耗模型额度）：
 
 ```powershell
-# 密钥扫描 + 1,235 项 Python 后端单测/集成测试 + 前端类型检查与构建
-cd 代码
+# 密钥扫描 + Python 后端单测/集成测试 + 前端类型检查与构建
 python scripts/check.py
 
 # 桌面壳 Rust 单元测试（6 项）

@@ -30,7 +30,7 @@ async function main() {
   if (!existsSync(deck)) throw new Error(`测试课件不存在：${deck}（先用 python-pptx 造一个）`)
 
   const health = await (await fetch(`${API}/api/health`)).json()
-  const root = health.repoRoot ?? join(HERE, '..', '..', '..')
+  const root = health.repoRoot ?? join(HERE, '..', '..')
   console.log(`导入可见性验证 · 后端 v${health.version}\n`)
 
   // 先清干净：删掉可能残留的同名导入文件与产物

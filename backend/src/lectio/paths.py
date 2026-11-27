@@ -2,15 +2,13 @@
 
 设计约定
 --------
-**仓库根目录** = 本文件往上 4 级：
+**仓库根目录** = 本文件往上 3 级：
 
-    <repo>/代码/backend/src/lectio/paths.py
-          ↑     ↑       ↑    ↑       ↑
-          1     2       3    4       5（本文件）
+    <repo>/backend/src/lectio/paths.py
+          ↑       ↑    ↑       ↑
+          1       2    3       4（本文件）
 
-即 `Path(__file__).resolve().parents[4]`。
-（踩过坑：一开始写成 parents[3]，结果得到的是 `代码/` 而不是仓库根，
-导致 `--out output` 写到了 `代码/output/`。）
+即 `Path(__file__).resolve().parents[3]`。
 
 所有相对路径都按仓库根解析，所以从任何目录启动 CLI 行为都一致。
 想换位置可以设环境变量 `LECTIO_ROOT` 覆盖。
@@ -46,13 +44,13 @@ elif FROZEN:
     # 安装版由壳指定数据目录；单独双击 exe 时退到用户目录下，免得写进安装目录的 _internal 里
     REPO_ROOT = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "Lectio" / "workspace"
 else:
-    REPO_ROOT = Path(__file__).resolve().parents[4]
+    REPO_ROOT = Path(__file__).resolve().parents[3]
 
-CODE_DIR = REPO_ROOT / "代码"
+CODE_DIR = REPO_ROOT
 BACKEND_DIR = CODE_DIR / "backend"
 
 #: 随程序分发的只读资源（`pronunciation.json` 等）。按本文件的位置找，不跟 `LECTIO_ROOT` 走：
-#: 源码运行时是 `代码/assets/`，安装版打包在 exe 旁边的 `_internal/assets/`（PyInstaller 的 `sys._MEIPASS`）
+#: 源码运行时是 `assets/`，安装版打包在 exe 旁边的 `_internal/assets/`（PyInstaller 的 `sys._MEIPASS`）
 if FROZEN:
     ASSETS_DIR = Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent)) / "assets"
 else:

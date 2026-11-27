@@ -55,7 +55,7 @@ cargo --version
 ### 开发态启动
 
 ```powershell
-cd 代码/desktop
+cd desktop
 .\dev.cmd
 ```
 
@@ -63,12 +63,12 @@ cd 代码/desktop
 
 开发期可选环境变量：
 - `LECTIO_PYTHON`：指定启动源码后端的 Python 可执行文件（默认 `python`）；
-- `LECTIO_HOME`：指定 `代码/` 目录路径（默认按编译路径自动推导）。
+- `LECTIO_HOME`：指定仓库根目录路径（默认按编译路径自动推导）。
 
 ### 构建 Windows NSIS 安装包
 
 ```powershell
-cd 代码/desktop
+cd desktop
 .\build.cmd
 ```
 
@@ -147,7 +147,7 @@ cd 代码/desktop
 ## 测试
 
 ```powershell
-cd 代码/desktop/src-tauri
+cd desktop/src-tauri
 cargo test
 ```
 

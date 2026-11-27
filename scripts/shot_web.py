@@ -107,7 +107,7 @@ def main() -> int:
     print(f"浏览器：{Path(browser).name}")
 
     out_dir = Path(args.out) if args.out else \
-        Path(__file__).resolve().parent.parent.parent / "docs" / "参考截图"
+        Path(__file__).resolve().parent.parent / "docs" / "参考截图"
 
     if args.url:
         jobs = [(args.name or f"shot{len(args.url)}", u, "") for u in args.url]

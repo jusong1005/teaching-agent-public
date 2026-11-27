@@ -102,7 +102,7 @@ class TestPackagedPaths(unittest.TestCase):
     def test_source_run_is_unchanged(self):
         got = _paths_in_child({}, frozen=False)
         self.assertFalse(got["frozen"])
-        self.assertEqual(Path(got["root"]), _BACKEND.parent.parent)
+        self.assertEqual(Path(got["root"]), _BACKEND.parent)
         self.assertEqual(Path(got["assets"]), _BACKEND.parent / "assets")
 
 

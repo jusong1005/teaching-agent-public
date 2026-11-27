@@ -183,10 +183,10 @@ class TestStopKillsTree(unittest.TestCase):
 
 class TestCliCwd(unittest.TestCase):
     def test_source_run_ignores_data_root(self):
-        """LECTIO_ROOT 指到别处（副本）时，子进程照样在源码的 代码/ 目录里起。"""
+        """LECTIO_ROOT 指到别处（副本）时，子进程照样在源码根目录里起。"""
         import jobs
 
-        with tempfile.TemporaryDirectory() as tmp,                 mock.patch.object(jobs.paths, "REPO_ROOT", Path(tmp)),                 mock.patch.object(jobs.paths, "BACKEND_DIR", Path(tmp) / "代码" / "backend"),                 mock.patch.object(jobs.paths, "FROZEN", False):
+        with tempfile.TemporaryDirectory() as tmp,                 mock.patch.object(jobs.paths, "REPO_ROOT", Path(tmp)),                 mock.patch.object(jobs.paths, "BACKEND_DIR", Path(tmp) / "backend"),                 mock.patch.object(jobs.paths, "FROZEN", False):
             cwd = jobs.cli_cwd()
         self.assertTrue((cwd / "backend" / "cli.py").is_file())
 

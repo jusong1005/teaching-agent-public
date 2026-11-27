@@ -56,7 +56,6 @@ backend/
 后端核心逻辑与全部文档导出（`.docx` / `.xlsx` / `.xmind`）基于 **Python ≥ 3.11 标准库**实现；可选依赖按需安装，缺失时优雅降级并明确提示：
 
 ```powershell
-cd 代码
 pip install -r backend/requirements.txt
 # 或按 pyproject.toml 分组安装：
 pip install -e "backend[all]"
@@ -96,8 +95,6 @@ pip install -e "backend[all]"
 所有相对路径均相对**工作区根目录**（源码运行为仓库根）解析。
 
 ```powershell
-cd 代码
-
 # 1. 文本预检（不调模型、不联网；加 --render 同时出图）
 python -m backend.cli --ppt "data/课件.pptx" --dry-run
 python -m backend.cli --ppt "data/课件.pptx" --dry-run --render
@@ -135,7 +132,6 @@ python -m backend.cli --list-voices
 ## 本机 HTTP API（`server.py`）与 Sidecar 契约
 
 ```powershell
-cd 代码
 python -m backend.server                 # 默认监听 http://127.0.0.1:8765
 python -m backend.server --port 9000     # 自定义端口
 ```
@@ -169,13 +165,11 @@ python -m backend.server --port 9000     # 自定义端口
 全部测试默认离线运行，不发起外部网络请求、不消耗模型额度：
 
 ```powershell
-cd 代码
 python -m unittest discover -s backend/tests -t backend/tests
 ```
 
 也可通过根目录统一检查脚本一并执行密钥扫描与前端构建：
 
 ```powershell
-cd 代码
 python scripts/check.py --skip-frontend
 ```

@@ -30,7 +30,7 @@ async function main() {
   if (!existsSync(deck)) throw new Error(`测试课件不存在：${deck}`)
 
   const health = await (await fetch(`${API}/api/health`)).json()
-  const root = health.repoRoot ?? join(HERE, '..', '..', '..')
+  const root = health.repoRoot ?? join(HERE, '..', '..')
   console.log(`预检页面可见性 · 后端 v${health.version}\n`)
 
   // 清掉上次残留

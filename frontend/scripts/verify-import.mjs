@@ -82,9 +82,8 @@ async function main() {
   ok('错扩展名被拒且回 JSON', bad.status === 400 && Boolean(badBody?.message), badBody?.message ?? '（不是 JSON）')
 
   if (args.cleanup && made) {
-    // 产物在**仓库根**的 output/ 下（health 里带 repoRoot；别用脚本相对路径猜，
-    // 第一版写成 scripts/../.. 结果指到了 代码/ —— 报了"已清理"其实没删）
-    const root = health.repoRoot ?? join(HERE, '..', '..', '..')
+    // 产物在**仓库根**的 output/ 下（优先用 health.repoRoot）
+    const root = health.repoRoot ?? join(HERE, '..', '..')
     const target = join(root, 'output', made.id)
     rmSync(target, { recursive: true, force: true })
     const stillThere = existsSync(target)

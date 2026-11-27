@@ -18,7 +18,7 @@ Lectio 前端同时运行于**浏览器开发模式**与 **Tauri 2 Windows 桌�
 ## 常用脚本
 
 ```powershell
-cd 代码/frontend
+cd frontend
 npm install
 
 npm run dev         # 启动 Vite 开发服务器（http://localhost:5173）

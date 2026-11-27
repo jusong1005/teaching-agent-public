@@ -1,6 +1,6 @@
 # 超星学习通导入模板与格式规范
 
-本目录保存超星学习通官方 19 列题库导入空白模板，以及 Lectio 在题库与试卷导出时遵循的字段映射与校验规范。对应后端实现位于 [`代码/backend/src/lectio/exercises.py`](../../backend/src/lectio/exercises.py) 与 [`代码/backend/src/lectio/exams.py`](../../backend/src/lectio/exams.py)。
+本目录保存超星学习通官方 19 列题库导入空白模板，以及 Lectio 在题库与试卷导出时遵循的字段映射与校验规范。对应后端实现位于 [`backend/src/lectio/exercises.py`](../../backend/src/lectio/exercises.py) 与 [`backend/src/lectio/exams.py`](../../backend/src/lectio/exams.py)。
 
 ## 模板文件
 

@@ -26,7 +26,7 @@ sys.path.insert(0, str(_ROOT / "backend" / "src"))
 
 from lectio import pacing                                        # noqa: E402
 
-DEFAULT_CHAPTER = _ROOT.parent / "output" / "样例-第1章渲染图"
+DEFAULT_CHAPTER = _ROOT / "output" / "样例-第1章渲染图"
 OUT_HTML = _ROOT / "frontend" / "prototype" / "index.html"
 THUMB_WIDTH = 520
 THUMB_QUALITY = 72

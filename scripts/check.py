@@ -1,6 +1,5 @@
 """一条命令跑完全部检查，本机与 CI 用的是同一条。
 
-    cd 代码
     python scripts/check.py              # 全跑
     python scripts/check.py --skip-frontend   # 只跑密钥扫描 + 后端测试
 
@@ -27,7 +26,7 @@ import time
 from pathlib import Path
 
 CODE_DIR = Path(__file__).resolve().parent.parent
-REPO_ROOT = CODE_DIR.parent
+REPO_ROOT = CODE_DIR
 
 for _stream in (sys.stdout, sys.stderr):
     try:

@@ -258,6 +258,21 @@ export interface ScriptStyle {
   customPrompt: string
 }
 
+export interface ClonedVoice {
+  /** 完整音色 ID，如 `qwen:qwen-audio-3.1-tts-flash-xxx-...` */
+  id: string
+  /** 阿里云百炼远端 voice_id（不带 `qwen:` 前缀） */
+  remoteId: string
+  /** 老师起的展示名称 */
+  name: string
+  engine: 'qwen'
+  providerId: string
+  targetModel: string
+  status: string
+  durationSec?: number | null
+  createdAt: string
+}
+
 export interface ProviderSettings {
   providers: SavedProvider[]
   /** tts：语音合成用哪家；老后端没有这一项 */
@@ -265,6 +280,8 @@ export interface ProviderSettings {
   taskThinking?: TaskThinking
   /** 各语音合成引擎的默认音色（如 { qwen: 'qwen:Maia', deepseek: 'stella' }）；老后端没有这一项 */
   defaultVoices?: Record<string, string>
+  /** 已登记的专属复刻音色列表；老后端没有这一项 */
+  clonedVoices?: ClonedVoice[]
   /** 统一讲稿风格与自定义口播提示词；老后端没有这一项 */
   scriptStyle?: ScriptStyle
   /** 当前数据目录是否已完成或跳过初始设置；老后端没有这一项 */
@@ -1067,6 +1084,19 @@ export const api = {
   /** 一键打包下载本章全部知识点微课视频（.zip） */
   knowledgeVideosZipUrl: (id: string): string =>
     `${API_BASE.replace(/\/api\/?$/, '')}/api/courses/${encodeURIComponent(id)}/export/videos.zip`,
+  /** 下载单段知识点微课 MP4（走带 Content-Disposition: attachment 的后端接口，避免跨域直接全屏播放） */
+  knowledgeVideoDownloadUrl: (id: string, fileOrUrl: string, downloadName?: string): string => {
+    const clean = (fileOrUrl || '').split('?')[0]
+    const rawName = clean.split('/').pop() || clean
+    let fname = rawName
+    try {
+      fname = decodeURIComponent(rawName)
+    } catch {
+      /* 保留原始文件名 */
+    }
+    const base = `${API_BASE}/api/courses/${encodeURIComponent(id)}/download/kp/${encodeURIComponent(fname)}`
+    return downloadName ? `${base}?name=${encodeURIComponent(downloadName)}` : base
+  },
   /** 下载音视频与字幕：整章视频 / 字幕文件直接下载，音频与分页视频打成 zip */
   downloadUrl: (id: string, kind: MediaDownload) =>
     `${API_BASE}/api/courses/${encodeURIComponent(id)}/download/${kind}`,
@@ -1228,6 +1258,36 @@ export const api = {
   /** 试听音色：传 voice 与可选示例文本，返回音频 Blob */
   previewVoice: (voice: string, text?: string): Promise<Blob> =>
     postBlob('/api/tts/preview', text !== undefined ? { voice, text } : { voice }),
+  /* ---------------------------------------------------------- 声音复刻（我的声音） */
+  /** 查询专属复刻音色列表；`sync=true` 时同步阿里云百炼空间已有的复刻音色 */
+  clonedVoices: (sync = false) =>
+    get<{ voices: ClonedVoice[]; added?: number; providers: ProviderSettings }>(
+      `/api/voices/clones${sync ? '?sync=1' : ''}`,
+      sync ? 25000 : 10000,
+    ),
+  /** 上传麦克风录音或本地音频样本创建专属复刻音色 */
+  createClonedVoice: (file: Blob | File, filename: string, name: string, setDefault = true) => {
+    const form = new FormData()
+    form.append('file', file, filename)
+    if (name.trim()) form.append('name', name.trim())
+    form.append('setDefault', setDefault ? 'true' : 'false')
+    return postForm<{ voice: ClonedVoice; voices: ClonedVoice[]; providers: ProviderSettings }>(
+      '/api/voices/clones',
+      form,
+      120000,
+    )
+  },
+  renameClonedVoice: (id: string, name: string) =>
+    post<{ voice: ClonedVoice; voices: ClonedVoice[]; providers: ProviderSettings }>(
+      `/api/voices/clones/${encodeURIComponent(id)}/rename`,
+      { name },
+    ),
+  deleteClonedVoice: (id: string) =>
+    post<{ deleted: boolean; id: string; voices: ClonedVoice[]; providers: ProviderSettings }>(
+      `/api/voices/clones/${encodeURIComponent(id)}/delete`,
+      {},
+      25000,
+    ),
   /* ---------------------------------------------------------- 模型服务商 */
   providers: () => get<ProviderSettings>('/api/settings/providers'),
   /** 保存地址、模型、思考开关、分工。不含 Key */

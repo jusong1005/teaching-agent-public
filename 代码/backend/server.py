@@ -2829,6 +2829,83 @@ def tts_preview():
     return Response(audio, mimetype="audio/mpeg")
 
 
+@app.get("/api/voices/clones")
+def voices_clones_list():
+    """查询本地已登记的专属复刻音色；带 `?sync=1` 时从当前阿里云百炼空间拉取已有复刻音色并同步。"""
+    from lectio import voice_clone
+
+    sync = str(request.args.get("sync") or "").strip().lower() in ("1", "true", "yes")
+    if not sync:
+        return jsonify({"voices": voice_clone.list_local(), "providers": providers_mod.public_view()})
+    try:
+        return jsonify(voice_clone.sync_remote_voices())
+    except ValueError as exc:
+        abort(400, description=str(exc))
+    except Exception as exc:
+        abort(502, description=_short(str(exc), 180) or "同步云端音色失败")
+
+
+@app.post("/api/voices/clones")
+def voices_clones_create():
+    """上传录音或本地音频样本，调用阿里云百炼声音复刻创建专属音色（multipart: file, name?, setDefault?）。"""
+    from lectio import voice_clone
+
+    upload = request.files.get("file")
+    if upload is None:
+        abort(400, description="请先录音或上传参考音频文件")
+    raw_bytes = upload.read(voice_clone.MAX_UPLOAD_BYTES + 1)
+    if len(raw_bytes) > voice_clone.MAX_UPLOAD_BYTES:
+        mb = voice_clone.MAX_UPLOAD_BYTES // (1024 * 1024)
+        abort(413, description=f"音频文件过大（超过 {mb} MB），请上传 10～20 秒左右的清晰语音片段")
+    name = str(request.form.get("name") or "").strip()
+    raw_default = str(request.form.get("setDefault") or "").strip().lower()
+    set_default = raw_default in ("1", "true", "yes")
+    try:
+        result = voice_clone.create_cloned_voice(
+            raw_bytes,
+            upload.filename or "recording.webm",
+            name,
+            set_default=set_default,
+        )
+    except ValueError as exc:
+        abort(400, description=str(exc))
+    except Exception as exc:
+        abort(502, description=_short(str(exc), 200) or "声音复刻失败")
+    return jsonify(result), 201
+
+
+@app.post("/api/voices/clones/<path:voice_id>/rename")
+def voices_clones_rename(voice_id: str):
+    """重命名专属复刻音色的本地展示名称：`{"name": "张老师授课声"}`。"""
+    from lectio import voice_clone
+
+    body = request.get_json(silent=True) or {}
+    name = body.get("name") if isinstance(body, dict) else None
+    if not isinstance(name, str) or not name.strip():
+        abort(400, description="请填写新的音色名称")
+    try:
+        return jsonify(voice_clone.rename_cloned_voice(voice_id, name))
+    except KeyError:
+        abort(404, description="未找到该复刻音色")
+    except ValueError as exc:
+        abort(400, description=str(exc))
+
+
+@app.post("/api/voices/clones/<path:voice_id>/delete")
+def voices_clones_delete(voice_id: str):
+    """删除专属复刻音色（同步删除百炼云端记录与本地登记；若为默认音色则自动回退内置默认）。"""
+    from lectio import voice_clone
+
+    try:
+        return jsonify(voice_clone.delete_cloned_voice(voice_id))
+    except KeyError:
+        abort(404, description="未找到该复刻音色")
+    except ValueError as exc:
+        abort(400, description=str(exc))
+    except Exception as exc:
+        abort(502, description=_short(str(exc), 180) or "删除云端音色失败")
+
+
 @app.post("/api/courses/<path:course_id>/delete")
 def delete_course(course_id: str):
     """把一门课移进 `.work/trash/<课>.<时间>/`（不是直接删：点错了还能手动搬回来）。
@@ -2960,8 +3037,13 @@ def _as_download(response: Response, name: str, fallback: str) -> Response:
     """
     from urllib.parse import quote
 
+    ascii_fallback = re.sub(r"[^A-Za-z0-9._-]+", "_", str(fallback or "")).strip("._")
+    if not ascii_fallback or not ascii_fallback.isascii():
+        suffix = Path(str(name or "")).suffix
+        safe_suffix = suffix if suffix.isascii() and re.match(r"^\.[A-Za-z0-9]{1,8}$", suffix) else ""
+        ascii_fallback = f"download{safe_suffix}"
     response.headers["Content-Disposition"] = (
-        f"attachment; filename=\"{fallback}\"; filename*=UTF-8''{quote(name)}")
+        f"attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{quote(name)}")
     return response
 
 
@@ -3059,6 +3141,28 @@ def download_media(course_id: str, kind: str):
     response.headers["Content-Length"] = str(size)
     response.call_on_close(handle.close)
     return _as_download(response, f"{title} {label}.zip", fallback)
+
+
+@app.get("/api/courses/<path:course_id>/download/kp/<path:filename>")
+def download_knowledge_video(course_id: str, filename: str):
+    """下载单段知识点微课 MP4（显式返回 `Content-Disposition: attachment`，避免跨域 `<a download>` 被忽略导致浏览器直接全屏播放）。"""
+    directory = _course_dir_or_404(course_id)
+    videos_dir = (directory / "videos").resolve()
+    target = (videos_dir / filename).resolve()
+    try:
+        target.relative_to(videos_dir)
+    except ValueError:
+        abort(403, description="路径越界")
+    if not target.is_file():
+        abort(404, description=f"微课视频不存在：{filename}")
+
+    raw_name = str(request.args.get("name") or "").strip()
+    safe_name = re.sub(r'[\\/:*?"<>|\r\n\t]+', "_", raw_name).strip(" .")
+    if safe_name:
+        download_name = safe_name if safe_name.lower().endswith(".mp4") else f"{safe_name}.mp4"
+    else:
+        download_name = f"{directory.name}-{target.name}"
+    return _as_download(send_file(target, mimetype="video/mp4", conditional=True), download_name, "micro-video.mp4")
 
 
 @app.get("/api/courses/<path:course_id>/export/videos.zip")
@@ -4449,7 +4553,12 @@ def files(scope: str, rel: str):
         abort(403, description="路径越界")
     if not target.is_file():
         abort(404, description=f"文件不存在：{rel}")
-    return send_file(target, conditional=True)
+    response = send_file(target, conditional=True)
+    if str(request.args.get("download") or "").strip().lower() in ("1", "true", "yes"):
+        raw_name = str(request.args.get("name") or "").strip()
+        safe_name = re.sub(r'[\\/:*?"<>|\r\n\t]+', "_", raw_name).strip(" .") or target.name
+        return _as_download(response, safe_name, target.name)
+    return response
 
 
 @app.errorhandler(HTTPException)

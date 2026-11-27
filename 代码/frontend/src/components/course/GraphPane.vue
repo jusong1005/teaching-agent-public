@@ -150,11 +150,20 @@ watch(
 
 /* ------------------------------------------------------------ 图的数据 */
 
+function isWideChar(ch: string): boolean {
+  const code = ch.charCodeAt(0)
+  return (
+    code > 0x2e80 ||
+    (code >= 0x2010 && code <= 0x203f) ||
+    (code >= 0xff00 && code <= 0xffef)
+  )
+}
+
 function trimLabel(text: string, maxUnits: number): string {
   let units = 0
   let out = ''
   for (const ch of text) {
-    units += ch.charCodeAt(0) > 0x2e80 ? 1 : 0.56
+    units += isWideChar(ch) ? 1 : 0.6
     if (units > maxUnits) return `${out}…`
     out += ch
   }
@@ -327,8 +336,30 @@ function settleParents(n: GNode, key: 'angle' | 'y') {
  * 位置直接写在节点上；模板只读 `placed`（它依赖布局），
  * 以前模板先渲染、布局等到「适应窗口」时才算，所有点都挤在原点。
  */
-function measureChars(text: string, size: number): number {
-  return [...text].reduce((w, ch) => w + (ch.charCodeAt(0) > 0x2e80 ? size : size * 0.63), 0)
+let measureCtx: CanvasRenderingContext2D | null | undefined
+const fontReadyTick = ref(0)
+
+function resolveFontFamily(): string {
+  if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+    const bodyFont = getComputedStyle(document.body).fontFamily
+    if (bodyFont) return bodyFont
+    const varFont = getComputedStyle(document.documentElement).getPropertyValue('--font-sans').trim()
+    if (varFont) return varFont
+  }
+  return "'Inter', 'PingFang SC', 'Microsoft YaHei', 'Hiragino Sans GB', 'Helvetica Neue', sans-serif"
+}
+
+function measureTextWidth(text: string, size: number, weight: number | string = 700): number {
+  if (!text) return 0
+  if (measureCtx === undefined && typeof document !== 'undefined') {
+    measureCtx = document.createElement('canvas').getContext('2d')
+  }
+  if (measureCtx) {
+    measureCtx.font = `${weight} ${size}px ${resolveFontFamily()}`
+    // SVG 与 Canvas 字距存在极细微差异，乘 1.04 兜底确保中文引号/英文混排绝不撞边
+    return Math.ceil(measureCtx.measureText(text).width * 1.04)
+  }
+  return Math.ceil([...text].reduce((w, ch) => w + (isWideChar(ch) ? size : size * 0.68), 0))
 }
 
 function relaxHorizontalPills(items: GNode[]) {
@@ -367,6 +398,7 @@ function relaxHorizontalPills(items: GNode[]) {
 }
 
 const layout = computed(() => {
+  void fontReadyTick.value
   const top = root.value
   if (!top) return { width: 0, height: 0, minX: 0, minY: 0, ring: 0, orbits: [] as number[] }
   const slots = leafSlots(top)
@@ -376,32 +408,40 @@ const layout = computed(() => {
   if (view.value === 'radial') {
     for (const n of nodes.value) {
       if (n.depth === 0) {
-        n.pw = Math.max(118, measureChars(n.shortLabel, 15.5) + 40)
+        n.pw = Math.max(124, measureTextWidth(n.shortLabel, 15.5, 700) + 48)
         n.ph = 42
       } else if (n.kind === 'chapter') {
-        n.pw = Math.max(88, measureChars(n.shortLabel, 13.5) + 34)
+        // 左侧圆点 + 间距占 24px，右侧圆角留足 18px 呼吸空间
+        n.pw = Math.max(96, measureTextWidth(n.shortLabel, 13.5, 700) + 42)
         n.ph = 30
       } else if (n.kind === 'section') {
-        n.pw = Math.max(96, measureChars(n.shortLabel, 12.5) + 36)
-        n.ph = 27
+        // 左侧圆点 + 间距占 23px，右侧圆角留足 17px 呼吸空间（按选中态 700 字重兜底）
+        n.pw = Math.max(96, measureTextWidth(n.shortLabel, 12.5, 700) + 40)
+        n.ph = 28
       } else {
-        n.pw = Math.max(66, measureChars(n.shortLabel, 12) + 22)
-        n.ph = 21
+        n.pw = Math.max(68, measureTextWidth(n.shortLabel, 12, 700) + 22)
+        n.ph = 22
       }
     }
+
+    const maxHalfW = (depth: number) =>
+      Math.max(0, ...nodes.value.filter((n) => n.depth === depth && n.children.length).map((n) => n.pw / 2))
 
     const radius = [0]
     if (maxDepth >= 3) {
       const depth1Count = top.children.length
       const depth2Count = nodes.value.filter((n) => n.depth === 2 && n.children.length).length
-      const r1 = Math.max(122, top.pw / 2 + 78, (depth1Count * 100) / (2 * Math.PI))
-      const r2 = Math.max(r1 + 150, (depth2Count * 76) / (2 * Math.PI))
-      const r3 = Math.max(r2 + 150, (span * 29) / (2 * Math.PI))
+      const d1Half = maxHalfW(1)
+      const d2Half = maxHalfW(2)
+      const r1 = Math.max(126, top.pw / 2 + d1Half + 34, (depth1Count * 104) / (2 * Math.PI))
+      const r2 = Math.max(r1 + d1Half + d2Half + 36, (depth2Count * 82) / (2 * Math.PI))
+      const r3 = Math.max(r2 + d2Half + 76, (span * 30) / (2 * Math.PI))
       radius.push(r1, r2, r3)
       for (let d = 4; d <= maxDepth; d++) radius.push(radius[d - 1] + 120)
     } else if (maxDepth === 2) {
-      const r1 = Math.max(168, top.pw / 2 + 106)
-      const r2 = Math.max(r1 + 152, (span * 29) / (2 * Math.PI))
+      const d1Half = maxHalfW(1)
+      const r1 = Math.max(168, top.pw / 2 + d1Half + 42)
+      const r2 = Math.max(r1 + d1Half + 78, (span * 30) / (2 * Math.PI))
       radius.push(r1, r2)
     } else {
       radius.push(Math.max(168, top.pw / 2 + 108))
@@ -558,11 +598,10 @@ function onPointerUp() {
 
 const R = { course: 11, chapter: 8, section: 6, point: 4 } as const
 
-/** 名字大概占多宽：汉字一个字号宽，字母数字算六成 */
+/** 节点文字实际宽度（用于树形布局左侧留白） */
 const FONT = { course: 18, chapter: 16, section: 14, point: 14 } as const
 function labelWidth(n: GNode): number {
-  const size = FONT[n.kind]
-  return [...n.label].reduce((w, ch) => w + (ch.charCodeAt(0) > 0x2e80 ? size : size * 0.6), 0)
+  return measureTextWidth(n.label, FONT[n.kind], 700)
 }
 
 function edgePath(n: GNode): string {
@@ -758,6 +797,12 @@ watch(svgEl, (el, prev) => {
 onMounted(() => {
   if (svgEl.value) resizeObserver?.observe(svgEl.value)
   window.addEventListener('pointerup', onPointerUp)
+  if (typeof document !== 'undefined' && 'fonts' in document) {
+    void document.fonts.ready.then(() => {
+      fontReadyTick.value += 1
+      requestAnimationFrame(fit)
+    })
+  }
 })
 onBeforeUnmount(() => {
   resizeObserver?.disconnect()
@@ -902,8 +947,14 @@ onBeforeUnmount(() => {
                 :height="n.ph"
                 :rx="n.ph / 2"
               />
-              <circle class="pill-gem" :cx="n.x - n.pw / 2 + 13" :cy="n.y" :r="n.kind === 'chapter' ? 4.8 : 4" />
-              <text class="pill-text" :x="n.x - n.pw / 2 + 23" :y="n.y" dy="0.35em" text-anchor="start">
+              <circle class="pill-gem" :cx="n.x - n.pw / 2 + 14" :cy="n.y" :r="n.kind === 'chapter' ? 4.8 : 4" />
+              <text
+                class="pill-text"
+                :x="n.x - n.pw / 2 + (n.kind === 'chapter' ? 24 : 23)"
+                :y="n.y"
+                dy="0.35em"
+                text-anchor="start"
+              >
                 {{ n.shortLabel }}
               </text>
             </template>
@@ -914,15 +965,15 @@ onBeforeUnmount(() => {
                 <rect
                   class="leaf-pill"
                   :x="n.flip ? -7 - n.pw : 7"
-                  y="-10.5"
+                  y="-11"
                   :width="n.pw"
-                  height="21"
+                  height="22"
                   rx="7"
                 />
                 <circle class="dot" cx="0" cy="0" r="4.2" />
                 <text
                   class="leaf-text"
-                  :x="n.flip ? -15 : 15"
+                  :x="n.flip ? -16 : 16"
                   y="0"
                   dy="0.35em"
                   :text-anchor="n.flip ? 'end' : 'start'"
@@ -997,7 +1048,7 @@ onBeforeUnmount(() => {
             <span v-if="matchedKv.sizeMb > 0" class="chip chip--outline num">{{ matchedKv.sizeMb.toFixed(1) }} MB</span>
             <a
               class="kv-dl"
-              :href="fileUrl(matchedKv.videoUrl)"
+              :href="api.knowledgeVideoDownloadUrl(selected.chapterId, matchedKv.videoUrl, `${selected.chapterId}-${matchedKv.title}.mp4`)"
               :download="`${selected.chapterId}-${matchedKv.title}.mp4`"
               :title="`下载微课视频：${matchedKv.title}（${matchedKv.sizeMb.toFixed(1)} MB）`"
             >
@@ -1237,16 +1288,17 @@ onBeforeUnmount(() => {
 .seg {
   display: inline-flex;
   align-items: center;
-  padding: 2px;
-  border: 1px solid var(--border);
-  border-radius: var(--r-btn);
-  background: var(--bg-app);
+  gap: 2px;
+  padding: 3px;
+  border: 0;
+  border-radius: var(--r-pill);
+  background: var(--bg-subtle);
 }
 
 .seg button {
   padding: 3px 12px;
   border: 0;
-  border-radius: var(--r-chip);
+  border-radius: var(--r-pill);
   background: transparent;
   color: var(--text-2);
   font-size: var(--fs-sm);
@@ -1263,9 +1315,9 @@ onBeforeUnmount(() => {
 
 .seg button.on {
   background: var(--bg-surface);
-  color: var(--accent);
+  color: var(--text-1);
   font-weight: 600;
-  box-shadow: var(--shadow-1);
+  box-shadow: 0 1px 2px rgba(17, 24, 21, 0.08);
 }
 
 .zoom-ctl {
@@ -1452,21 +1504,21 @@ onBeforeUnmount(() => {
 
 /* 环形轨道胶囊样式 */
 .hub-aura {
-  fill: color-mix(in srgb, var(--accent) 12%, transparent);
-  stroke: color-mix(in srgb, var(--accent) 28%, transparent);
+  fill: color-mix(in srgb, var(--text-1) 6%, transparent);
+  stroke: color-mix(in srgb, var(--border-strong) 70%, transparent);
   stroke-width: 1;
   pointer-events: none;
 }
 
 .hub-pill {
-  fill: var(--accent-fill);
-  stroke: color-mix(in srgb, #ffffff 28%, var(--accent-fill));
+  fill: var(--accent-btn-bg);
+  stroke: color-mix(in srgb, var(--accent-btn-text) 20%, var(--accent-btn-bg));
   stroke-width: 1.5;
   transition: filter var(--dur-fast), transform var(--dur-fast);
 }
 
 .node text.hub-text {
-  fill: #ffffff;
+  fill: var(--accent-btn-text);
   stroke: none;
   font-size: 15.5px;
   font-weight: 700;
@@ -2119,16 +2171,16 @@ onBeforeUnmount(() => {
   margin-left: 6px;
   padding: 0 5px;
   border-radius: var(--r-xs);
-  background: var(--accent-soft);
-  color: var(--accent);
+  background: var(--bg-subtle);
+  color: var(--text-3);
   font-size: 10px;
   font-style: normal;
   line-height: 15px;
 }
 
 :deep(.el-button--primary.is-plain:hover) .paid {
-  background: rgb(0 0 0 / 18%);
-  color: var(--text-inverse);
+  background: var(--bg-sunken);
+  color: var(--text-2);
 }
 
 @media (max-width: 1100px) {

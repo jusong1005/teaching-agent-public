@@ -4,13 +4,14 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { ElLoading, ElMessage, ElMessageBox } from 'element-plus'
 
-import type { ScriptStylePreset, TaskThinkingMode } from '@/api/client'
+import type { ClonedVoice, ScriptStylePreset, TaskThinkingMode } from '@/api/client'
 
 import AddProviderDialog from '@/components/AddProviderDialog.vue'
 import AppIcon from '@/components/AppIcon.vue'
 import MetaLine from '@/components/MetaLine.vue'
 import ProviderForm from '@/components/ProviderForm.vue'
 import StatusDot from '@/components/StatusDot.vue'
+import VoiceCloneDialog from '@/components/VoiceCloneDialog.vue'
 import VoicePreviewButton from '@/components/VoicePreviewButton.vue'
 import { API_BASE } from '@/api/client'
 import { EDGE_PROVIDER_ID, normalizeVoiceInput, voiceDisplayName } from '@/lib/voices'
@@ -147,6 +148,14 @@ const providerItems = computed<SettingItem[]>(() => [
     hint: `${scriptStyleLabel(providers.scriptStyle.preset)}${providers.scriptStyle.customPrompt ? ' · 已配统一提示词' : ''}`,
     status: 'done',
   },
+  {
+    id: 'voice-clone',
+    name: '我的声音',
+    hint: providers.clonedVoices.length
+      ? `已复刻 ${providers.clonedVoices.length} 个专属音色`
+      : '录制或上传 10~20 秒人声，用自己的声音合成微课',
+    status: providers.clonedVoices.length ? 'done' : 'pending',
+  },
 ])
 
 const categories = computed<Category[]>(() => [
@@ -177,6 +186,8 @@ const categories = computed<Category[]>(() => [
 const activeCategory = ref('provider')
 const activeItem = ref(providers.items[0]?.id ?? 'roles')
 const addOpen = ref(false)
+const cloneOpen = ref(false)
+const deletingVoiceId = ref('')
 
 const currentCategory = computed(() => categories.value.find((c) => c.id === activeCategory.value))
 const currentItem = computed(() => currentCategory.value?.items.find((i) => i.id === activeItem.value))
@@ -254,6 +265,78 @@ async function setDefaultVoice(value: unknown) {
   if (ok) ElMessage.success(`默认音色已设为「${voiceDisplayName(voiceId)}」`)
   else ElMessage.error('默认音色保存失败')
 }
+
+async function syncClonedVoices(silent = false) {
+  const res = await providers.syncClonedVoices()
+  if (!res.ok) {
+    if (!silent) ElMessage.error(res.error || '同步云端音色失败')
+    return
+  }
+  if (!silent) {
+    ElMessage.success(
+      res.added > 0
+        ? `已同步 ${res.added} 个云端复刻音色（共 ${res.total} 个）`
+        : res.total > 0
+          ? `云端音色已是最新（共 ${res.total} 个）`
+          : '百炼空间暂无已复刻的千问 3.1 音色',
+    )
+  }
+}
+
+function onVoiceCloned(_voice: ClonedVoice) {
+  /* 弹窗内已给出成功提示并更新 store */
+}
+
+async function renameClonedVoice(v: ClonedVoice) {
+  try {
+    const { value } = await ElMessageBox.prompt('请输入新的音色展示名称（最多 24 字）', '重命名专属音色', {
+      confirmButtonText: '保存',
+      cancelButtonText: '取消',
+      inputValue: v.name,
+      inputPattern: /\S+/,
+      inputErrorMessage: '名称不能为空',
+    })
+    const next = (value || '').trim().slice(0, 24)
+    if (!next || next === v.name) return
+    const res = await providers.renameClonedVoice(v.id, next)
+    if (res.ok) ElMessage.success(`已重命名为「${next}」`)
+    else ElMessage.error(res.error || '重命名失败')
+  } catch {
+    /* 取消 */
+  }
+}
+
+async function deleteClonedVoice(v: ClonedVoice) {
+  try {
+    await ElMessageBox.confirm(
+      `确定删除专属音色「${v.name}」吗？将同时从阿里云百炼空间移除；已生成的历史音频不受影响。`,
+      '删除专属音色',
+      {
+        confirmButtonText: '删除',
+        cancelButtonText: '取消',
+        type: 'warning',
+        confirmButtonClass: 'el-button--danger',
+      },
+    )
+  } catch {
+    return
+  }
+  deletingVoiceId.value = v.id
+  const res = await providers.deleteClonedVoice(v.id)
+  deletingVoiceId.value = ''
+  if (res.ok) ElMessage.success(`已删除「${v.name}」`)
+  else ElMessage.error(res.error || '删除失败')
+}
+
+watch(
+  [activeCategory, activeItem, () => providers.ttsEngine, () => providers.ttsReady],
+  ([cat, item, eng, ready]) => {
+    if (cat === 'provider' && (item === 'voice-clone' || item === 'roles') && eng === 'qwen' && ready && !providers.clonedVoicesSynced) {
+      void syncClonedVoices(true)
+    }
+  },
+  { immediate: true },
+)
 
 const stylePreset = ref<ScriptStylePreset>(providers.scriptStyle.preset)
 const styleCustomDraft = ref(providers.scriptStyle.customPrompt)
@@ -368,7 +451,106 @@ const editorShortcuts = [
         <div class="detail-inner body">
           <!-- 服务商与密钥：用户自己接服务商、填自己的 Key -->
           <template v-if="activeCategory === 'provider'">
-            <ProviderForm v-if="activeItem !== 'roles' && activeItem !== 'script-style'" :id="activeItem" />
+            <ProviderForm
+              v-if="activeItem !== 'roles' && activeItem !== 'script-style' && activeItem !== 'voice-clone'"
+              :id="activeItem"
+            />
+
+            <!-- 我的声音：专属声音复刻管理 -->
+            <template v-else-if="activeItem === 'voice-clone'">
+              <div class="setting-card card">
+                <div class="section-intro row-intro vc-head">
+                  <div class="vc-head-txt">
+                    <b>我的声音（专属声音复刻）</b>
+                    <span>录制或上传 10～20 秒清晰讲课人声，复刻为个人专属音色用于合成微课音频与视频</span>
+                  </div>
+                  <div class="vc-head-actions">
+                    <el-button
+                      size="small"
+                      :loading="providers.syncingClones"
+                      :disabled="providers.ttsEngine !== 'qwen' || !providers.ttsReady"
+                      @click="syncClonedVoices(false)"
+                    >
+                      <AppIcon v-if="!providers.syncingClones" name="refresh" :size="13" /> 同步云端音色
+                    </el-button>
+                    <el-button
+                      size="small"
+                      type="primary"
+                      :disabled="providers.ttsEngine !== 'qwen' || !providers.ttsReady"
+                      @click="cloneOpen = true"
+                    >
+                      <AppIcon name="mic" :size="13" /> 复刻我的声音
+                    </el-button>
+                  </div>
+                </div>
+
+                <div v-if="providers.ttsEngine !== 'qwen' || !providers.ttsReady" class="vc-notice">
+                  <AppIcon name="info" :size="15" />
+                  <span>
+                    声音复刻当前依托阿里云百炼（<code>qwen-audio-3.1-tts-flash</code>）。请先在左侧「模型分配」中将语音合成设为阿里云百炼并配置有效 API Key。
+                  </span>
+                  <el-button size="small" plain @click="activeItem = 'roles'">前往模型分配</el-button>
+                </div>
+
+                <div v-else-if="!providers.clonedVoices.length" class="vc-empty">
+                  <span class="vc-empty-ico"><AppIcon name="mic" :size="22" /></span>
+                  <h4>还没有复刻专属音色</h4>
+                  <p class="muted">
+                    点击右上角「复刻我的声音」，直接用麦克风读 15 秒参考稿，或上传一段手机录音即可生成；如果你之前已在百炼控制台复刻过千问 3.1 音色，可点击「同步云端音色」一键导入。
+                  </p>
+                  <div class="vc-empty-actions">
+                    <el-button size="small" type="primary" @click="cloneOpen = true">
+                      <AppIcon name="mic" :size="13" /> 立即复刻我的声音
+                    </el-button>
+                    <el-button size="small" :loading="providers.syncingClones" @click="syncClonedVoices(false)">
+                      同步云端已有音色
+                    </el-button>
+                  </div>
+                </div>
+
+                <div v-else class="vc-list">
+                  <div v-for="v in providers.clonedVoices" :key="v.id" class="vc-row">
+                    <div class="vc-row-main">
+                      <div class="vc-row-title">
+                        <b>{{ v.name }}</b>
+                        <span class="chip chip--accent">专属复刻</span>
+                        <span v-if="providers.defaultVoice === v.id" class="chip chip--ok">默认音色</span>
+                        <span v-else-if="v.status && v.status !== 'OK'" class="chip chip--warn">{{ v.status }}</span>
+                      </div>
+                      <div class="vc-row-sub muted num">
+                        <span>{{ v.targetModel }}</span>
+                        <span v-if="v.durationSec">· 样本 {{ v.durationSec }}s</span>
+                        <span v-if="v.createdAt">· {{ v.createdAt }}</span>
+                      </div>
+                    </div>
+                    <div class="vc-row-ops">
+                      <VoicePreviewButton :voice="v.id" label="试听" />
+                      <el-button
+                        v-if="providers.defaultVoice !== v.id"
+                        size="small"
+                        plain
+                        type="primary"
+                        @click="setDefaultVoice(v.id)"
+                      >
+                        设为默认
+                      </el-button>
+                      <el-button size="small" text @click="renameClonedVoice(v)">
+                        <AppIcon name="pencil" :size="13" /> 重命名
+                      </el-button>
+                      <el-button
+                        size="small"
+                        text
+                        type="danger"
+                        :loading="deletingVoiceId === v.id"
+                        @click="deleteClonedVoice(v)"
+                      >
+                        <AppIcon v-if="deletingVoiceId !== v.id" name="trash" :size="13" /> 删除
+                      </el-button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </template>
 
             <!-- 讲稿风格与统一提示词 -->
             <template v-else-if="activeItem === 'script-style'">
@@ -499,9 +681,22 @@ const editorShortcuts = [
                       default-first-option
                       @change="setDefaultVoice"
                     >
-                      <el-option v-for="v in ttsVoiceOptions" :key="v.id" :value="v.id" :label="v.name" />
+                      <el-option v-for="v in ttsVoiceOptions" :key="v.id" :value="v.id" :label="v.name">
+                        <span class="voice-opt">
+                          <span>{{ v.name }}</span>
+                          <span v-if="v.cloned" class="voice-opt-clone">我的声音</span>
+                        </span>
+                      </el-option>
                     </el-select>
                     <VoicePreviewButton :voice="providers.defaultVoice" />
+                    <el-button
+                      v-if="providers.ttsEngine === 'qwen' && providers.ttsReady"
+                      size="small"
+                      plain
+                      @click="cloneOpen = true"
+                    >
+                      <AppIcon name="mic" :size="13" /> 复刻我的声音
+                    </el-button>
                     <span class="muted">
                       {{ providers.ttsEngine === 'openai' ? '可选择预设音色，或直接输入该服务商支持的自定义音色名' : '新建或未单独指定音色的章节默认使用此音色' }}
                     </span>
@@ -731,6 +926,7 @@ const editorShortcuts = [
     </div>
 
     <AddProviderDialog v-model:open="addOpen" @created="onProviderCreated" />
+    <VoiceCloneDialog v-model="cloneOpen" @created="onVoiceCloned" />
   </div>
 </template>
 
@@ -1508,5 +1704,172 @@ const editorShortcuts = [
 
 .warn-line :deep(svg) {
   flex: 0 0 auto;
+}
+
+.section-intro.vc-head {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.vc-head-txt {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 240px;
+}
+
+.vc-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex: 0 0 auto;
+}
+
+.vc-head-actions :deep(.el-button > span),
+.vc-empty-actions :deep(.el-button > span),
+.vc-row-ops :deep(.el-button > span) {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.vc-notice {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 12px 14px;
+  margin-top: 12px;
+  border-radius: var(--r-btn);
+  background: var(--bg-app);
+  border: 1px solid var(--border);
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  line-height: 1.6;
+}
+
+.vc-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  padding: 28px 20px;
+  gap: 8px;
+}
+
+.vc-empty-ico {
+  width: 44px;
+  height: 44px;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  background: var(--accent-weak);
+  color: var(--accent);
+}
+
+.vc-empty h4 {
+  margin: 2px 0 0;
+  font-size: var(--fs-emph);
+  color: var(--text-1);
+}
+
+.vc-empty p {
+  margin: 0;
+  max-width: 480px;
+  font-size: var(--fs-sm);
+  line-height: 1.65;
+}
+
+.vc-empty-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.vc-list {
+  display: flex;
+  flex-direction: column;
+  margin-top: 4px;
+}
+
+.vc-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  padding: 13px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.vc-row:last-child {
+  border-bottom: 0;
+  padding-bottom: 4px;
+}
+
+.vc-row-main {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 240px;
+}
+
+.vc-row-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.vc-row-title b {
+  font-size: var(--fs-md);
+  color: var(--text-1);
+}
+
+.vc-row-sub {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  font-size: var(--fs-xs);
+  white-space: nowrap;
+}
+
+.vc-row-ops {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  flex: 0 0 auto;
+  gap: 4px;
+}
+
+.vc-row-ops :deep(.el-button + .el-button) {
+  margin-left: 0;
+}
+
+.voice-opt {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  gap: 8px;
+}
+
+.voice-opt-clone {
+  font-size: 11px;
+  padding: 0 6px;
+  line-height: 18px;
+  border-radius: var(--r-chip);
+  background: var(--accent-weak);
+  color: var(--accent);
+  font-weight: 600;
 }
 </style>

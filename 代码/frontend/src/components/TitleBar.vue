@@ -175,7 +175,7 @@ const where = computed(() => {
   align-items: center;
   gap: 8px;
   padding: 0 12px 0 14px;
-  background: var(--bg-surface);
+  background: var(--bg-topbar);
   border-bottom: 1px solid var(--border);
   user-select: none;
 }

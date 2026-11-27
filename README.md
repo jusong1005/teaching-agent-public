@@ -4,7 +4,7 @@
 >
 > 将一份 PPT / PDF 课件转化为完整的「讲义 · 口播讲稿 · 知识点微课视频 · 四维知识图谱 · 题库与试卷 · 教学配套」，支持直接对接超星学习通等教学平台。
 
-**核心特性**：`Windows 桌面端 (Tauri 2)` · `本地优先存储` · `自带 API Key` · `无重型外部依赖` · `v0.2.0`
+**核心特性**：`Windows 桌面端 (Tauri 2)` · `本地优先存储` · `自带 API Key` · `无重型外部依赖` · `v0.3.0`
 
 ---
 
@@ -91,7 +91,7 @@ flowchart TB
   cd 代码/desktop
   .\build.cmd
   ```
-  产物输出至 `代码/desktop/src-tauri/target/release/bundle/nsis/Lectio_0.2.0_x64-setup.exe`（实测约 55.6 MB）。首次启动后，按界面引导配置任意 OpenAI 兼容模型服务商及 API Key 即可开始使用。
+  产物输出至 `代码/desktop/src-tauri/target/release/bundle/nsis/Lectio_0.3.0_x64-setup.exe`（实测约 54 MB）。首次启动后，按界面引导配置任意 OpenAI 兼容模型服务商及 API Key 即可开始使用。
 
 > 详细构建、代码签名、数据目录迁移与卸载清理行为见 [代码/desktop/README.md](代码/desktop/README.md)。
 

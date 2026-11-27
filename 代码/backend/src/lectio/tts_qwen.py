@@ -105,6 +105,10 @@ BURST = 2
 _PACE = Pacer(PER_MINUTE, burst=BURST)
 _RATE_PCT_RE = re.compile(r"^([+-]?\d+(?:\.\d+)?)%$")
 _RATE_NUM_RE = re.compile(r"^(\d+(?:\.\d+)?)$")
+#: 阿里云百炼复刻音色白名单格式（严格限定目标模型前缀与安全字符集，防注入与拼写错误）
+_CLONED_VOICE_RE = re.compile(
+    r"^qwen:(?:qwen-audio-3\.1-tts-[a-z0-9_-]+|cosyvoice-[a-z0-9_-]+)-[A-Za-z0-9_-]{4,96}$"
+)
 
 #: 模块加载时记下真实的 urlopen；单测用 mock.patch.object(qw.urllib.request, "urlopen", ...) 时走 urlopen，
 #: 真实运行走线程本地 HTTPS Keep-Alive 连接池，省掉整章几百次重复 TLS 握手。
@@ -155,9 +159,15 @@ def close_connections() -> None:
     conns.clear()
 
 
+def is_cloned_voice(voice: str) -> bool:
+    """是否为阿里云百炼声音复刻生成的专属千问音色。"""
+    return bool(_CLONED_VOICE_RE.match((voice or "").strip()))
+
+
 def is_qwen_voice(voice: str) -> bool:
-    """是否为当前 Qwen-Audio-3.1 主力音色。"""
-    return (voice or "").strip() in VOICES
+    """是否为当前 Qwen-Audio-3.1 主力音色（含内置音色与声音复刻专属音色）。"""
+    v = (voice or "").strip()
+    return v in VOICES or is_cloned_voice(v)
 
 
 def is_legacy_voice(voice: str) -> bool:
@@ -166,15 +176,24 @@ def is_legacy_voice(voice: str) -> bool:
 
 
 def is_supported_voice(voice: str) -> bool:
-    """是否为受支持的千问音色（含 3.1 主力音色与 3.0 兼容音色）。"""
+    """是否为受支持的千问音色（含 3.1 主力音色、复刻音色与 3.0 兼容音色）。"""
     v = (voice or "").strip()
-    return v in VOICES or v in LEGACY_VOICES
+    return v in VOICES or is_cloned_voice(v) or v in LEGACY_VOICES
 
 
 def voice_label(voice: str) -> str:
     """音色的界面展示名。"""
     v = (voice or "").strip()
-    return ALL_VOICES.get(v, v)
+    if v in ALL_VOICES:
+        return ALL_VOICES[v]
+    if is_cloned_voice(v):
+        try:
+            from . import voice_clone
+
+            return voice_clone.voice_display_name(v)
+        except Exception:
+            return v
+    return v
 
 
 def voice_param(voice: str) -> str:

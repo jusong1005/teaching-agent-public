@@ -19,9 +19,10 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 
 import AppIcon from '@/components/AppIcon.vue'
 import ReadingsDialog from '@/components/ReadingsDialog.vue'
+import VoiceCloneDialog from '@/components/VoiceCloneDialog.vue'
 import VoicePreviewButton from '@/components/VoicePreviewButton.vue'
 import { rememberPage } from '@/components/course/SlidesPane.vue'
-import { ApiError, api, fileUrl, type SectionLevel, type StartJobPayload } from '@/api/client'
+import { ApiError, api, fileUrl, type ClonedVoice, type SectionLevel, type StartJobPayload } from '@/api/client'
 import { chapterNumberOf, formatCount, formatDuration, sectionLevelLabel, stripSectionPrefix } from '@/lib/format'
 import { knowledgeLabel, pointsOfPage, sectionOfPage } from '@/lib/knowledge'
 import { parseNoteBlocks } from '@/lib/notes'
@@ -523,6 +524,7 @@ const voice = ref(providerStore.defaultVoice)
 /** 本章是否单独指定过音色；未指定且无匹配引擎的已有音频时，自动跟随全局默认音色 */
 const voiceCustom = ref(false)
 const savingDefaultVoice = ref(false)
+const cloneOpen = ref(false)
 const isDefaultVoice = computed(() => Boolean(voice.value) && voice.value === providerStore.defaultVoice)
 
 function courseHasMatchingAudio(): boolean {
@@ -675,6 +677,12 @@ function onVoiceChange(value?: unknown) {
     const normalized = normalizeVoiceInput(providerStore.ttsEngine, value)
     if (normalized) voice.value = normalized
   }
+  voiceCustom.value = true
+  scheduleSaveSettings()
+}
+
+function onVoiceCloned(v: ClonedVoice) {
+  voice.value = v.id
   voiceCustom.value = true
   scheduleSaveSettings()
 }
@@ -1380,7 +1388,10 @@ async function stop() {
                       <el-option v-for="v in voiceOptions" :key="v.id" :value="v.id" :label="v.name">
                         <span class="voice-opt">
                           <span>{{ v.name }}</span>
-                          <span v-if="v.id === providerStore.defaultVoice" class="voice-opt-default">默认</span>
+                          <span class="voice-opt-tags">
+                            <span v-if="v.cloned" class="voice-opt-clone">我的声音</span>
+                            <span v-if="v.id === providerStore.defaultVoice" class="voice-opt-default">默认</span>
+                          </span>
                         </span>
                       </el-option>
                     </el-select>
@@ -1399,6 +1410,16 @@ async function stop() {
                       :loading="savingDefaultVoice"
                       @click="setAsDefaultVoice"
                     >设为默认</el-button>
+                    <el-button
+                      v-if="providerStore.ttsEngine === 'qwen' && providerStore.ttsReady"
+                      size="small"
+                      text
+                      class="voice-clone-btn"
+                      title="录制或上传 10~20 秒清晰人声，复刻为个人专属音色"
+                      @click="cloneOpen = true"
+                    >
+                      <AppIcon name="mic" :size="13" /> 复刻声音
+                    </el-button>
                   </template>
                   <span v-else class="chip chip--warn" :title="providerStore.ttsProblem">未配置语音合成</span>
                 </span>
@@ -1682,6 +1703,7 @@ async function stop() {
     </div>
 
     <ReadingsDialog v-if="live.currentId" v-model="readingsOpen" :course-id="live.currentId" :voice="voice" @saved="onReadingsSaved" />
+    <VoiceCloneDialog v-model="cloneOpen" @created="onVoiceCloned" />
   </div>
 </template>
 
@@ -1827,15 +1849,15 @@ async function stop() {
 }
 
 .cmd-tab.on {
-  background: var(--accent-fill);
-  color: var(--text-inverse);
+  background: var(--accent-btn-bg);
+  color: var(--accent-btn-text);
   font-weight: 600;
   box-shadow: var(--shadow-1);
 }
 
 .cmd-tab.on:hover {
-  background: var(--accent-fill);
-  color: var(--text-inverse);
+  background: var(--accent-btn-hover);
+  color: var(--accent-btn-text);
 }
 
 /* 三列：页列表（可收起） / 舞台 + 控制 / 讲义（宽度可拖），与「课件」页同构浮动圆角卡片。
@@ -2487,18 +2509,18 @@ async function stop() {
 }
 
 :deep(.el-button--primary:not(.is-plain)) .paid {
-  background: rgb(0 0 0 / 22%);
-  color: var(--text-inverse);
+  background: color-mix(in srgb, var(--accent-btn-text) 16%, transparent);
+  color: var(--accent-btn-text);
 }
 
 :deep(.el-button--primary.is-plain) .paid {
-  background: var(--accent-soft);
-  color: var(--accent);
+  background: var(--bg-subtle);
+  color: var(--text-3);
 }
 
 :deep(.el-button--primary.is-plain:hover) .paid {
-  background: rgb(0 0 0 / 22%);
-  color: var(--text-inverse);
+  background: var(--bg-sunken);
+  color: var(--text-2);
 }
 
 .params-toggle {
@@ -2810,10 +2832,10 @@ async function stop() {
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  padding: 2px;
-  border: 1px solid var(--border);
+  padding: 3px;
+  border: 0;
   border-radius: var(--r-pill);
-  background: var(--bg-app);
+  background: var(--bg-subtle);
   flex: 0 0 auto;
 }
 
@@ -2835,10 +2857,10 @@ async function stop() {
 }
 
 .ed-mode button.on {
-  background: var(--accent-fill);
-  color: var(--text-inverse);
+  background: var(--bg-surface);
+  color: var(--text-1);
   font-weight: 600;
-  box-shadow: var(--shadow-1);
+  box-shadow: 0 1px 2px rgba(17, 24, 21, 0.08);
 }
 
 .editor-area {
@@ -2953,8 +2975,8 @@ async function stop() {
 }
 
 .preview .ai-tag {
-  background: var(--accent-fill);
-  color: #fff;
+  background: var(--accent-weak);
+  color: var(--accent);
 }
 
 .preview .extra-tag {
@@ -3207,5 +3229,32 @@ async function stop() {
   .notes-col {
     grid-column: 1 / -1;
   }
+}
+
+.voice-clone-btn {
+  padding: 0 6px;
+  margin-left: 0;
+}
+
+.voice-clone-btn :deep(span) {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.voice-opt-tags {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.voice-opt-clone {
+  font-size: 11px;
+  padding: 0 5px;
+  line-height: 17px;
+  border-radius: var(--r-chip);
+  background: var(--accent-weak);
+  color: var(--accent);
+  font-weight: 600;
 }
 </style>

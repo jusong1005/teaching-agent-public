@@ -295,9 +295,9 @@ async function save() {
 }
 
 .ops button.playing {
-  border-color: var(--accent-fill);
-  background: var(--accent-fill);
-  color: var(--text-inverse);
+  border-color: var(--accent-btn-border);
+  background: var(--accent-btn-bg);
+  color: var(--accent-btn-text);
 }
 
 .ops button:disabled {

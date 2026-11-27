@@ -3,6 +3,7 @@ import { defineStore } from 'pinia'
 import {
   api,
   ApiError,
+  type ClonedVoice,
   type ProviderSettings,
   type ProviderTestPart,
   type ScriptStyle,
@@ -21,6 +22,7 @@ import {
   openaiDefaultVoiceFor,
   openaiVoicesFor,
   pickVoice,
+  setClonedVoiceNames,
   ttsEngineOf,
   voiceEngine,
   type TtsEngine,
@@ -38,6 +40,8 @@ type PersistedShape = {
   roles: Partial<Roles>
   /** 各语音合成引擎的默认音色 */
   defaultVoices?: Partial<Record<TtsEngine, string>>
+  /** 专属复刻音色缓存 */
+  clonedVoices?: ClonedVoice[]
   /** 统一讲稿风格与自定义提示词 */
   scriptStyle?: Partial<ScriptStyle>
 }
@@ -72,6 +76,12 @@ export const useProviderStore = defineStore('providers', {
     taskThinking: { exercise: 'inherit' } as TaskThinking,
     /** 各语音合成引擎的默认音色（老师设置过的优先，切换服务商时各自保留） */
     defaultVoices: { ...ENGINE_DEFAULT_VOICE } as Record<TtsEngine, string>,
+    /** 专属复刻音色列表（以后端为准） */
+    clonedVoices: [] as ClonedVoice[],
+    /** 本会话是否已向百炼同步过云端复刻音色 */
+    clonedVoicesSynced: false,
+    /** 正在同步云端复刻音色 */
+    syncingClones: false,
     /** 统一讲稿风格与自定义提示词（以后端为准） */
     scriptStyle: { preset: 'natural', customPrompt: '' } as ScriptStyle,
     presets: providerPresets as ProviderPreset[],
@@ -191,6 +201,12 @@ export const useProviderStore = defineStore('providers', {
               : recommended
           return openaiVoicesFor(provider?.baseUrl, provider?.ttsModel, cur)
         }
+        if (engine === 'qwen') {
+          const cloned: Voice[] = state.clonedVoices
+            .filter((v) => v.status !== 'UNDEPLOYED')
+            .map((v) => ({ id: v.id, name: v.name, cloned: true }))
+          return [...cloned, ...ENGINE_VOICES.qwen]
+        }
         return ENGINE_VOICES[engine]
       }
     },
@@ -240,6 +256,10 @@ export const useProviderStore = defineStore('providers', {
             this.items = parsed.items.map((p) => ({ ...p, keySet: false }))
             this.roles = { ...this.roles, ...parsed.roles }
           }
+          if (Array.isArray(parsed.clonedVoices)) {
+            this.clonedVoices = parsed.clonedVoices
+            setClonedVoiceNames(this.clonedVoices)
+          }
           if (parsed.defaultVoices) {
             this.defaultVoices = {
               qwen: pickVoice('qwen', parsed.defaultVoices.qwen),
@@ -275,6 +295,8 @@ export const useProviderStore = defineStore('providers', {
             this.roles = { text: 'p-dashscope', vision: 'p-dashscope', tts: 'p-dashscope' }
             this.taskThinking = { exercise: 'inherit' }
             this.defaultVoices = { ...ENGINE_DEFAULT_VOICE }
+            this.clonedVoices = []
+            setClonedVoiceNames([])
             this.scriptStyle = { preset: 'natural', customPrompt: '' }
             try {
               localStorage.removeItem(STORE_KEY)
@@ -334,6 +356,10 @@ export const useProviderStore = defineStore('providers', {
       if (saved.roles.text) this.roles.text = saved.roles.text
       if (saved.roles.vision) this.roles.vision = saved.roles.vision
       if (saved.taskThinking) this.taskThinking = { ...this.taskThinking, ...saved.taskThinking }
+      if (Array.isArray(saved.clonedVoices)) {
+        this.clonedVoices = saved.clonedVoices
+        setClonedVoiceNames(this.clonedVoices)
+      }
       if (saved.defaultVoices) {
         this.defaultVoices = {
           qwen: pickVoice('qwen', saved.defaultVoices.qwen),
@@ -395,7 +421,11 @@ export const useProviderStore = defineStore('providers', {
             local.keyTail = s.keyTail || undefined
           }
         }
-        if (saved.defaultVoices) {
+        if (Array.isArray(saved.clonedVoices)) {
+        this.clonedVoices = saved.clonedVoices
+        setClonedVoiceNames(this.clonedVoices)
+      }
+      if (saved.defaultVoices) {
           this.defaultVoices = {
             qwen: pickVoice('qwen', saved.defaultVoices.qwen),
             deepseek: pickVoice('deepseek', saved.defaultVoices.deepseek),
@@ -435,6 +465,7 @@ export const useProviderStore = defineStore('providers', {
         })),
         roles: this.roles,
         defaultVoices: this.defaultVoices,
+        clonedVoices: this.clonedVoices,
         scriptStyle: this.scriptStyle,
       }
       localStorage.setItem(STORE_KEY, JSON.stringify(payload))
@@ -579,7 +610,11 @@ export const useProviderStore = defineStore('providers', {
       this.persistLocal()
       try {
         const saved = await api.setDefaultVoice(normalized)
-        if (saved.defaultVoices) {
+        if (Array.isArray(saved.clonedVoices)) {
+        this.clonedVoices = saved.clonedVoices
+        setClonedVoiceNames(this.clonedVoices)
+      }
+      if (saved.defaultVoices) {
           this.defaultVoices = {
             qwen: pickVoice('qwen', saved.defaultVoices.qwen),
             deepseek: pickVoice('deepseek', saved.defaultVoices.deepseek),
@@ -619,6 +654,74 @@ export const useProviderStore = defineStore('providers', {
     setRole(role: keyof Roles, id: string) {
       this.roles[role] = id
       this.save()
+    },
+
+    /** 同步阿里云百炼空间中已存在的复刻音色到本地 */
+    async syncClonedVoices(): Promise<{ ok: boolean; added: number; total: number; error: string }> {
+      if (this.syncingClones) {
+        return { ok: true, added: 0, total: this.clonedVoices.length, error: '' }
+      }
+      this.syncingClones = true
+      try {
+        const res = await api.clonedVoices(true)
+        this.clonedVoices = res.voices ?? []
+        setClonedVoiceNames(this.clonedVoices)
+        this.clonedVoicesSynced = true
+        if (res.providers) this.apply(res.providers)
+        else this.persistLocal()
+        return { ok: true, added: res.added ?? 0, total: this.clonedVoices.length, error: '' }
+      } catch (error) {
+        return { ok: false, added: 0, total: this.clonedVoices.length, error: messageOf(error) }
+      } finally {
+        this.syncingClones = false
+      }
+    },
+
+    /** 上传录音或音频文件复刻专属音色 */
+    async createClonedVoice(
+      file: Blob | File,
+      filename: string,
+      name: string,
+      setDefault = true,
+    ): Promise<{ ok: boolean; voice?: ClonedVoice; error: string }> {
+      try {
+        const res = await api.createClonedVoice(file, filename, name, setDefault)
+        this.clonedVoices = res.voices ?? []
+        setClonedVoiceNames(this.clonedVoices)
+        if (res.providers) this.apply(res.providers)
+        else this.persistLocal()
+        return { ok: true, voice: res.voice, error: '' }
+      } catch (error) {
+        return { ok: false, error: messageOf(error) }
+      }
+    },
+
+    /** 重命名本地复刻音色展示名 */
+    async renameClonedVoice(id: string, name: string): Promise<{ ok: boolean; error: string }> {
+      try {
+        const res = await api.renameClonedVoice(id, name)
+        this.clonedVoices = res.voices ?? []
+        setClonedVoiceNames(this.clonedVoices)
+        if (res.providers) this.apply(res.providers)
+        else this.persistLocal()
+        return { ok: true, error: '' }
+      } catch (error) {
+        return { ok: false, error: messageOf(error) }
+      }
+    },
+
+    /** 删除专属复刻音色（云端 + 本地） */
+    async deleteClonedVoice(id: string): Promise<{ ok: boolean; error: string }> {
+      try {
+        const res = await api.deleteClonedVoice(id)
+        this.clonedVoices = res.voices ?? []
+        setClonedVoiceNames(this.clonedVoices)
+        if (res.providers) this.apply(res.providers)
+        else this.persistLocal()
+        return { ok: true, error: '' }
+      } catch (error) {
+        return { ok: false, error: messageOf(error) }
+      }
     },
 
     /**

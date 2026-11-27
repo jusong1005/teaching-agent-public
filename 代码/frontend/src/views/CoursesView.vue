@@ -405,6 +405,21 @@ const pageSub = computed(() => {
       </button>
     </template>
 
+    <template v-if="live.online && hasAnything && Boolean(group?.chapters.length)" #head-center>
+      <nav class="ws-tabs" aria-label="课程视图">
+        <button
+          v-for="t in TABS"
+          :key="t.id"
+          type="button"
+          class="ws-tab"
+          :class="{ on: tab === t.id }"
+          @click="setTab(t.id)"
+        >
+          {{ t.label }}
+        </button>
+      </nav>
+    </template>
+
     <template #actions>
       <el-button size="small" @click="openImport()">
         <AppIcon name="upload" :size="13" /> 导入课件
@@ -558,9 +573,9 @@ const pageSub = computed(() => {
 }
 
 .side-toggle.on {
-  background: var(--accent-weak);
-  border-color: color-mix(in srgb, var(--accent) 32%, var(--border));
-  color: var(--accent);
+  background: var(--bg-subtle);
+  border-color: var(--border);
+  color: var(--text-1);
 }
 
 .cmd-gen-btn {
@@ -580,12 +595,53 @@ const pageSub = computed(() => {
   overflow: auto;
 }
 
+.ws-pane--overview {
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+}
+
 /* 课件、习题、试卷、知识图谱几栏自己管滚动 */
 .ws-pane--slides,
 .ws-pane--exercises,
 .ws-pane--exams,
 .ws-pane--graph {
   overflow: hidden;
+}
+
+.ws-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px;
+  border-radius: var(--r-pill);
+  background: var(--bg-subtle);
+}
+
+.ws-tab {
+  height: 32px;
+  padding: 0 16px;
+  border: 0;
+  border-radius: var(--r-pill);
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--fs-md);
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color var(--dur-fast), color var(--dur-fast), box-shadow var(--dur-fast);
+}
+
+.ws-tab:hover {
+  color: var(--text-1);
+}
+
+.ws-tab.on {
+  background: var(--bg-surface);
+  color: var(--accent);
+  font-weight: 600;
+  box-shadow: 0 1px 3px rgba(17, 24, 21, 0.08), 0 0 0 1px color-mix(in srgb, var(--border) 70%, transparent);
 }
 
 @media (max-width: 1100px) {
@@ -606,13 +662,9 @@ const pageSub = computed(() => {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
   width: min(560px, 100%);
-  padding: 30px 26px 24px;
-  border: 1px solid var(--border);
-  border-radius: var(--r-card);
-  background: linear-gradient(155deg, var(--bg-surface) 0%, var(--bg-elevated) 100%);
-  box-shadow: var(--shadow-2);
+  padding: 28px 20px;
   color: var(--text-3);
   text-align: center;
 }
@@ -676,19 +728,20 @@ const pageSub = computed(() => {
   margin-left: 6px;
   padding: 0 5px;
   border-radius: var(--r-xs);
-  background: rgb(0 0 0 / 22%);
+  background: color-mix(in srgb, var(--accent-btn-text) 16%, transparent);
+  color: var(--accent-btn-text);
   font-size: 10px;
   font-style: normal;
   line-height: 16px;
 }
 
 .pending-ops :deep(.el-button--primary.is-plain) .paid {
-  background: var(--accent-soft);
-  color: var(--accent);
+  background: var(--bg-subtle);
+  color: var(--text-3);
 }
 
 .pending-ops :deep(.el-button--primary.is-plain:hover) .paid {
-  background: rgb(0 0 0 / 22%);
-  color: var(--text-inverse);
+  background: var(--bg-sunken);
+  color: var(--text-2);
 }
 </style>

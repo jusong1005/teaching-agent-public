@@ -40,16 +40,17 @@ const tone = computed(() => {
       <i class="fill" :class="`fill--${tone}`" :style="{ width: `${Math.min(percent, 100)}%` }" />
       <u v-if="target" class="marker" :style="{ left: `${markerPos}%` }" />
     </span>
-    <span class="value num" data-check="value">{{ valueText ?? `${value}${unit}` }}</span>
+    <span class="value num" data-check="value" :title="valueText ?? `${value}${unit}`">{{ valueText ?? `${value}${unit}` }}</span>
     <span class="pct num" :class="`pct--${tone}`">{{ percent }}%</span>
   </div>
 </template>
 
 <style scoped>
 .row {
-  display: flex;
+  display: grid;
+  grid-template-columns: 180px minmax(100px, 1fr) 210px 46px;
   align-items: center;
-  gap: 14px;
+  column-gap: 14px;
   padding: 10px 0;
   border-bottom: 1px solid var(--border);
 }
@@ -59,9 +60,8 @@ const tone = computed(() => {
 }
 
 .label {
-  flex: 0 1 auto;
-  min-width: 84px;
-  max-width: 46%;
+  min-width: 0;
+  max-width: 240px;
   font-size: var(--fs-md);
   font-weight: 600;
   color: var(--text-1);
@@ -72,7 +72,8 @@ const tone = computed(() => {
 
 .track {
   position: relative;
-  flex: 1;
+  width: 100%;
+  min-width: 80px;
   height: 7px;
   border-radius: 999px;
   background: var(--bg-subtle);
@@ -105,12 +106,14 @@ const tone = computed(() => {
 }
 
 .value {
-  min-width: 104px;
+  min-width: 0;
+  max-width: 280px;
   white-space: nowrap;
-  text-align: right;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-align: left;
   font-size: var(--fs-sm);
   color: var(--text-2);
-  flex: 0 0 auto;
 }
 
 .pct {
@@ -118,7 +121,6 @@ const tone = computed(() => {
   text-align: right;
   font-size: var(--fs-sm);
   font-weight: 700;
-  flex: 0 0 auto;
 }
 
 .pct--ok {

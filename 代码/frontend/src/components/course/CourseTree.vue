@@ -781,8 +781,8 @@ async function confirmMove() {
 
 .chapter.on {
   background: var(--bg-surface);
-  border-color: color-mix(in srgb, var(--accent) 36%, var(--border));
-  box-shadow: var(--shadow-1), inset 3px 0 0 var(--accent-fill);
+  border-color: var(--border);
+  box-shadow: var(--shadow-1), inset 2.5px 0 0 var(--text-1);
 }
 
 .cn {
@@ -797,7 +797,7 @@ async function confirmMove() {
 
 .chapter.on .cn {
   font-weight: 700;
-  color: var(--accent);
+  color: var(--text-1);
 }
 
 .chapter.pending .cn {
@@ -1058,7 +1058,7 @@ async function confirmMove() {
   gap: 3px;
   margin: 5px 0 8px 10px;
   padding: 4px 0 2px 8px;
-  border-left: 1.5px solid color-mix(in srgb, var(--accent) 26%, var(--border));
+  border-left: 1px solid var(--border);
 }
 
 .kp-head {
@@ -1223,18 +1223,19 @@ async function confirmMove() {
   border: 1px solid transparent;
   border-radius: var(--r-chip);
   background: transparent;
-  color: var(--accent);
+  color: var(--text-3);
   opacity: 0.72;
   cursor: pointer;
-  transition: opacity var(--dur-fast), background-color var(--dur-fast), border-color var(--dur-fast);
+  transition: opacity var(--dur-fast), background-color var(--dur-fast), border-color var(--dur-fast), color var(--dur-fast);
 }
 
 .kp-pt-row:hover .kp-play,
 .kp-play:hover,
 .kp-play:focus-visible {
   opacity: 1;
-  background: var(--accent-weak);
-  border-color: color-mix(in srgb, var(--accent) 32%, transparent);
+  background: var(--bg-subtle);
+  border-color: transparent;
+  color: var(--text-1);
 }
 
 .kp-row {
@@ -1356,7 +1357,6 @@ button.kp-row.empty:hover {
   background: var(--bg-surface);
   color: var(--accent);
   font-weight: 600;
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 28%, transparent);
 }
 
 .kp-gen {
@@ -1371,7 +1371,8 @@ button.kp-row.empty:hover {
   margin-left: 6px;
   padding: 0 5px;
   border-radius: var(--r-xs);
-  background: var(--accent-soft);
+  background: var(--bg-subtle);
+  color: var(--text-3);
   font-size: 10px;
   font-style: normal;
   line-height: 16px;

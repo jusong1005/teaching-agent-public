@@ -1,54 +1,61 @@
 /* ============================================================================
- * 设计 token —— Lectio Atelier（温润宣纸画布 · 墨绿松石交互色 · 深邃黑曜审阅台）
+ * 设计 token —— Lectio Studio Ink & Mint（纯净白画布 · 深炭墨主按钮 · 轻薄荷绿点缀）
  *
  *   视觉特征：
- *     - 浅色：温润米白画布（#f7f5f0）+ 纯白纸页卡片 + 深墨字 + 松石青主色（#0c6b78）；
- *     - 深色：黑曜石墨（#0f1113）+ 暖炭面（#171a1d）+ 亮海沫青（#2dd4bf）；
- *     - 层级靠清晰的色阶面差 + 轻柔边框，不再满屏冷灰蓝表格感。
+ *     - 底色、侧轨与顶栏保持克制的中性灰白微阶差，让画面有清晰景深；
+ *     - 核心主按钮采用深炭墨黑（#1c2220）配纯白字压住全场，彻底告别浅绿按钮发飘感；
+ *     - 轻浅薄荷青绿仅用于激活态、状态圆点、完成徽标与微课打包提示。
  * ==========================================================================*/
 
 :root {
   color-scheme: light;
 
-  /* 面：温润纸感色阶 */
-  --bg-app: #f6f4ee;
+  /* 面：纯净白画布 + 克制中性浅灰景深（零绿偏色） */
+  --bg-app: #ffffff;
   --bg-surface: #ffffff;
-  --bg-elevated: #fbfaf6;
-  --bg-subtle: #edeae1;
-  --bg-sunken: #e2dfd4;
-  --bg-rail: #efece3;
-  --bg-stage: #171a1e; /* 演示舞台与播放器画布底：沉稳影院炭黑，让白底 PPT 真正跳出来 */
+  --bg-elevated: #f8f9fa;
+  --bg-subtle: #eff1f3;
+  --bg-sunken: #e5e8eb;
+  --bg-rail: #f5f6f7;
+  --bg-topbar: #fafbfb;
+  --bg-stage: #151918;
+  --bg-dock: rgba(255, 255, 255, 0.95);
+  --dock-border: #e3e7ea;
 
-  /* 线 */
-  --border: #e2ded3;
-  --border-strong: #c8c2b2;
+  /* 线：清晰柔和中性细线 */
+  --border: #e7ebee;
+  --border-strong: #cfd6db;
 
-  /* 字：温润墨色 */
-  --text-1: #18181b;
-  --text-2: #4b4e57;
-  --text-3: #6c6f78;
+  /* 字：锐利深炭墨与中性灰 */
+  --text-1: #16191b;
+  --text-2: #4a5258;
+  --text-3: #747d85;
   --text-inverse: #ffffff;
 
-  /* 主交互色：沉稳松石青（对比度 ~6.0:1） */
-  --accent: #0c6b78;
-  --accent-hover: #09545e;
-  --accent-fill: #0c6b78;
-  --accent-weak: color-mix(in srgb, #0c6b78 10%, transparent);
-  --accent-soft: color-mix(in srgb, #0c6b78 16%, transparent);
-  --focus-ring: color-mix(in srgb, #0c6b78 24%, transparent);
+  /* 主按钮（深炭墨黑压场）+ 浅薄荷青绿语义点缀 */
+  --accent: #1b785c;
+  --accent-hover: #145e47;
+  --accent-fill: #47b590;
+  --accent-btn-bg: #1c2220;
+  --accent-btn-hover: #2d3633;
+  --accent-btn-border: #1c2220;
+  --accent-btn-text: #ffffff;
+  --accent-weak: #ebf7f1;
+  --accent-soft: #d9efe4;
+  --focus-ring: rgba(27, 120, 92, 0.22);
 
   /* 状态色 */
-  --ok: #15803d;
-  --ok-fill: #16a34a;
-  --ok-weak: rgba(22, 163, 74, 0.11);
-  --warn: #b45309;
-  --warn-fill: #d97706;
-  --warn-weak: rgba(217, 119, 6, 0.13);
+  --ok: #1b785c;
+  --ok-fill: #4ab894;
+  --ok-weak: #ebf7f1;
+  --warn: #b45d18;
+  --warn-fill: #e08a3c;
+  --warn-weak: #fdf4eb;
   --danger: #be123c;
   --danger-fill: #e11d48;
-  --danger-weak: rgba(225, 29, 72, 0.11);
-  --muted: #5b5e67;
-  --muted-weak: #edeae1;
+  --danger-weak: #fef1f4;
+  --muted: #5d666e;
+  --muted-weak: #eff1f3;
 
   /* 圆角体系 */
   --r-xs: 4px;
@@ -60,9 +67,9 @@
   --r-pill: 999px;
 
   /* 阴影体系 */
-  --shadow-1: 0 1px 2px rgba(24, 24, 27, 0.04);
-  --shadow-2: 0 6px 18px rgba(24, 24, 27, 0.07), 0 1px 3px rgba(24, 24, 27, 0.04);
-  --shadow-pop: 0 22px 48px rgba(15, 17, 20, 0.18), 0 4px 12px rgba(15, 17, 20, 0.08);
+  --shadow-1: 0 1px 2px rgba(19, 32, 27, 0.04);
+  --shadow-2: 0 6px 18px rgba(19, 32, 27, 0.07), 0 1px 3px rgba(19, 32, 27, 0.04);
+  --shadow-pop: 0 20px 44px rgba(15, 29, 24, 0.14), 0 4px 12px rgba(15, 29, 24, 0.06);
 
   /* 间距 */
   --sp-1: 4px;
@@ -97,10 +104,11 @@
   --dur-fast: 130ms;
   --dur: 220ms;
 
-  /* 骨架尺寸 */
+  /* 骨架尺寸：极细 52px 图标轨 + 可滑出课程抽屉 */
   --h-titlebar: 44px;
-  --w-rail: 204px;
-  --w-rail-mini: 56px;
+  --w-rail: 52px;
+  --w-rail-mini: 52px;
+  --w-drawer: 268px;
   --w-panel: 272px;
   --h-topbar: 54px;
 }
@@ -108,41 +116,48 @@
 [data-theme='dark'] {
   color-scheme: dark;
 
-  --bg-app: #0f1113;
+  --bg-app: #111315;
   --bg-surface: #171a1d;
-  --bg-elevated: #1e2226;
-  --bg-subtle: #24282e;
-  --bg-sunken: #0a0b0d;
-  --bg-rail: #121417;
-  --bg-stage: #090a0c;
+  --bg-elevated: #1d2125;
+  --bg-subtle: #24292e;
+  --bg-sunken: #0c0e10;
+  --bg-rail: #131619;
+  --bg-topbar: #15181b;
+  --bg-stage: #0a0c0d;
+  --bg-dock: rgba(23, 26, 29, 0.94);
+  --dock-border: #2c3238;
 
-  --border: #2a2f37;
-  --border-strong: #3d4450;
+  --border: #272c32;
+  --border-strong: #394048;
 
-  --text-1: #f3f2ee;
-  --text-2: #b9bcc4;
-  --text-3: #8c919c;
+  --text-1: #eff2f4;
+  --text-2: #b5bcc4;
+  --text-3: #8a929b;
   --text-inverse: #ffffff;
 
-  /* 深色松石青：字色高亮，按钮底保持深松石以保障白字 >= 5:1 */
-  --accent: #38d2c6;
-  --accent-hover: #64e3d9;
-  --accent-fill: #0d7482;
-  --accent-weak: rgba(56, 210, 198, 0.14);
-  --accent-soft: rgba(56, 210, 198, 0.22);
-  --focus-ring: rgba(56, 210, 198, 0.3);
+  /* 深色珍珠白主按钮 + 薄荷青点缀 */
+  --accent: #6ee7b7;
+  --accent-hover: #a7f3d0;
+  --accent-fill: #34b88e;
+  --accent-btn-bg: #eef2f0;
+  --accent-btn-hover: #ffffff;
+  --accent-btn-border: #eef2f0;
+  --accent-btn-text: #121614;
+  --accent-weak: rgba(110, 231, 183, 0.12);
+  --accent-soft: rgba(110, 231, 183, 0.20);
+  --focus-ring: rgba(110, 231, 183, 0.28);
 
-  --ok: #4ade80;
-  --ok-fill: #16a34a;
-  --ok-weak: rgba(34, 197, 94, 0.16);
+  --ok: #6ee7b7;
+  --ok-fill: #34d399;
+  --ok-weak: rgba(110, 231, 183, 0.13);
   --warn: #fbbf24;
   --warn-fill: #d97706;
   --warn-weak: rgba(245, 158, 11, 0.16);
   --danger: #fb7185;
   --danger-fill: #e11d48;
   --danger-weak: rgba(244, 63, 94, 0.16);
-  --muted: #9aa0aa;
-  --muted-weak: #24282e;
+  --muted: #8e97a1;
+  --muted-weak: #24292e;
 
   --shadow-1: 0 1px 0 rgba(255, 255, 255, 0.03) inset;
   --shadow-2: 0 8px 24px rgba(0, 0, 0, 0.48);

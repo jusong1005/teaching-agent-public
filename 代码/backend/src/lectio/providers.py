@@ -275,6 +275,8 @@ def set_setup_done(done: bool = True) -> dict[str, Any]:
 
 def public_view() -> dict[str, Any]:
     """给界面看的版本：**没有 Key，也没有密文**，只有尾号和"有没有"。"""
+    from . import voice_clone
+
     data = _load()
     return {
         "providers": [
@@ -289,6 +291,7 @@ def public_view() -> dict[str, Any]:
         "roles": data["roles"],
         "taskThinking": data["taskThinking"],
         "defaultVoices": _default_voices(data),
+        "clonedVoices": voice_clone.list_local(),
         "scriptStyle": _script_style(data),
         "setupDone": bool(data.get("setupDone")),
         "secretStore": "dpapi" if secretbox.available() else "unavailable",

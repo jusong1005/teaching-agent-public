@@ -519,9 +519,9 @@ async function start(kind: 'notes' | 'full') {
 }
 
 .pick.on .pick-ico {
-  border-color: var(--accent-fill);
-  background: var(--accent-fill);
-  color: var(--text-inverse);
+  border-color: var(--accent-btn-border);
+  background: var(--accent-btn-bg);
+  color: var(--accent-btn-text);
 }
 
 .pick-main {
@@ -755,19 +755,20 @@ async function start(kind: 'notes' | 'full') {
   margin-left: 4px;
   padding: 0 5px;
   border-radius: var(--r-xs);
-  background: rgb(0 0 0 / 22%);
+  background: color-mix(in srgb, var(--accent-btn-text) 16%, transparent);
+  color: var(--accent-btn-text);
   font-size: 10px;
   font-style: normal;
   line-height: 16px;
 }
 
 .imp-footer :deep(.el-button--primary.is-plain) .paid {
-  background: var(--accent-soft);
-  color: var(--accent);
+  background: var(--bg-subtle);
+  color: var(--text-3);
 }
 
 .imp-footer :deep(.el-button--primary.is-plain:hover) .paid {
-  background: rgb(0 0 0 / 22%);
-  color: var(--text-inverse);
+  background: var(--bg-sunken);
+  color: var(--text-2);
 }
 </style>

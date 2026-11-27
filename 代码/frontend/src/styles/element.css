@@ -110,15 +110,15 @@ html.dark {
 }
 
 .el-button--primary {
-  --el-button-bg-color: var(--accent-fill);
-  --el-button-border-color: var(--accent-fill);
-  --el-button-hover-bg-color: color-mix(in srgb, var(--accent-fill) 86%, #000);
-  --el-button-hover-border-color: color-mix(in srgb, var(--accent-fill) 86%, #000);
-  --el-button-active-bg-color: color-mix(in srgb, var(--accent-fill) 76%, #000);
-  --el-button-active-border-color: color-mix(in srgb, var(--accent-fill) 76%, #000);
-  --el-button-text-color: #fff;
-  --el-button-hover-text-color: #fff;
-  --el-button-active-text-color: #fff;
+  --el-button-bg-color: var(--accent-btn-bg);
+  --el-button-border-color: var(--accent-btn-border);
+  --el-button-hover-bg-color: var(--accent-btn-hover);
+  --el-button-hover-border-color: var(--accent-btn-border);
+  --el-button-active-bg-color: var(--accent-btn-hover);
+  --el-button-active-border-color: var(--accent);
+  --el-button-text-color: var(--accent-btn-text);
+  --el-button-hover-text-color: var(--accent-btn-text);
+  --el-button-active-text-color: var(--accent-btn-text);
 }
 
 .el-button--primary.is-text,
@@ -130,11 +130,12 @@ html.dark {
 }
 
 .el-button--primary.is-plain {
-  --el-button-bg-color: var(--accent-weak);
-  --el-button-border-color: color-mix(in srgb, var(--accent) 22%, transparent);
-  --el-button-hover-bg-color: var(--accent-fill);
-  --el-button-hover-border-color: var(--accent-fill);
-  --el-button-hover-text-color: #fff;
+  --el-button-bg-color: var(--bg-surface);
+  --el-button-border-color: var(--border-strong);
+  --el-button-text-color: var(--text-1);
+  --el-button-hover-bg-color: var(--bg-subtle);
+  --el-button-hover-border-color: var(--text-3);
+  --el-button-hover-text-color: var(--text-1);
 }
 
 .el-button--danger:not(.is-text):not(.is-link):not(.is-plain) {
@@ -145,9 +146,9 @@ html.dark {
 }
 
 .el-radio-button {
-  --el-radio-button-checked-bg-color: var(--accent-fill);
-  --el-radio-button-checked-border-color: var(--accent-fill);
-  --el-radio-button-checked-text-color: #fff;
+  --el-radio-button-checked-bg-color: var(--accent-btn-bg);
+  --el-radio-button-checked-border-color: var(--accent-btn-border);
+  --el-radio-button-checked-text-color: var(--accent-btn-text);
 }
 
 .el-button.is-text {
@@ -267,8 +268,10 @@ html.dark {
 }
 
 .el-checkbox {
-  --el-checkbox-checked-bg-color: var(--accent-fill);
-  --el-checkbox-checked-input-border-color: var(--accent-fill);
+  --el-checkbox-checked-bg-color: var(--accent-btn-bg);
+  --el-checkbox-checked-input-border-color: var(--accent-btn-border);
+  --el-checkbox-checked-icon-color: var(--accent-btn-text);
+  --el-checkbox-checked-text-color: var(--text-1);
 }
 
 .el-message-box {

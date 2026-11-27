@@ -2914,9 +2914,9 @@ void load()
 }
 
 .q.on {
-  border-color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 4%, var(--bg-surface));
-  box-shadow: inset 3.5px 0 0 var(--accent-fill), 0 0 0 1px color-mix(in srgb, var(--accent) 20%, transparent), var(--shadow-2);
+  border-color: var(--border-strong);
+  background: var(--bg-surface);
+  box-shadow: inset 3px 0 0 var(--text-1), var(--shadow-2);
 }
 
 .q-head {
@@ -2941,8 +2941,8 @@ void load()
 }
 
 .q.on .q-idx {
-  background: var(--accent-fill);
-  color: var(--text-inverse);
+  background: var(--accent-btn-bg);
+  color: var(--accent-btn-text);
 }
 
 .q-ops {

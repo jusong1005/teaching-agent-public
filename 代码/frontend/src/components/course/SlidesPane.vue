@@ -875,7 +875,7 @@ onBeforeUnmount(() => {
           <a
             v-if="activeKpVideo"
             class="kvb-dl"
-            :href="fileUrl(activeKpVideo.videoUrl)"
+            :href="api.knowledgeVideoDownloadUrl(chapterId, activeKpVideo.videoUrl, `${chapterId}-${activeKpVideo.title}.mp4`)"
             :download="`${chapterId}-${activeKpVideo.title}.mp4`"
             :title="`下载当前微课视频：${activeKpVideo.title}（${activeKpVideo.sizeMb.toFixed(1)} MB）`"
           >
@@ -1120,10 +1120,10 @@ onBeforeUnmount(() => {
 .slides {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 332px;
-  gap: var(--sp-4);
+  gap: 0;
   height: 100%;
   min-height: 0;
-  padding: var(--sp-3) var(--sp-5) var(--sp-4);
+  padding: 0;
 }
 
 .slides--wide {
@@ -1133,9 +1133,11 @@ onBeforeUnmount(() => {
 .main {
   display: flex;
   flex-direction: column;
-  gap: var(--sp-2);
+  gap: 10px;
   min-width: 0;
   min-height: 0;
+  padding: 10px 20px 14px;
+  background: var(--bg-app);
 }
 
 /* ------------------------------------------------------------ 影院演示舞台 */
@@ -1276,7 +1278,7 @@ video.screen {
   font-size: var(--fs-xs);
 }
 
-/* 按知识点视频 / 知识点分段浮动胶囊栏 */
+/* 按知识点视频 / 知识点分段顶栏（无框细线，与概览画布统一） */
 .kp-video-bar {
   flex: 0 0 auto;
   display: flex;
@@ -1284,11 +1286,9 @@ video.screen {
   align-items: center;
   gap: 6px 10px;
   min-width: 0;
-  padding: 6px 12px;
-  border: 1px solid var(--border);
-  border-radius: var(--r-panel);
-  background: var(--bg-surface);
-  box-shadow: var(--shadow-1);
+  padding: 2px 0 10px;
+  border-bottom: 1px solid var(--border);
+  background: transparent;
 }
 
 .kvb-label {
@@ -1362,9 +1362,9 @@ video.screen {
 }
 
 .kvb-chip.on {
-  border-color: var(--accent-fill);
-  background: var(--accent-fill);
-  color: var(--text-inverse);
+  border-color: var(--accent-btn-border);
+  background: var(--accent-btn-bg);
+  color: var(--accent-btn-text);
   font-weight: 600;
 }
 
@@ -1378,33 +1378,35 @@ video.screen {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 3px 10px;
-  border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
+  padding: 4px 11px;
+  border: 1px solid var(--border);
   border-radius: var(--r-pill);
-  background: var(--accent-weak);
-  color: var(--accent);
+  background: var(--bg-surface);
+  color: var(--text-1);
   font-size: var(--fs-xs);
-  font-weight: 600;
+  font-weight: 500;
   white-space: nowrap;
-  transition: background-color var(--dur-fast), border-color var(--dur-fast);
+  transition: background-color var(--dur-fast), border-color var(--dur-fast), color var(--dur-fast);
 }
 
 .kvb-dl:hover {
-  background: var(--accent-soft);
-  border-color: var(--accent);
+  background: var(--bg-subtle);
+  border-color: var(--border-strong);
+  color: var(--text-1);
   text-decoration: none;
 }
 
 .kvb-dl--primary {
-  background: var(--accent-fill);
-  border-color: var(--accent-fill);
-  color: var(--text-inverse);
+  background: var(--accent-btn-bg);
+  border-color: var(--accent-btn-border);
+  color: var(--accent-btn-text);
+  font-weight: 600;
 }
 
 .kvb-dl--primary:hover {
-  background: color-mix(in srgb, var(--accent-fill) 88%, #000);
-  border-color: color-mix(in srgb, var(--accent-fill) 88%, #000);
-  color: var(--text-inverse);
+  background: var(--accent-btn-hover);
+  border-color: var(--accent-btn-hover);
+  color: var(--accent-btn-text);
 }
 
 .mode-seg {
@@ -1412,17 +1414,17 @@ video.screen {
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  padding: 2px;
-  border: 1px solid var(--border);
+  padding: 3px;
+  border: 0;
   border-radius: var(--r-pill);
-  background: var(--bg-app);
+  background: var(--bg-subtle);
 }
 
 .mode-seg button {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 3px 10px;
+  padding: 3px 11px;
   border: 0;
   border-radius: var(--r-pill);
   background: transparent;
@@ -1439,10 +1441,10 @@ video.screen {
 }
 
 .mode-seg button.on {
-  background: var(--accent-fill);
-  color: var(--text-inverse);
+  background: var(--bg-surface);
+  color: var(--text-1);
   font-weight: 600;
-  box-shadow: var(--shadow-1);
+  box-shadow: 0 1px 3px rgba(17, 24, 21, 0.08), 0 0 0 1px color-mix(in srgb, var(--border) 65%, transparent);
 }
 
 .kvb-nav {
@@ -1518,11 +1520,9 @@ video.screen {
 
 .cue {
   flex: 0 0 auto;
-  padding: 7px 16px;
-  border: 1px solid var(--border);
-  border-radius: var(--r-panel);
-  background: var(--bg-surface);
-  box-shadow: var(--shadow-1);
+  padding: 6px 14px;
+  border-radius: var(--r-btn);
+  background: var(--bg-elevated);
   color: var(--text-1);
   font-size: var(--fs-emph);
   font-weight: 500;
@@ -1530,7 +1530,7 @@ video.screen {
   text-align: center;
 }
 
-/* ------------------------------------------------------------ 播放控制坞 */
+/* ------------------------------------------------------------ 播放控制行 */
 
 .controls {
   flex: 0 0 auto;
@@ -1538,11 +1538,8 @@ video.screen {
   align-items: center;
   gap: 10px;
   min-width: 0;
-  padding: 7px 12px;
-  border: 1px solid var(--border);
-  border-radius: var(--r-panel);
-  background: var(--bg-surface);
-  box-shadow: var(--shadow-1);
+  padding: 4px 0;
+  background: transparent;
 }
 
 .ctrl-transport {
@@ -1601,10 +1598,9 @@ video.screen {
   display: flex;
   align-items: flex-end;
   gap: 8px;
-  padding: 8px 10px;
-  border: 1px solid var(--border);
-  border-radius: var(--r-panel);
-  background: var(--bg-elevated);
+  padding: 10px 0 2px;
+  border-top: 1px solid var(--border);
+  background: transparent;
   overflow-x: auto;
 }
 
@@ -1668,8 +1664,8 @@ video.screen {
 }
 
 .thumb.on {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 2px var(--accent-weak), var(--shadow-2);
+  border-color: var(--text-1);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--text-1) 18%, transparent), var(--shadow-1);
 }
 
 .thumb .no {
@@ -1688,8 +1684,8 @@ video.screen {
 }
 
 .thumb.on .no {
-  background: var(--accent-fill);
-  color: #fff;
+  background: var(--accent-btn-bg);
+  color: var(--accent-btn-text);
 }
 
 /* 橙底配深字：暗色主题的 --warn 是浅橙，配白字只有 1.6:1 */
@@ -1707,16 +1703,14 @@ video.screen {
   color: #ffffff;
 }
 
-/* ------------------------------------------------------------ 右侧宣纸讲义栏 */
+/* ------------------------------------------------------------ 右侧讲义栏（细线齐边） */
 
 .side {
   display: flex;
   flex-direction: column;
   min-height: 0;
-  border: 1px solid var(--border);
-  border-radius: var(--r-card);
+  border-left: 1px solid var(--border);
   background: var(--bg-surface);
-  box-shadow: var(--shadow-1);
   overflow: hidden;
 }
 
@@ -1725,23 +1719,23 @@ video.screen {
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 8px 10px;
+  padding: 9px 14px;
   border-bottom: 1px solid var(--border);
-  background: var(--bg-elevated);
+  background: var(--bg-topbar);
 }
 
 .side-seg {
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  padding: 2px;
-  border: 1px solid var(--border);
+  padding: 3px;
+  border: 0;
   border-radius: var(--r-pill);
-  background: var(--bg-app);
+  background: var(--bg-subtle);
 }
 
 .side-seg button {
-  padding: 3px 9px;
+  padding: 3px 10px;
   border: 0;
   border-radius: var(--r-pill);
   background: transparent;
@@ -1759,9 +1753,9 @@ video.screen {
 
 .side-seg button.on {
   background: var(--bg-surface);
-  color: var(--accent);
+  color: var(--text-1);
   font-weight: 600;
-  box-shadow: var(--shadow-1);
+  box-shadow: 0 1px 2px rgba(17, 24, 21, 0.08);
 }
 
 .side-count {
@@ -1794,9 +1788,8 @@ video.screen {
   flex-direction: column;
   align-items: center;
   padding: 8px 4px;
-  border: 1px solid var(--border);
-  border-radius: var(--r-card);
-  background: var(--bg-elevated);
+  border-left: 1px solid var(--border);
+  background: var(--bg-topbar);
 }
 
 .side-unfold {
@@ -1939,13 +1932,13 @@ video.screen {
   width: 5px;
   height: 5px;
   border-radius: 50%;
-  background: var(--accent);
+  background: var(--accent-fill);
 }
 
 .side-body .aside {
   margin: 10px 0;
   padding: 9px 13px;
-  border-left: 2.5px solid var(--accent-fill);
+  border-left: 2px solid var(--border-strong);
   border-radius: 0 var(--r-btn) var(--r-btn) 0;
   background: var(--bg-elevated);
   color: var(--text-2);
@@ -1992,12 +1985,16 @@ video.screen {
 
   .side {
     max-height: 420px;
+    border-left: 0;
+    border-top: 1px solid var(--border);
   }
 
   .side-rail {
     flex-direction: row;
     justify-content: flex-end;
     padding: 6px 10px;
+    border-left: 0;
+    border-top: 1px solid var(--border);
   }
 
   .side-unfold {

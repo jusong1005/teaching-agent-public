@@ -141,13 +141,17 @@ DEEPSEEK_VOICES = ("stella", "tide")
 COSTED_KINDS = ("notes", "full", "media", "tts", "page")
 _VOICE_RE = re.compile(r"^[a-z]{2,3}-[A-Z]{2}(-[A-Za-z]+)?-[A-Za-z]+Neural$")
 _OPENAI_VOICE_RE = re.compile(r"^openai:[A-Za-z0-9_.:/@-]{1,120}$")
-VOICE_ERROR = "voice 只能是千问音色（qwen:longshu_v3.1）、通用兼容音色（openai:alloy / openai:tongtong 等）、stella、tide 或 edge-tts 音色名"
+_QWEN_CLONED_VOICE_RE = re.compile(
+    r"^qwen:(?:qwen-audio-3\.1-tts-[a-z0-9_-]+|cosyvoice-[a-z0-9_-]+)-[A-Za-z0-9_-]{4,96}$"
+)
+VOICE_ERROR = "voice 只能是千问音色（含专属复刻音色）、通用兼容音色（openai:alloy / openai:tongtong 等）、stella、tide 或 edge-tts 音色名"
 
 
 def valid_voice(voice: str) -> bool:
     return (
         voice in QWEN_VOICES
         or voice in LEGACY_QWEN_VOICES
+        or bool(_QWEN_CLONED_VOICE_RE.match(voice))
         or voice in DEEPSEEK_VOICES
         or bool(_OPENAI_VOICE_RE.match(voice))
         or bool(_VOICE_RE.match(voice))

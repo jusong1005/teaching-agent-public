@@ -16,40 +16,59 @@ withDefaults(
 </script>
 
 <template>
-  <div class="page">
-    <aside v-if="$slots.side" class="page-side" :class="{ collapsed: sideCollapsed }" :aria-hidden="sideCollapsed || undefined">
-      <slot name="side" />
-    </aside>
-
-    <div class="page-body-wrap">
-      <header class="page-head">
-        <div class="head-left">
-          <slot name="head-lead" />
-          <h1 :title="title">{{ title }}</h1>
-          <span v-if="sub" class="page-sub" :title="sub">{{ sub }}</span>
-          <span v-if="sample" class="chip chip--outline">示例数据</span>
-          <MetaLine v-if="meta.length" :parts="meta" />
-        </div>
-        <div v-if="$slots['head-center']" class="head-center">
-          <slot name="head-center" />
-        </div>
-        <div class="head-actions">
-          <slot name="actions" />
-        </div>
-      </header>
-
-      <div class="page-body" :class="{ flush: flush || Boolean($slots.side) }">
-        <slot />
+  <div class="page page--shell">
+    <header class="page-head" :class="{ 'has-center': Boolean($slots['head-center']) }">
+      <div class="head-left">
+        <slot name="head-lead" />
+        <h1 :title="title">{{ title }}</h1>
+        <span v-if="sub" class="page-sub" :title="sub">{{ sub }}</span>
+        <span v-if="sample" class="chip chip--outline">示例数据</span>
+        <MetaLine v-if="meta.length" :parts="meta" />
       </div>
+      <div v-if="$slots['head-center']" class="head-center">
+        <slot name="head-center" />
+      </div>
+      <div class="head-actions">
+        <slot name="actions" />
+      </div>
+    </header>
 
-      <footer v-if="$slots.footer" class="page-foot">
-        <slot name="footer" />
-      </footer>
+    <div class="page-content">
+      <aside v-if="$slots.side" class="page-side" :class="{ collapsed: sideCollapsed }" :aria-hidden="sideCollapsed || undefined">
+        <slot name="side" />
+      </aside>
+
+      <div class="page-body-wrap">
+        <div class="page-body" :class="{ flush: flush || Boolean($slots.side) }">
+          <slot />
+        </div>
+
+        <footer v-if="$slots.footer" class="page-foot">
+          <slot name="footer" />
+        </footer>
+      </div>
     </div>
   </div>
 </template>
 
 <style scoped>
+.page--shell {
+  flex-direction: column;
+}
+
+.page-content {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
+
+.page-head.has-center {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  column-gap: var(--sp-3);
+}
+
 .page-side {
   transition: width var(--dur) var(--ease), border-color var(--dur) var(--ease), opacity var(--dur) var(--ease);
 }
@@ -77,6 +96,7 @@ withDefaults(
 
 .head-center {
   flex: 0 0 auto;
+  justify-self: center;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -84,6 +104,7 @@ withDefaults(
 
 .head-actions {
   flex: 1 1 auto;
+  justify-self: end;
   display: flex;
   align-items: center;
   justify-content: flex-end;
@@ -98,21 +119,23 @@ withDefaults(
 .page-sub {
   color: var(--text-3);
   font-size: var(--fs-sm);
+  min-width: 0;
   max-width: 240px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-@media (max-width: 1180px) {
-  .page-head {
+@media (max-width: 1120px) {
+  .page-head.has-center {
+    display: flex;
     flex-wrap: wrap;
     row-gap: 8px;
   }
   .head-center {
     order: 3;
     flex: 1 0 100%;
-    justify-content: flex-start;
+    justify-content: center;
   }
 }
 </style>

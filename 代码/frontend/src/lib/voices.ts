@@ -7,6 +7,8 @@
  * - 任意配置了语音模型的兼容服务商（智谱 GLM-TTS、OpenAI、硅基流动、自建中转网关等）→ 通用 OpenAI 兼容 `/audio/speech`
  * - 内置免费保底（`builtin:edge`）→ 微软免费语音（`edge-tts`，免 API Key）
  */
+import { reactive } from 'vue'
+
 export type TtsEngine = 'qwen' | 'deepseek' | 'openai' | 'edge'
 
 /** 内置免费微软语音合成（edge-tts）在 `roles.tts` 中的固定标识（与后端 `providers.EDGE_PROVIDER_ID` 同步） */
@@ -47,7 +49,27 @@ export function ttsEngineOf(baseUrl: string | undefined, ttsModel?: string | und
   return ''
 }
 
-export type Voice = { id: string; name: string }
+export type Voice = { id: string; name: string; cloned?: boolean }
+
+/** 阿里云百炼复刻音色格式（与后端 `tts_qwen._CLONED_VOICE_RE` 同步） */
+export const QWEN_CLONED_VOICE_RE =
+  /^qwen:(?:qwen-audio-3\.1-tts-[a-z0-9_-]+|cosyvoice-[a-z0-9_-]+)-[A-Za-z0-9_-]{4,96}$/
+
+export function isClonedQwenVoice(id: string | undefined | null): boolean {
+  return QWEN_CLONED_VOICE_RE.test((id || '').trim())
+}
+
+/** 响应式复刻音色名称表（由 `useProviderStore` 同步后端登记列表，全站 `voiceDisplayName` 自动生效） */
+const clonedVoiceNames = reactive<Record<string, string>>({})
+
+export function setClonedVoiceNames(list: { id: string; name: string }[]) {
+  for (const key of Object.keys(clonedVoiceNames)) {
+    delete clonedVoiceNames[key]
+  }
+  for (const item of list) {
+    if (item.id && item.name) clonedVoiceNames[item.id] = item.name
+  }
+}
 
 const OPENAI_STANDARD_VOICES: Voice[] = [
   { id: 'openai:alloy', name: 'Alloy · 中性均衡' },
@@ -181,15 +203,22 @@ export const VOICE_NAMES: Record<string, string> = {
 export function voiceDisplayName(id: string | undefined | null): string {
   const v = (id || '').trim()
   if (!v) return ''
+  if (clonedVoiceNames[v]) return clonedVoiceNames[v]
   if (VOICE_NAMES[v]) return VOICE_NAMES[v]
+  if (isClonedQwenVoice(v)) {
+    const rest = v.replace(/^qwen:qwen-audio-3\.1-tts-flash-/, '').replace(/^qwen:/, '')
+    const tag = rest.split('-')[0] || rest.slice(-8)
+    return `我的声音 (${tag})`
+  }
   if (v.startsWith('openai:')) return v.slice(7)
   return v
 }
 
-/** 音色属于哪家；通用 `/audio/speech` 支持任意 `openai:<voice>` 自定义音色 */
+/** 音色属于哪家；通用 `/audio/speech` 支持任意 `openai:<voice>` 自定义音色，千问支持内置与复刻音色 */
 export function voiceEngine(id: string | undefined | null): TtsEngine | '' {
   const v = (id || '').trim()
   if (!v) return ''
+  if (isClonedQwenVoice(v)) return 'qwen'
   if (v.startsWith('openai:') && /^openai:[A-Za-z0-9_.:/@-]{1,120}$/.test(v)) return 'openai'
   for (const engine of Object.keys(ENGINE_VOICES) as TtsEngine[]) {
     if (engine === 'openai') continue

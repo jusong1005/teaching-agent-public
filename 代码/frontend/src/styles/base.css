@@ -54,6 +54,7 @@ textarea {
 }
 
 .app-main {
+  position: relative;
   flex: 1;
   min-height: 0;
   display: flex;
@@ -65,7 +66,6 @@ textarea {
   display: flex;
   flex-direction: column;
   background: var(--bg-app);
-  border-left: 1px solid var(--border);
 }
 
 .spacer {
@@ -103,9 +103,9 @@ textarea {
   display: flex;
   align-items: center;
   gap: var(--sp-3);
-  padding: 8px var(--sp-5);
+  padding: 6px var(--sp-5);
   border-bottom: 1px solid var(--border);
-  background: var(--bg-surface);
+  background: var(--bg-topbar);
 }
 
 .page-head h1 {

@@ -1,6 +1,6 @@
 <script setup lang="ts">
-/** 左侧导航：松石青工作室主导航 + 可收起课程列表 + 底部设置区。 */
-import { computed, onBeforeUnmount, reactive, ref } from 'vue'
+/** 左侧 52px 极细图标轨 + 可呼出磨砂课程目录抽屉（完整保留课程树、拖拽归类、右键菜单与批量编辑）。 */
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 import AppIcon from '@/components/AppIcon.vue'
@@ -29,48 +29,36 @@ const COURSE_MODULES: { id: ModuleId; label: string; icon: string }[] = [
 
 const VALID_TABS = new Set(['overview', 'slides', 'exercises', 'exams', 'graph'])
 
-const COURSES_OPEN_KEY = 'ta.rail.coursesOpen'
+const drawerOpen = ref(false)
 
-function initialCoursesOpen(): boolean {
-  try {
-    const saved = localStorage.getItem(COURSES_OPEN_KEY)
-    if (saved !== null) return saved !== '0'
-  } catch {
-    /* ignore */
-  }
-  return true
+function toggleDrawer(force?: boolean) {
+  drawerOpen.value = typeof force === 'boolean' ? force : !drawerOpen.value
 }
 
-const coursesOpen = ref(initialCoursesOpen())
+function closeDrawer() {
+  drawerOpen.value = false
+}
 
-function toggleCourses() {
-  coursesOpen.value = !coursesOpen.value
-  try {
-    localStorage.setItem(COURSES_OPEN_KEY, coursesOpen.value ? '1' : '0')
-  } catch {
-    /* ignore */
+function onGlobalKeyDown(e: KeyboardEvent) {
+  if (e.key === 'Escape' && drawerOpen.value && !menu.open && !chapterMenu.open) {
+    drawerOpen.value = false
   }
 }
+
+onMounted(() => window.addEventListener('keydown', onGlobalKeyDown))
+onBeforeUnmount(() => window.removeEventListener('keydown', onGlobalKeyDown))
 
 const onCourses = computed(() => route.path.startsWith('/courses'))
 const onCoursePage = computed(() => route.path === '/courses')
 const onSlideEditor = computed(() => route.name === 'slides')
-const canExpandCourses = computed(() => !mini.value && live.online)
-const showCourses = computed(() => canExpandCourses.value && coursesOpen.value)
 const showModules = computed(() => live.online && live.groups.length > 0)
 
-function onCoursesHeaderClick() {
-  if (canExpandCourses.value && onCourses.value) {
-    toggleCourses()
-    return
-  }
-  try {
-    localStorage.setItem(TAB_KEY, 'overview')
-  } catch {
-    /* ignore */
-  }
-  void router.push({ path: '/courses', query: { tab: 'overview' } })
-}
+watch(
+  () => route.fullPath,
+  () => {
+    if (!drag.active) drawerOpen.value = false
+  },
+)
 
 const activeModule = computed<ModuleId | ''>(() => {
   if (onSlideEditor.value) return 'editor'
@@ -82,10 +70,19 @@ const activeModule = computed<ModuleId | ''>(() => {
 })
 
 function open(path: string) {
+  closeDrawer()
   if (route.fullPath !== path) void router.push(path)
 }
 
+function triggerImport() {
+  closeDrawer()
+  const g = live.currentGroup
+  const target = g && !g.virtual ? g.id : '-'
+  void router.push({ path: '/courses', query: { ...(onCoursePage.value ? route.query : {}), import: target } })
+}
+
 function openModule(id: ModuleId) {
+  closeDrawer()
   if (id === 'editor') {
     if (!live.currentId) return
     const targetPage = rememberedPage(live.currentId)
@@ -140,12 +137,14 @@ async function openGroup(group: CourseGroup) {
   } catch {
     /* ignore */
   }
+  closeDrawer()
   void router.push({ path: '/courses', query: { tab: 'overview' } })
 }
 
 async function openChapter(group: CourseGroup, chapter: ChapterItem) {
   if (live.currentGroup?.id !== group.id) await live.selectGroup(group.id)
   expandedGroups.value = { ...expandedGroups.value, [group.id]: true }
+  closeDrawer()
   if (chapter.summary) {
     if (live.currentId !== chapter.id) await live.selectCourse(chapter.id)
     if (onSlideEditor.value) {
@@ -183,6 +182,7 @@ async function openChapter(group: CourseGroup, chapter: ChapterItem) {
 
 async function newGroup() {
   if (await createGroup()) {
+    closeDrawer()
     if (!onCoursePage.value) void router.push('/courses')
   }
 }
@@ -244,6 +244,7 @@ async function runMenu(key: string) {
   if (!group) return
   if (key === 'import') {
     await live.selectGroup(group.id)
+    closeDrawer()
     void router.push({ path: '/courses', query: { ...(onCoursePage.value ? route.query : {}), import: group.virtual ? '-' : group.id } })
   } else if (key === 'rename') await renameGroup(group)
   else if (key === 'batch-edit') openBatchEdit(group.id)
@@ -464,197 +465,199 @@ async function runChapterMenu(key: string) {
   }
 }
 
-const MINI_KEY = 'ta.rail.mini'
-
-function initialMini(): boolean {
-  try {
-    const saved = localStorage.getItem(MINI_KEY)
-    if (saved !== null) return saved === '1'
-  } catch {
-    /* ignore */
-  }
-  return window.innerWidth < 1100
-}
-
-const mini = ref(initialMini())
-
-function toggleMini() {
-  mini.value = !mini.value
-  try {
-    localStorage.setItem(MINI_KEY, mini.value ? '1' : '0')
-  } catch {
-    /* ignore */
-  }
-}
-
 const running = computed(() => live.runningJobs.length)
 </script>
 
 <template>
-  <nav class="rail" :class="{ mini }">
-    <div class="rail-main">
-      <div v-if="!mini" class="rail-section">工作区</div>
-      <div class="rail-head-row">
+  <nav class="rail" aria-label="主导航">
+    <!-- 左侧 52px 极细图标轨 -->
+    <div class="rail-strip">
+      <div class="rail-top">
         <button
           type="button"
-          class="rail-btn rail-btn--courses"
-          :class="{ on: onCourses && !canExpandCourses && !showModules, parent: onCourses && canExpandCourses }"
-          :aria-expanded="canExpandCourses ? coursesOpen : undefined"
-          :title="mini ? '课程' : (coursesOpen ? '收起课程列表' : '展开课程列表')"
-          @click="onCoursesHeaderClick"
+          class="strip-btn"
+          :class="{ on: drawerOpen || onCourses }"
+          :aria-expanded="drawerOpen"
+          title="课程目录"
+          aria-label="课程目录"
+          @click="toggleDrawer()"
         >
           <AppIcon name="library" :size="17" />
-          <span class="text">课程</span>
-          <span v-if="canExpandCourses && !coursesOpen && live.groups.length" class="courses-cnt num">{{ live.groups.length }}</span>
-          <span
-            v-if="canExpandCourses"
-            class="courses-chev"
-            :class="{ open: coursesOpen }"
-            :title="coursesOpen ? '收起课程列表' : '展开课程列表'"
-            @click.stop="toggleCourses"
-          >
-            <AppIcon name="chevron-right" :size="14" />
-          </span>
+        </button>
+
+        <button
+          type="button"
+          class="strip-btn"
+          title="导入课件"
+          aria-label="导入课件"
+          @click="triggerImport"
+        >
+          <AppIcon name="upload" :size="16" />
+        </button>
+
+        <button
+          type="button"
+          class="strip-btn"
+          :class="{ on: route.path === '/tasks' }"
+          title="任务"
+          aria-label="任务"
+          @click="open('/tasks')"
+        >
+          <AppIcon name="list-checks" :size="16" />
+          <span v-if="running" class="strip-badge num">{{ running }}</span>
         </button>
       </div>
 
-      <div v-if="showCourses" class="courses" :class="{ 'is-dragging': drag.active }" role="list" aria-label="课程">
-        <div
-          v-for="g in live.groups"
-          :key="g.id"
-          class="course-group"
-          :class="{ 'drop-target': drag.active && drag.overGroupId === g.id }"
-          :data-drop-group="g.id"
-          role="listitem"
+      <div class="rail-bottom">
+        <button
+          type="button"
+          class="strip-btn"
+          :class="{ on: route.path === '/setup' }"
+          title="初始设置"
+          aria-label="初始设置"
+          @click="open('/setup')"
         >
-          <div class="course-row" :class="{ 'menu-on': menu.open && menu.group?.id === g.id }">
-            <button
-              type="button"
-              class="course"
-              :class="{ on: onCourses && live.currentGroup?.id === g.id, virtual: g.virtual }"
-              :aria-expanded="g.chapters.length ? isGroupExpanded(g) : undefined"
-              :title="g.name"
-              @click="openGroup(g)"
-              @contextmenu.prevent="openMenu(g, $event)"
-            >
-              <span
-                v-if="g.chapters.length"
-                class="c-chev"
-                :class="{ open: isGroupExpanded(g) }"
-                :title="isGroupExpanded(g) ? '收起课件列表' : '展开课件列表'"
-                @click.stop="toggleGroupExpand(g)"
-              >
-                <AppIcon name="chevron-right" :size="12" />
-              </span>
-              <span v-else class="cdot" />
-              <span class="cname">{{ g.name }}</span>
-              <span class="ccount num">{{ g.chapters.length }}</span>
-            </button>
-            <button type="button" class="more" tabindex="-1" title="更多" aria-haspopup="menu" @click.stop="openMenu(g, $event, true)">
-              <AppIcon name="ellipsis" :size="14" />
-            </button>
-          </div>
+          <AppIcon name="rocket" :size="16" />
+        </button>
+        <button
+          type="button"
+          class="strip-btn"
+          :class="{ on: route.name === 'settings' }"
+          title="设置"
+          aria-label="设置"
+          @click="open('/settings')"
+        >
+          <AppIcon name="settings" :size="16" />
+        </button>
+      </div>
+    </div>
 
+    <!-- 点击抽屉外部区域关闭 -->
+    <div v-if="drawerOpen" class="rail-backdrop" aria-hidden="true" @click="closeDrawer" />
+
+    <!-- 可呼出磨砂课程目录抽屉（常驻 DOM 以兼容右键检查与平滑动效） -->
+    <aside class="rail-drawer" :class="{ open: drawerOpen }" :aria-hidden="!drawerOpen || undefined">
+      <div class="drawer-head">
+        <span class="drawer-title">课程目录</span>
+        <button type="button" class="drawer-close" title="收起课程目录" aria-label="收起课程目录" @click="closeDrawer">
+          <AppIcon name="x" :size="15" />
+        </button>
+      </div>
+
+      <div class="drawer-body">
+        <div v-if="live.online && live.groups.length" class="courses" :class="{ 'is-dragging': drag.active }" role="list" aria-label="课程">
           <div
-            v-if="g.chapters.length && isGroupExpanded(g)"
-            class="course-chapters"
-            role="group"
-            :aria-label="`${g.name} 的课件`"
+            v-for="g in live.groups"
+            :key="g.id"
+            class="course-group"
+            :class="{ 'drop-target': drag.active && drag.overGroupId === g.id }"
+            :data-drop-group="g.id"
+            role="listitem"
           >
-            <button
-              v-for="ch in g.chapters"
-              :key="ch.id"
-              type="button"
-              class="chapter-item"
-              :class="{
-                on: onCourses && live.currentGroup?.id === g.id && live.currentId === ch.id && Boolean(ch.summary),
-                pending: !ch.summary,
-                dragging: drag.active && drag.chapter?.id === ch.id,
-              }"
-              :title="`${chapterLabel(ch)}${ch.summary ? '' : '（未生成）'} · 拖动可移入其他课程`"
-              @pointerdown="onChapterPointerDown(g, ch, $event)"
-              @click="onChapterClick(g, ch)"
-              @contextmenu.prevent="openChapterMenu(g, ch, $event)"
+            <div class="course-row" :class="{ 'menu-on': menu.open && menu.group?.id === g.id }">
+              <button
+                type="button"
+                class="course"
+                :class="{ on: onCourses && live.currentGroup?.id === g.id, virtual: g.virtual }"
+                :aria-expanded="g.chapters.length ? isGroupExpanded(g) : undefined"
+                :title="g.name"
+                @click="openGroup(g)"
+                @contextmenu.prevent="openMenu(g, $event)"
+              >
+                <span
+                  v-if="g.chapters.length"
+                  class="c-chev"
+                  :class="{ open: isGroupExpanded(g) }"
+                  :title="isGroupExpanded(g) ? '收起课件列表' : '展开课件列表'"
+                  @click.stop="toggleGroupExpand(g)"
+                >
+                  <AppIcon name="chevron-right" :size="12" />
+                </span>
+                <span v-else class="cdot" />
+                <span class="cname" :title="g.name">{{ g.name }}</span>
+                <span class="ccount num">{{ g.chapters.length }}</span>
+              </button>
+              <button type="button" class="more" tabindex="-1" title="更多" aria-haspopup="menu" @click.stop="openMenu(g, $event, true)">
+                <AppIcon name="ellipsis" :size="14" />
+              </button>
+            </div>
+
+            <div
+              v-if="g.chapters.length && isGroupExpanded(g)"
+              class="course-chapters"
+              role="group"
+              :aria-label="`${g.name} 的课件`"
             >
-              <AppIcon :name="ch.summary ? 'presentation' : 'file'" :size="12" class="ch-ico" />
-              <span class="ch-name">{{ chapterLabel(ch) }}</span>
-              <span v-if="!ch.summary" class="ch-tag">未生成</span>
-              <span
-                v-else-if="ch.summary.reviewFlags.length"
-                class="ch-warn-dot"
-                :title="`待复核 ${ch.summary.reviewFlags.length} 项`"
-              />
+              <button
+                v-for="ch in g.chapters"
+                :key="ch.id"
+                type="button"
+                class="chapter-item"
+                :class="{
+                  on: onCourses && live.currentGroup?.id === g.id && live.currentId === ch.id && Boolean(ch.summary),
+                  pending: !ch.summary,
+                  dragging: drag.active && drag.chapter?.id === ch.id,
+                }"
+                :title="`${chapterLabel(ch)}${ch.summary ? '' : '（未生成）'} · 拖动可移入其他课程`"
+                @pointerdown="onChapterPointerDown(g, ch, $event)"
+                @click="onChapterClick(g, ch)"
+                @contextmenu.prevent="openChapterMenu(g, ch, $event)"
+              >
+                <span
+                  class="ch-dot"
+                  :class="
+                    !ch.summary
+                      ? 'is-pending'
+                      : ch.summary.reviewFlags.length
+                        ? 'is-warn'
+                        : 'is-ok'
+                  "
+                />
+                <span class="ch-name" :title="chapterLabel(ch)">{{ chapterLabel(ch) }}</span>
+                <span v-if="!ch.summary" class="ch-tag">未生成</span>
+              </button>
+            </div>
+          </div>
+        </div>
+        <p v-else class="drawer-empty">{{ live.online ? '暂无课程，可先导入课件或新建课程' : '本机服务未连接' }}</p>
+
+        <div v-if="showModules" class="drawer-section">
+          <div class="drawer-section-label">
+            <span>当前课程视图</span>
+            <span v-if="live.currentGroup" class="drawer-cur-name" :title="live.currentGroup.name">
+              {{ live.currentGroup.name }}
+            </span>
+          </div>
+          <div class="drawer-mods">
+            <button
+              v-for="m in COURSE_MODULES"
+              :key="m.id"
+              type="button"
+              class="drawer-mod"
+              :class="{ on: activeModule === m.id }"
+              :disabled="m.id === 'editor' && !live.currentId"
+              @click="openModule(m.id)"
+            >
+              <AppIcon :name="m.icon" :size="15" />
+              <span>{{ m.label }}</span>
             </button>
           </div>
         </div>
+      </div>
+
+      <div class="drawer-foot">
         <button
           type="button"
-          class="course add"
+          class="course-add-btn"
           :class="{ 'drop-target': drag.active && drag.overNew }"
           data-drop-new="1"
           @click="newGroup"
         >
           <AppIcon name="folder-plus" :size="14" />
-          <span class="cname">{{ drag.active && drag.overNew ? '松开新建课程并移入' : '新建课程' }}</span>
+          <span>{{ drag.active && drag.overNew ? '松开新建课程并移入' : '新建课程' }}</span>
         </button>
       </div>
-
-      <div v-if="showModules" class="rail-group">
-        <div v-if="!mini" class="rail-section rail-section--cur">
-          <span>当前课程</span>
-          <span v-if="!coursesOpen && live.currentGroup" class="rail-cur-name" :title="live.currentGroup.name">
-            {{ live.currentGroup.name }}
-          </span>
-        </div>
-        <div v-else class="rail-sep" />
-        <button
-          v-for="m in COURSE_MODULES"
-          :key="m.id"
-          type="button"
-          class="rail-btn rail-mod"
-          :class="{ on: activeModule === m.id }"
-          :disabled="m.id === 'editor' && !live.currentId"
-          :title="mini ? m.label : undefined"
-          @click="openModule(m.id)"
-        >
-          <AppIcon :name="m.icon" :size="16" />
-          <span class="text">{{ m.label }}</span>
-        </button>
-      </div>
-
-      <div v-if="!mini" class="rail-section rail-section--sys">系统</div>
-      <div v-else class="rail-sep" />
-      <button
-        class="rail-btn"
-        :class="{ on: route.path === '/tasks' }"
-        :title="mini ? '任务' : undefined"
-        @click="open('/tasks')"
-      >
-        <AppIcon name="list-checks" :size="17" />
-        <span class="text">任务</span>
-        <span v-if="running" class="badge num">{{ running }}</span>
-      </button>
-    </div>
-
-    <div class="rail-foot">
-      <button class="rail-btn" :class="{ on: route.path === '/setup' }" :title="mini ? '初始设置' : undefined" @click="open('/setup')">
-        <AppIcon name="rocket" :size="16" />
-        <span class="text">初始设置</span>
-      </button>
-      <button
-        class="rail-btn"
-        :class="{ on: route.name === 'settings' }"
-        :title="mini ? '设置' : undefined"
-        @click="open('/settings')"
-      >
-        <AppIcon name="settings" :size="16" />
-        <span class="text">设置</span>
-      </button>
-      <button class="rail-btn fold" :title="mini ? '展开导航' : undefined" @click="toggleMini">
-        <AppIcon :name="mini ? 'chevron-right' : 'chevron-left'" :size="16" />
-        <span class="text">收起导航</span>
-      </button>
-    </div>
+    </aside>
 
     <ContextMenu
       v-model:open="menu.open"
@@ -704,196 +707,165 @@ const running = computed(() => live.runningJobs.length)
   width: var(--w-rail);
   flex: 0 0 auto;
   display: flex;
+  z-index: 60;
+}
+
+.rail-strip {
+  width: var(--w-rail);
+  flex: 0 0 auto;
+  display: flex;
   flex-direction: column;
+  align-items: center;
   justify-content: space-between;
-  padding: 10px 10px 10px;
+  padding: 12px 0;
   background: var(--bg-rail);
-  transition: width var(--dur) var(--ease);
-  overflow: hidden;
-}
-
-.rail.mini {
-  width: var(--w-rail-mini);
-  padding-left: 8px;
-  padding-right: 8px;
-}
-
-.rail-main {
-  flex: 1 1 auto;
-  min-height: 0;
-  overflow-y: auto;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-
-.rail-section {
-  padding: 2px 10px 4px;
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.08em;
-  color: var(--text-3);
-}
-
-.rail-section--sys {
-  margin-top: 6px;
-}
-
-.rail-section--cur {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-}
-
-.rail-cur-name {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 11px;
-  font-weight: 500;
-  letter-spacing: 0;
-  color: var(--accent);
-}
-
-.rail-head-row {
+  border-right: 1px solid var(--border);
   position: relative;
+  z-index: 62;
+  user-select: none;
 }
 
-.rail-btn--courses {
-  padding-right: 8px;
-}
-
-.courses-cnt {
-  margin-left: auto;
-  padding: 0 5px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--text-1) 7%, transparent);
-  color: var(--text-3);
-  font-size: 11px;
-  font-weight: 600;
-  line-height: 17px;
-}
-
-.courses-chev {
-  margin-left: auto;
-  width: 22px;
-  height: 22px;
-  display: inline-flex;
+.rail-top,
+.rail-bottom {
+  display: flex;
+  flex-direction: column;
   align-items: center;
-  justify-content: center;
-  border-radius: 6px;
-  color: var(--text-3);
-  transition: transform var(--dur-fast) var(--ease), background-color var(--dur-fast), color var(--dur-fast);
+  gap: 8px;
 }
 
-.courses-cnt + .courses-chev {
-  margin-left: 2px;
-}
-
-.courses-chev.open {
-  transform: rotate(90deg);
-}
-
-.courses-chev:hover {
-  background: color-mix(in srgb, var(--text-1) 8%, transparent);
-  color: var(--text-1);
-}
-
-.rail-group {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  margin-top: 2px;
-}
-
-.rail-sep {
-  height: 1px;
-  margin: 4px 6px;
-  background: var(--border);
-}
-
-.rail-mod {
-  height: 32px;
-  font-size: var(--fs-sm);
-}
-
-.rail-btn:disabled {
-  opacity: 0.42;
-  cursor: not-allowed;
-}
-
-.rail-btn:disabled:hover {
-  background: transparent;
-  color: var(--text-2);
-}
-
-.rail-foot {
-  flex: 0 0 auto;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  padding-top: 8px;
-  border-top: 1px solid var(--border);
-}
-
-.rail-btn {
+.strip-btn {
   position: relative;
-  width: 100%;
-  height: 36px;
-  flex: 0 0 auto;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 0 11px;
-  border: 0;
-  border-radius: var(--r-btn);
-  background: transparent;
-  color: var(--text-2);
-  font-size: var(--fs-md);
-  white-space: nowrap;
-  cursor: pointer;
-  transition: background-color var(--dur-fast), color var(--dur-fast), box-shadow var(--dur-fast);
-}
-
-.rail.mini .rail-btn {
-  justify-content: center;
+  width: 34px;
+  height: 34px;
+  display: grid;
+  place-items: center;
   padding: 0;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--text-2);
+  cursor: pointer;
+  transition: background-color var(--dur-fast), color var(--dur-fast);
 }
 
-.rail.mini .text {
-  display: none;
-}
-
-.rail-btn:hover {
+.strip-btn:hover {
   background: color-mix(in srgb, var(--text-1) 6%, transparent);
   color: var(--text-1);
 }
 
-.rail-btn.on {
-  background: var(--accent-fill);
-  color: var(--text-inverse);
-  font-weight: 600;
-  box-shadow: var(--shadow-1);
+.strip-btn.on {
+  background: var(--accent-weak);
+  color: var(--accent);
 }
 
-.rail-btn.parent {
-  color: var(--text-1);
+.strip-badge {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border: 1px solid var(--accent-btn-border);
+  border-radius: 999px;
+  background: var(--accent-btn-bg);
+  color: var(--accent-btn-text);
+  font-size: 10px;
   font-weight: 700;
+  line-height: 13px;
+  text-align: center;
+}
+
+.rail-backdrop {
+  position: fixed;
+  top: var(--h-titlebar);
+  right: 0;
+  bottom: 0;
+  left: calc(var(--w-rail) + var(--w-drawer));
+  z-index: 55;
+  background: transparent;
+}
+
+.rail-drawer {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: var(--w-rail);
+  width: var(--w-drawer);
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  background: color-mix(in srgb, var(--bg-elevated) 95%, transparent);
+  backdrop-filter: blur(14px);
+  border-right: 1px solid var(--border);
+  box-shadow: var(--shadow-pop);
+  transform: translateX(-100%);
+  opacity: 0;
+  pointer-events: none;
+  transition: transform var(--dur) var(--ease), opacity 160ms ease;
+}
+
+.rail-drawer.open {
+  transform: translateX(0);
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.drawer-head {
+  flex: 0 0 auto;
+  height: 46px;
+  padding: 0 12px 0 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  border-bottom: 1px solid var(--border);
+}
+
+.drawer-title {
+  font-size: var(--fs-md);
+  font-weight: 700;
+  color: var(--text-1);
+}
+
+.drawer-close {
+  width: 26px;
+  height: 26px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-3);
+  cursor: pointer;
+  transition: background-color var(--dur-fast), color var(--dur-fast);
+}
+
+.drawer-close:hover {
+  background: var(--bg-subtle);
+  color: var(--text-1);
+}
+
+.drawer-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.drawer-empty {
+  margin: 12px 4px;
+  color: var(--text-3);
+  font-size: var(--fs-sm);
+  line-height: 1.6;
 }
 
 .courses {
-  flex: 0 1 auto;
-  min-height: 0;
-  max-height: min(42vh, 300px);
-  overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  margin: 2px 0 6px 16px;
-  padding-left: 9px;
-  border-left: 1px solid var(--border-strong);
+  gap: 4px;
 }
 
 .course-group {
@@ -914,15 +886,6 @@ const running = computed(() => live.runningJobs.length)
   font-weight: 600;
 }
 
-.course.add.drop-target {
-  background: var(--accent-weak);
-  box-shadow: inset 0 0 0 1.5px var(--accent-fill);
-}
-
-.chapter-item.dragging {
-  opacity: 0.36;
-}
-
 .courses.is-dragging .chapter-item {
   cursor: grabbing;
 }
@@ -933,20 +896,35 @@ const running = computed(() => live.runningJobs.length)
 
 .course {
   width: 100%;
-  height: 31px;
+  height: 32px;
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 0 28px 0 7px;
+  padding: 0 28px 0 8px;
   border: 0;
-  border-radius: 7px;
+  border-radius: 8px;
   background: transparent;
-  color: var(--text-2);
+  color: var(--text-1);
   font-size: var(--fs-sm);
+  font-weight: 600;
   text-align: left;
   white-space: nowrap;
   cursor: pointer;
   transition: background-color var(--dur-fast), color var(--dur-fast);
+}
+
+.course:hover,
+.course-row.menu-on .course {
+  background: color-mix(in srgb, var(--text-1) 5%, transparent);
+}
+
+.course.on {
+  background: var(--accent-weak);
+  color: var(--accent);
+}
+
+.course.virtual {
+  color: var(--text-2);
 }
 
 .c-chev {
@@ -966,7 +944,7 @@ const running = computed(() => live.runningJobs.length)
 }
 
 .course.on .c-chev {
-  color: rgba(255, 255, 255, 0.85);
+  color: var(--accent);
 }
 
 .cdot {
@@ -978,112 +956,6 @@ const running = computed(() => live.runningJobs.length)
   flex: 0 0 auto;
 }
 
-.course-chapters {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  margin: 1px 0 3px 12px;
-  padding-left: 7px;
-  border-left: 1px dashed var(--border-strong);
-}
-
-.chapter-item {
-  width: 100%;
-  height: 27px;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 0 7px;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--text-2);
-  font-size: 12px;
-  text-align: left;
-  white-space: nowrap;
-  cursor: pointer;
-  transition: background-color var(--dur-fast), color var(--dur-fast);
-}
-
-.chapter-item:hover {
-  background: color-mix(in srgb, var(--text-1) 6%, transparent);
-  color: var(--text-1);
-}
-
-.chapter-item.on {
-  background: var(--accent-weak);
-  color: var(--accent);
-  font-weight: 600;
-}
-
-.chapter-item.pending {
-  color: var(--text-3);
-}
-
-.ch-ico {
-  flex: 0 0 auto;
-  opacity: 0.78;
-}
-
-.chapter-item.on .ch-ico {
-  opacity: 1;
-}
-
-.ch-name {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.ch-tag {
-  flex: 0 0 auto;
-  padding: 0 4px;
-  border-radius: 4px;
-  background: color-mix(in srgb, var(--text-1) 6%, transparent);
-  color: var(--text-3);
-  font-size: 10px;
-  line-height: 15px;
-}
-
-.ch-warn-dot {
-  flex: 0 0 auto;
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--warn-fill);
-}
-
-.course:hover,
-.course-row.menu-on .course {
-  background: color-mix(in srgb, var(--text-1) 6%, transparent);
-  color: var(--text-1);
-}
-
-.course.on {
-  background: var(--accent-fill);
-  color: var(--text-inverse);
-  font-weight: 600;
-  box-shadow: var(--shadow-1);
-}
-
-.course.on .cdot {
-  background: var(--text-inverse);
-}
-
-.course.on .ccount {
-  background: rgba(0, 0, 0, 0.24);
-  color: var(--text-inverse);
-}
-
-.course.virtual {
-  color: var(--text-2);
-}
-
-.course.virtual.on {
-  color: var(--text-inverse);
-}
-
 .cname {
   flex: 1;
   min-width: 0;
@@ -1093,17 +965,9 @@ const running = computed(() => live.runningJobs.length)
 
 .ccount {
   flex: 0 0 auto;
-  padding: 0 5px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--text-1) 7%, transparent);
-  color: var(--text-3);
   font-size: 11px;
-  font-weight: 600;
-  line-height: 17px;
-}
-
-.course.on .ccount {
-  background: rgba(0, 0, 0, 0.24);
+  font-weight: 500;
+  color: var(--text-3);
 }
 
 .course-row:hover .ccount,
@@ -1114,7 +978,7 @@ const running = computed(() => live.runningJobs.length)
 
 .more {
   position: absolute;
-  top: 3px;
+  top: 4px;
   right: 4px;
   width: 24px;
   height: 24px;
@@ -1130,10 +994,6 @@ const running = computed(() => live.runningJobs.length)
   pointer-events: none;
 }
 
-.course.on + .more {
-  color: rgba(255, 255, 255, 0.85);
-}
-
 .course-row:hover .more,
 .course-row:focus-within .more,
 .course-row.menu-on .more {
@@ -1142,60 +1002,181 @@ const running = computed(() => live.runningJobs.length)
 }
 
 .more:hover {
-  background: var(--border);
+  background: var(--bg-subtle);
   color: var(--text-1);
 }
 
-.course.add {
-  margin-top: 2px;
-  padding-right: 10px;
+.course-chapters {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin: 2px 0 4px 13px;
+  padding-left: 9px;
+  border-left: 1px solid var(--border);
+}
+
+.chapter-item {
+  width: 100%;
+  height: 30px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color var(--dur-fast), color var(--dur-fast);
+}
+
+.chapter-item:hover {
+  background: color-mix(in srgb, var(--text-1) 5%, transparent);
+  color: var(--text-1);
+}
+
+.chapter-item.on {
+  background: var(--accent-weak);
   color: var(--accent);
   font-weight: 600;
 }
 
-.course.add .cname {
-  flex: 0 1 auto;
-}
-
-.course.add:hover {
-  background: var(--accent-weak);
-  color: var(--accent);
-}
-
-.fold {
+.chapter-item.pending {
   color: var(--text-3);
 }
 
-.badge {
-  margin-left: auto;
-  min-width: 20px;
-  height: 18px;
+.chapter-item.dragging {
+  opacity: 0.36;
+}
+
+.ch-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex: 0 0 auto;
+}
+
+.ch-dot.is-ok {
+  background: var(--ok-fill);
+}
+
+.ch-dot.is-warn {
+  background: var(--warn-fill);
+}
+
+.ch-dot.is-pending {
+  background: var(--border-strong);
+}
+
+.ch-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ch-tag {
+  flex: 0 0 auto;
+  color: var(--text-3);
+  font-size: 11px;
+}
+
+.drawer-section {
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.drawer-section-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   padding: 0 6px;
-  border-radius: 999px;
-  background: var(--accent-weak);
-  color: var(--accent);
   font-size: 11px;
   font-weight: 700;
-  line-height: 18px;
-  text-align: center;
+  color: var(--text-3);
 }
 
-.rail-btn.on .badge {
-  background: rgba(0, 0, 0, 0.24);
-  color: var(--text-inverse);
+.drawer-cur-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+  color: var(--accent);
 }
 
-.rail.mini .badge {
-  position: absolute;
-  top: 2px;
-  right: 2px;
-  min-width: 16px;
-  height: 16px;
-  padding: 0 4px;
-  line-height: 16px;
-  font-size: 10px;
-  background: var(--bg-surface);
-  box-shadow: 0 0 0 1px var(--border);
+.drawer-mods {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.drawer-mod {
+  height: 32px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  cursor: pointer;
+  transition: background-color var(--dur-fast), color var(--dur-fast);
+}
+
+.drawer-mod:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--text-1) 5%, transparent);
+  color: var(--text-1);
+}
+
+.drawer-mod.on {
+  background: var(--accent-weak);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.drawer-mod:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.drawer-foot {
+  flex: 0 0 auto;
+  padding: 10px 12px 12px;
+  border-top: 1px solid var(--border);
+}
+
+.course-add-btn {
+  width: 100%;
+  height: 34px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border: 1px dashed var(--border-strong);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color var(--dur-fast), color var(--dur-fast), background-color var(--dur-fast);
+}
+
+.course-add-btn:hover,
+.course-add-btn.drop-target {
+  border-color: var(--accent);
+  background: var(--accent-weak);
+  color: var(--accent);
 }
 </style>
 
@@ -1211,9 +1192,9 @@ const running = computed(() => live.runningJobs.length)
   padding: 6px 11px;
   border-radius: 9px;
   background: var(--bg-surface, #fff);
-  border: 1px solid color-mix(in srgb, var(--accent-fill, #0f766e) 55%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent-fill, #05855e) 55%, transparent);
   box-shadow: 0 10px 28px rgba(15, 23, 42, 0.16);
-  color: var(--text-1, #0f172a);
+  color: var(--text-1, #13201b);
   font-size: 12px;
   font-weight: 500;
   white-space: nowrap;
@@ -1228,8 +1209,8 @@ const running = computed(() => live.runningJobs.length)
 .rail-drag-ghost .ghost-target {
   padding: 1px 7px;
   border-radius: 999px;
-  background: var(--accent-fill, #0f766e);
-  color: #fff;
+  background: var(--accent-btn-bg, #1c2220);
+  color: var(--accent-btn-text, #fff);
   font-size: 11px;
   font-weight: 600;
 }

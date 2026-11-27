@@ -920,7 +920,7 @@ onMounted(() => {
 
 .step.on {
   background: var(--bg-surface);
-  border-color: color-mix(in srgb, var(--accent-fill) 36%, var(--border));
+  border-color: var(--border-strong);
   box-shadow: var(--shadow-1);
 }
 
@@ -939,9 +939,9 @@ onMounted(() => {
 }
 
 .step.on .no {
-  background: var(--accent-fill);
-  border-color: var(--accent-fill);
-  color: #ffffff;
+  background: var(--accent-btn-bg);
+  border-color: var(--accent-btn-border);
+  color: var(--accent-btn-text);
 }
 
 .step.done .no {

@@ -225,8 +225,8 @@ async function confirmDelete(exam: ExamItem) {
 
 .es-item.on {
   background: var(--bg-surface);
-  border-color: color-mix(in srgb, var(--accent) 36%, var(--border));
-  box-shadow: var(--shadow-1), inset 3px 0 0 var(--accent-fill);
+  border-color: var(--border);
+  box-shadow: var(--shadow-1), inset 2.5px 0 0 var(--text-1);
 }
 
 .es-title {
@@ -240,7 +240,7 @@ async function confirmDelete(exam: ExamItem) {
 }
 
 .es-item.on .es-title {
-  color: var(--accent);
+  color: var(--text-1);
   font-weight: 700;
 }
 

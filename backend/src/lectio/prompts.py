@@ -93,6 +93,8 @@ _SPECS: dict[str, tuple[str, frozenset[str]]] = {
     # {knowledge} 是 EXERCISE_KNOWLEDGE_BLOCK 填好后的一段（末尾带换行），这一章没有知识点时为空串
     "PROMPT_EXERCISE_USER": ("exercise_user", frozenset({"blocks", "knowledge", "notes"})),
     "EXERCISE_KNOWLEDGE_BLOCK": ("exercise_knowledge", frozenset({"points"})),
+    "PROMPT_EXERCISE_EXPLANATION_SYSTEM": ("exercise_explanation_system", frozenset()),
+    "PROMPT_EXERCISE_EXPLANATION_USER": ("exercise_explanation_user", frozenset({"questions", "notes"})),
     "PROMPT_EXERCISE_LINK_SYSTEM": ("exercise_link_system", frozenset()),
     "PROMPT_EXERCISE_LINK_USER": ("exercise_link_user", frozenset({"points", "questions"})),
     "PROMPT_KNOWLEDGE_SYSTEM": ("knowledge_system", frozenset()),
@@ -212,6 +214,8 @@ PROMPT_EVAL_JUDGE: str
 PROMPT_EXERCISE_SYSTEM: str
 PROMPT_EXERCISE_USER: str
 EXERCISE_KNOWLEDGE_BLOCK: str
+PROMPT_EXERCISE_EXPLANATION_SYSTEM: str
+PROMPT_EXERCISE_EXPLANATION_USER: str
 PROMPT_EXERCISE_LINK_SYSTEM: str
 PROMPT_EXERCISE_LINK_USER: str
 PROMPT_KNOWLEDGE_SYSTEM: str

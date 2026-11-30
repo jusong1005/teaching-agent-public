@@ -754,9 +754,9 @@ _EXAM_STYLES = (
 
 
 def _p(text: str, style: str = "Normal") -> str:
-    safe = escape(_BAD_XML.sub("", str(text or "")))
-    return (f'<w:p><w:pPr><w:pStyle w:val="{style}"/></w:pPr>'
-            f'<w:r><w:t xml:space="preserve">{safe}</w:t></w:r></w:p>')
+    cleaned = _BAD_XML.sub("", str(text or "")).replace("\r\n", "\n")
+    runs = "<w:br/>".join(f'<w:t xml:space="preserve">{escape(part)}</w:t>' for part in cleaned.split("\n"))
+    return f'<w:p><w:pPr><w:pStyle w:val="{style}"/></w:pPr><w:r>{runs}</w:r></w:p>'
 
 
 def _score_table_xml(groups: Sequence[tuple[str, Sequence[dict[str, Any]]]], total_score: int | float) -> str:

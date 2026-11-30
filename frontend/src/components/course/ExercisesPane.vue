@@ -2984,6 +2984,7 @@ void load()
   font-weight: 600;
   line-height: 1.65;
   letter-spacing: -0.005em;
+  white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
 
@@ -3154,6 +3155,7 @@ void load()
 .exp-body {
   flex: 1;
   min-width: 0;
+  white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
 

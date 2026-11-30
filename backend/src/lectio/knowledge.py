@@ -90,6 +90,31 @@ _SENTENCE_PUNCT = re.compile(r"[，。；：！？,;:!?、（）()]")
 _BULLET_LINE_RE = re.compile(r"^(?:[•·▪●◆■□▸▹►]|[\-\*][ \t]+)")
 _SQUEEZE = re.compile(r"[\s，,。.；;：:、！!？?（）()《》“”\"'‘’\-—·]+")
 _FENCE = re.compile(r"^```[a-zA-Z]*\s*|\s*```$")
+_POINT_PREFIX_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^\s*第\s*[一二三四五六七八九十百零〇两\d]+\s*[章节讲单元篇部分]\s*[、.．:：\-—–·•]?\s*"),
+    re.compile(r"^\s*(?:chapter|section|unit|part|lesson)\s+\d+(?:\.\d+)*\s*[.:：\-—–·]?\s*", re.IGNORECASE),
+    re.compile(r"^\s*\d+(?:\.\d+){1,3}\s*[、.．:：\-—–·•]?\s*"),
+    re.compile(r"^\s*[一二三四五六七八九十百]+[、.．:：]\s*"),
+    re.compile(r"^\s*[（(][一二三四五六七八九十百\d]+[）)]\s*[、.．:：]?\s*"),
+    re.compile(r"^\s*\d+\s*(?:[、．:：]|\.(?!\d))\s*"),
+)
+
+
+def _strip_point_prefix(title: str) -> str:
+    """剥除模型偶发带进知识点名称的章节序号前缀（如 `1.1 `、`一、`、`（1）`）。"""
+    current = title.strip()
+    if not current:
+        return ""
+    for _ in range(2):
+        changed = False
+        for pat in _POINT_PREFIX_PATTERNS:
+            nxt = pat.sub("", current, count=1).strip()
+            if nxt and nxt != current:
+                current = nxt
+                changed = True
+        if not changed:
+            break
+    return current or title
 
 
 def _clean_title(text: Any, limit: int = MAX_TITLE) -> str:
@@ -376,7 +401,7 @@ def _clean_name_list(raw: Any, max_items: int = 6) -> list[str]:
 def _clean_point(p: Any, total: int) -> dict[str, Any] | None:
     if not isinstance(p, dict):
         return None
-    title = _clean_title(p.get("title") or p.get("name") or "")
+    title = _strip_point_prefix(_clean_title(p.get("title") or p.get("name") or ""))
     number = str(p.get("number") or "").strip()[:MAX_NUMBER]
     if not title and not number:
         return None
@@ -699,6 +724,7 @@ def generate(client: LLMClient, model: str, directory: Path, note_pages: Sequenc
                 {"role": "user", "content": user}]
     result: list[dict[str, Any]] | None = None
     problem = ""
+    reply = ""
     for _ in range(2):
         try:
             reply = client.chat(model, messages, temperature=0.2, max_tokens=8000)
@@ -708,7 +734,10 @@ def generate(client: LLMClient, model: str, directory: Path, note_pages: Sequenc
             raise
         except ValueError as e:
             problem = f"模型回复不是合法 JSON（{e}）"
-            messages = messages[:2] + [{"role": "user", "content": "上一次的回复无法解析。仅输出 JSON，不要任何其它文字。"}]
+            messages = messages[:2] + [
+                {"role": "assistant", "content": (reply or "")[:2000] or "（无效输出）"},
+                {"role": "user", "content": "上一次的回复无法解析。仅输出 JSON，不要任何其它文字。"},
+            ]
         except Exception as e:                      # 网络、鉴权等
             raise RuntimeError(str(e)) from e
     if result is None:
@@ -759,6 +788,7 @@ def enrich(client: LLMClient, model: str, directory: Path, note_pages: Sequence[
     ]
     parsed: dict[str, Any] | None = None
     problem = ""
+    reply = ""
     for _ in range(2):
         try:
             reply = client.chat(model, messages, temperature=0.2, max_tokens=8000)
@@ -771,7 +801,10 @@ def enrich(client: LLMClient, model: str, directory: Path, note_pages: Sequence[
             raise
         except ValueError as e:
             problem = f"模型回复不是合法 JSON（{e}）"
-            messages = messages[:2] + [{"role": "user", "content": "上一次回复无法解析。请仅输出合法 JSON 对象，不要附加任何说明。"}]
+            messages = messages[:2] + [
+                {"role": "assistant", "content": (reply or "")[:2000] or "（无效输出）"},
+                {"role": "user", "content": "上一次回复无法解析。请仅输出合法 JSON 对象，不要附加任何说明。"},
+            ]
         except Exception as e:
             raise RuntimeError(str(e)) from e
     if parsed is None:

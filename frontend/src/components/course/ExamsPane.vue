@@ -1078,7 +1078,7 @@ async function saveMeta() {
               </div>
               <div v-if="q.explanation" class="ans-row">
                 <span class="ans-label exp">解析</span>
-                <span>{{ q.explanation }}</span>
+                <span class="ans-pre">{{ q.explanation }}</span>
               </div>
             </div>
           </article>
@@ -1739,6 +1739,7 @@ async function saveMeta() {
   font-size: var(--fs-md);
   font-weight: 500;
   line-height: 1.65;
+  white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
 

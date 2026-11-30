@@ -22,10 +22,16 @@
 """
 from __future__ import annotations
 
+import ast
 import concurrent.futures as futures
+from difflib import SequenceMatcher
 import io
 import json
+import math
+import os
 import re
+import subprocess
+import sys
 import time
 import uuid
 import zipfile
@@ -62,10 +68,86 @@ QUOTA_MAX_WORKERS = 4
 MAX_CONTEXT_CHARS = 24000
 #: 有知识点清单时，每道题最多挂几个知识点
 MAX_LINKED_POINTS = 3
+AVOID_PROMPT_LIMIT = 60
+EXPLANATION_BATCH_SIZE = 12
+SAME_KIND_DUP_RATIO = 0.84
+CROSS_KIND_DUP_RATIO = 0.90
+_DEDUP_MIN_LEN = 10
+_CROSS_KIND_MIN_LEN = 14
 
 _FENCE = re.compile(r"^```[a-zA-Z]*\s*|\s*```$")
 _PAGE_WORDS = re.compile(
     r"第\s*[0-9一二三四五六七八九十百]+\s*页|(?:讲义|课件|幻灯片)\s*[0-9一二三四五六七八九十百]+|本页|上一页|下一页|该页"
+)
+_VISUAL_REF_RE = re.compile(
+    r"如图所示|如下图所示|如上图所示|见下图|见上图|见图|下图|上图|图中所示|根据图示|看图|此图|该图"
+    r"|如表所示|见下表|见上表|见表|下表|上表|如下表|以下表格|上述表格|右侧图|左侧图"
+)
+_SNIPPET_REF_RE = re.compile(
+    r"(?:执行|运行|阅读|分析|观察|根据|按照|给定|已知|对于)\s*(?:如下|以下|下面|上述|上面|这段|该段|某段)?\s*(?:的)?\s*(?:Python\s*)?(?:代码|程序|语句|指令序列|指令|代码段|代码片段|函数代码|算法步骤|伪代码)"
+    r"|(?:如下|以下|下面|上述|上面)\s*(?:的)?\s*(?:Python\s*)?(?:代码段|代码片段|指令序列|程序片段|伪代码)"
+)
+_CONCRETE_SNIPPET_RE = re.compile(
+    r"`[^`]{2,}`"
+    r"|==|!=|<=|>=|\+=|-=|\*=|/=|->|→"
+    r"|[A-Za-z_][A-Za-z0-9_]*\s*=\s*\S"
+    r"|[A-Za-z_][A-Za-z0-9_]*\s*\([^)]*\)"
+    r"|\[[^\]\n]{1,}\]"
+    r"|\{[^\}\n]{1,}\}"
+    r"|\b(?:def|for|while|if|elif|else|return|import|class|try|except|lambda|print|input|range|len|MOV|ADD|SUB|LOAD|STORE|PUSH|POP|JMP|CMP)\b"
+    r"|①.*②"
+)
+_TRIVIAL_EXPLANATION_RE = re.compile(r"^(?:选?\s*[A-Da-d]+|正确|错误|对|错|略|无|如题(?:所述)?)[。.!！]?$")
+_MONOLOGUE_EXPLANATION_RE = re.compile(
+    r"我(?:选择|改|设置|仔细看|决定|重新|可以自由|来重新|将(?:题目|选项|答案))"
+    r"|让我(?:重新|仔细|再)"
+    r"|等等[，,：:。？?!！]"
+    r"|重新计算|重新设计|算了[，,。！!]"
+    r"|题目(?:有误|设计有误|无效)|需要(?:修正|修改)|说明题目"
+    r"|选项中(?:没有|未提供)|选项未提供"
+    r"|为了(?:有错误题|符合已写|符合选项|生成有效)"
+    r"|改题目为|修改选项|保留原题|所以最终题目"
+    r"|设置\s*answer|答案应为|实际上[，,]?正确答案应为"
+    r"|改为\s*[a-dA-D](?:[^a-zA-Z0-9_]|$)"
+    r"|答案\s*[a-dA-D]\s*[。，,；;]?\s*解析[：:]"
+    r"|(?:但|而)材料(?:写|中|给)|材料中(?:例子|写)"
+    r"|为什么[？?]\s*因为|但实际输出是[^。！？?\n]{0,20}[？?]"
+)
+_EXPLANATION_MD_BOLD_RE = re.compile(r"(?<![A-Za-z0-9_])\*\*(?!\s)([^*\n]{1,60}?)(?<!\s)\*\*(?![A-Za-z0-9_])")
+_EXPLANATION_MD_HEADING_RE = re.compile(r"(?m)^[ \t]*#{1,4}[ \t]+")
+_EXPLANATION_MD_FENCE_RE = re.compile(r"(?m)^[ \t]*`{3,}[A-Za-z0-9_-]*[ \t]*\n?")
+_EXPLANATION_INLINE_CODE_RE = re.compile(r"`([^`\n]{1,80})`")
+_CONCLUDE_TRUE_RE = re.compile(
+    r"(?:因此|所以|故|综上)\s*(?:该说法|原说法|原题|本题|说法|表述|判断|结论|输出[^\s，。]{0,12})?(?<!不)(?<!非)(?<!未)正确$"
+)
+_CONCLUDE_FALSE_RE = re.compile(
+    r"(?:因此|所以|故|综上)\s*(?:该说法|原说法|原题|本题|说法|表述|判断|结论|题目)?(?:是|为)?(?<!无)(?<!不)(?<!没有)(?<!非)错误$"
+)
+_CODE_TOKEN_RE = re.compile(
+    r"//|\*\*|==|!=|<=|>=|\+=|-=|\*=|/=|\d+(?:\.\d+)?|[+\-*/%<>=#]|[a-zA-Z_][a-zA-Z0-9_]*"
+)
+_GENERIC_EN_TOKENS = frozenset({"python", "true", "false", "a", "b", "c", "d"})
+_NEGATION_RE = re.compile(r"不包括|不属于|不正确|错误的是|不是|不能|不可以|不会|无需|不符合|不合法|不具有")
+_FORBIDDEN_EVAL_CALLS = frozenset({
+    "input", "open", "eval", "exec", "compile", "__import__", "breakpoint",
+    "help", "dir", "globals", "locals", "vars", "getattr", "setattr", "delattr",
+    "id", "hash", "memoryview",
+})
+_ERROR_QUESTION_RE = re.compile(r"报错|异常|错误类型|语法错误|无法运行|出错|抛出|Error|Exception")
+_OUTPUT_QUESTION_RE = re.compile(r"输出结果|运行结果|打印结果|显示结果|输出(?:为|是)|的值(?:为|是|等于)|计算结果(?:为|是|等于)")
+_TRUE_FALSE_CLAIM_RE = re.compile(
+    r"(?:输出结果|运行结果|打印结果|显示结果|的值|的结果)\s*(?<!不)(?:是|为|等于)\s*([^\s，,。？?\n]+(?:\s+[^\s，,。？?\n]+){0,3}?)\s*[。？?]?$"
+)
+_EXPR_STATEMENT_RE = re.compile(
+    r"表达式\s*`?([A-Za-z0-9_+\-*/%()\[\]{}'\".,:<>=!~&|^\s]{2,80}?)`?\s*的(?:计算结果|结果|值|返回值|输出)"
+)
+_INLINE_ASSIGN_RE = re.compile(
+    r"(?:已知|设|若|当)?(?:整数|浮点数|字符串|列表|变量|元组|字典|集合)?\s*([A-Za-z_][A-Za-z0-9_]*\s*=\s*(?:'[^']*'|\"[^\"]*\"|\[[^\]]*\]|\([^)]*\)|\{[^}]*\}|-?\d+(?:\.\d+)?|True|False|None))"
+)
+_PROSE_OPTION_RE = re.compile(r"[\u4e00-\u9fff]{5,}")
+_MAX_SNIPPET_VERIFY_SECONDS = 0.8
+_TEMPLATE_LITERAL_RE = re.compile(
+    r"`[^`]*`|'[^']*'|\"[^\"]*\"|<[^>]+>|\b-?\d+(?:\.\d+)?\b|[A-Za-z_][A-Za-z0-9_]*\([^)]*\)"
 )
 _EXPLANATION_META_RE = re.compile(
     r"(?:根据|按照|依据|结合|如|由)?"
@@ -93,14 +175,388 @@ _COVER_HINT_RE = re.compile(
 
 
 def clean_explanation(text: Any) -> str:
-    """剥除解析中泄露的「讲义2指出」「第3页提到」「根据讲义」等内部引用字样。"""
-    raw = str(text or "").strip()
+    """剥除解析中泄露的内部讲义/页码引用与 Markdown 标记，并折叠空行以兼容学习通导出。"""
+    raw = str(text or "").replace("\r\n", "\n").strip()
     if not raw:
         return ""
     cleaned = _EXPLANATION_META_RE.sub("", raw)
+    cleaned = _EXPLANATION_MD_FENCE_RE.sub("", cleaned)
+    cleaned = _EXPLANATION_MD_HEADING_RE.sub("", cleaned)
+    cleaned = _EXPLANATION_MD_BOLD_RE.sub(r"\1", cleaned)
+    cleaned = _EXPLANATION_INLINE_CODE_RE.sub(r"\1", cleaned)
     cleaned = re.sub(r"^[，,。；;：:\s]+", "", cleaned)
     cleaned = re.sub(r"([，,；;。！？!?])[，,；;：:]+", r"\1", cleaned)
+    cleaned = re.sub(r"\n[ \t]*\n+", "\n", cleaned)
     return cleaned.strip()
+
+
+def _stem_has_concrete_snippet(stem: str) -> bool:
+    if _CONCRETE_SNIPPET_RE.search(stem):
+        return True
+    lines = [line.strip() for line in stem.splitlines() if line.strip()]
+    if len(lines) >= 2:
+        return True
+    if re.search(r"(?:1|①)\s*[.、:：)].*(?:2|②)\s*[.、:：)]", stem):
+        return True
+    return False
+
+
+def check_stem_self_contained(stem: str) -> str | None:
+    """拦截引用了未附带图表或悬空代码/指令序列的残缺题干。"""
+    text = (stem or "").strip()
+    if not text:
+        return "题干为空"
+    if _VISUAL_REF_RE.search(text):
+        return "题干引用了未附带的图表"
+    if _SNIPPET_REF_RE.search(text) and not _stem_has_concrete_snippet(text):
+        return "题干引用了代码或指令序列但未给出完整内容"
+    return None
+
+
+def check_explanation_clean(
+    explanation: str,
+    *,
+    kind: str = "",
+    answer: Any = None,
+    allow_short_note: bool = False,
+) -> str | None:
+    """拦截泄露模型草稿独白、过度反问或与判断题答案自相矛盾的解析。"""
+    text = (explanation or "").strip()
+    if not text:
+        return None
+    if not allow_short_note and _TRIVIAL_EXPLANATION_RE.match(text):
+        return "答案解析过于简略"
+    if _MONOLOGUE_EXPLANATION_RE.search(text):
+        return "答案解析包含模型草稿或改题自言自语"
+    if len(re.findall(r"[？?]", text)) >= 3:
+        return "答案解析包含过多反问自辩，不像面向学生的正式解析"
+    if kind == "judge" and answer in {"a", "b"}:
+        main_body = re.split(r"\n+\s*(?:易错提醒|常见误区|注意(?:事项)?)[：:]", text, maxsplit=1)[0].strip() or text
+        parts = [seg.strip() for seg in re.split(r"[。！？!?\n]+", main_body) if seg.strip()]
+        tail = parts[-1] if parts else ""
+        if answer == "b" and _CONCLUDE_TRUE_RE.search(tail):
+            return "判断题答案与解析结论自相矛盾"
+        if answer == "a" and _CONCLUDE_FALSE_RE.search(tail):
+            return "判断题答案与解析结论自相矛盾"
+    return None
+
+
+def _is_safe_pure_python(code: str) -> tuple[bool, bool]:
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return False, False
+    if not tree.body:
+        return False, False
+    has_print = False
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            return False, False
+        if isinstance(node, ast.Call):
+            fn = node.func
+            if isinstance(fn, ast.Name):
+                if fn.id in _FORBIDDEN_EVAL_CALLS:
+                    return False, False
+                if fn.id == "print":
+                    has_print = True
+            elif isinstance(fn, ast.Attribute) and fn.attr.startswith("__"):
+                return False, False
+    return True, has_print
+
+
+def _extract_verifiable_python(stem: str) -> str | None:
+    if not stem or _ERROR_QUESTION_RE.search(stem) or "random" in stem.lower():
+        return None
+    if not _OUTPUT_QUESTION_RE.search(stem):
+        return None
+
+    fenced = re.search(r"```(?:python|py)?\s*\n(.*?)```", stem, re.S | re.I)
+    if fenced:
+        candidate = fenced.group(1).strip()
+        safe, has_print = _is_safe_pure_python(candidate)
+        if safe and has_print:
+            return candidate
+
+    lines = [line.rstrip() for line in stem.splitlines()]
+    if len(lines) >= 2:
+        for start in range(1, len(lines)):
+            tail = "\n".join(lines[start:]).strip()
+            if tail:
+                safe, has_print = _is_safe_pure_python(tail)
+                if safe and has_print:
+                    return tail
+            for end in range(len(lines) - 1, start, -1):
+                mid = "\n".join(lines[start:end]).strip()
+                if mid:
+                    safe, has_print = _is_safe_pure_python(mid)
+                    if safe and has_print:
+                        return mid
+
+    expr_m = _EXPR_STATEMENT_RE.search(stem)
+    if expr_m:
+        expr = expr_m.group(1).strip()
+        if expr and not re.search(r"[\u4e00-\u9fff]", expr):
+            prefix = stem[: expr_m.start()]
+            assigns = [m.group(1).strip() for m in _INLINE_ASSIGN_RE.finditer(prefix)]
+            script = "\n".join([*assigns, f"print({expr})"])
+            safe, has_print = _is_safe_pure_python(script)
+            if safe and has_print:
+                return script
+    return None
+
+
+def _run_pure_python(code: str) -> tuple[bool, str]:
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "SYSTEMROOT": os.environ.get("SYSTEMROOT", ""),
+        "PYTHONUTF8": "1",
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONNOUSERSITE": "1",
+    }
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", code],
+            input="",
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=_MAX_SNIPPET_VERIFY_SECONDS,
+            env=env,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return False, ""
+    if proc.returncode != 0:
+        return False, ""
+    return True, proc.stdout.replace("\r\n", "\n").strip()
+
+
+def _strip_outer_quotes(text: str) -> str:
+    s = (text or "").strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in {"'", '"', "`"}:
+        return s[1:-1].strip()
+    return s
+
+
+def _options_test_quotes(options: dict[str, str]) -> bool:
+    """若选项中同时存在同内容的带引号项与不带引号项（如 `'abc'` 与 `abc`），视为专门考查引号输出，禁止剥引号。"""
+    quoted_inner: set[str] = set()
+    unquoted: set[str] = set()
+    for val in options.values():
+        s = (val or "").strip()
+        if len(s) >= 2 and s[0] == s[-1] and s[0] in {"'", '"'}:
+            quoted_inner.add(s[1:-1].strip())
+        else:
+            unquoted.add(s)
+    return bool(quoted_inner & unquoted)
+
+
+def _outputs_equivalent(actual: str, candidate: str, *, preserve_quotes: bool = False) -> bool:
+    a = (actual or "").strip() if preserve_quotes else _strip_outer_quotes(actual)
+    b = (candidate or "").strip() if preserve_quotes else _strip_outer_quotes(candidate)
+    if a == b:
+        return True
+    try:
+        if float(a) == float(b) and ("." in a) == ("." in b):
+            return True
+    except ValueError:
+        pass
+    return False
+
+
+def verify_python_objective_question(
+    stem: str,
+    kind: str,
+    options: dict[str, str],
+    answer: Any,
+) -> str | None:
+    """对含确定性纯 Python 代码/表达式的客观题，在隔离进程中实测运行并核对标准答案。"""
+    if kind not in {"single", "judge", "blank"}:
+        return None
+    code = _extract_verifiable_python(stem)
+    if not code:
+        return None
+    ok, actual = _run_pure_python(code)
+    if not ok or not actual or "\n" in actual:
+        return None
+
+    if kind == "single":
+        marked = str(options.get(str(answer or "").strip().lower(), "")).strip()
+        if not marked or _PROSE_OPTION_RE.search(marked):
+            return None
+        preserve_q = _options_test_quotes(options)
+        if _outputs_equivalent(actual, marked, preserve_quotes=preserve_q):
+            return None
+        if all(not _PROSE_OPTION_RE.search(v) for v in options.values()):
+            return f"代码实际运行结果为 {actual!r}，与标注答案 {marked!r} 不一致"
+        return None
+
+    if kind == "judge":
+        non_empty_lines = [ln.strip() for ln in stem.splitlines() if ln.strip()]
+        probe_lines = [non_empty_lines[-1], non_empty_lines[0]] if len(non_empty_lines) >= 2 else non_empty_lines
+        for line in probe_lines:
+            if re.search(r"不是|不为|不等于|不会输出|不能输出", line):
+                return None
+            m = _TRUE_FALSE_CLAIM_RE.search(line)
+            if not m:
+                continue
+            claimed = m.group(1).strip()
+            if not claimed or _PROSE_OPTION_RE.search(claimed):
+                return None
+            expected_letter = "a" if _outputs_equivalent(actual, claimed) else "b"
+            if str(answer) != expected_letter:
+                return f"代码实际运行结果为 {actual!r}，与判断题标注答案不一致"
+            return None
+        return None
+
+    if kind == "blank" and len(_BLANK_MARKER_RE.findall(stem)) == 1:
+        ans_items = answer if isinstance(answer, list) else [answer]
+        if ans_items and all(not _PROSE_OPTION_RE.search(str(a)) for a in ans_items):
+            if not any(_outputs_equivalent(actual, str(a)) for a in ans_items):
+                return f"代码实际运行结果为 {actual!r}，与填空题标注答案不一致"
+    return None
+
+
+def opening_template_key(stem: str) -> str:
+    """提取多行题干首行引子或代码/表达式求值题的句式骨架，用于拦截机械重复模板。"""
+    lines = [line.strip() for line in (stem or "").splitlines() if line.strip()]
+    if not lines:
+        return ""
+    first = lines[0]
+    if len(lines) < 2 and not (_OUTPUT_QUESTION_RE.search(first) or _SNIPPET_REF_RE.search(first)):
+        return ""
+    skeleton = _TEMPLATE_LITERAL_RE.sub("", first)
+    key = _SQUEEZE.sub("", skeleton).lower()
+    return key if len(key) >= 8 else ""
+
+
+def prune_monotonous_questions(
+    questions: Sequence[dict[str, Any]],
+    *,
+    target_count: int,
+    template_counts: dict[str, int] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """将单批题目拆分为句式多样的保留列表与超出三分之一上限的同模板溢出列表。"""
+    if target_count < 4:
+        return list(questions), []
+    cap = max(2, math.ceil(target_count / 3))
+    counts = dict(template_counts or {})
+    kept: list[dict[str, Any]] = []
+    overflow: list[dict[str, Any]] = []
+    for q in questions:
+        tpl = opening_template_key(str(q.get("question") or ""))
+        if tpl and counts.get(tpl, 0) >= cap:
+            overflow.append(q)
+            continue
+        if tpl:
+            counts[tpl] = counts.get(tpl, 0) + 1
+        kept.append(q)
+    return kept, overflow
+
+
+def _code_signature(stem: str) -> tuple[str, ...]:
+    stripped = _BLANK_MARKER_RE.sub(" ", stem or "")
+    return tuple(
+        tok.lower()
+        for tok in _CODE_TOKEN_RE.findall(stripped)
+        if tok.lower() not in _GENERIC_EN_TOKENS
+    )
+
+
+def _has_negation(stem: str) -> bool:
+    return bool(_NEGATION_RE.search(stem or ""))
+
+
+def _dedup_text(stem: str) -> str:
+    return _SQUEEZE.sub("", _BLANK_MARKER_RE.sub("", stem or "")).lower()
+
+
+def is_near_duplicate_stem(
+    candidate_stem: str,
+    existing_stem: str,
+    *,
+    same_kind: bool = True,
+) -> bool:
+    """检测精确或同题型改写雷同题干，同时保护正反极性对比与不同数值/运算符顺序考题。"""
+    k1 = stem_key(candidate_stem)
+    k2 = stem_key(existing_stem)
+    if not k1 or not k2:
+        return False
+    if k1 == k2:
+        return True
+
+    d1 = _dedup_text(candidate_stem)
+    d2 = _dedup_text(existing_stem)
+    if not d1 or not d2:
+        return False
+    if d1 == d2:
+        return True
+    if not same_kind:
+        return False
+
+    if min(len(d1), len(d2)) < _DEDUP_MIN_LEN:
+        return False
+    if _has_negation(candidate_stem) != _has_negation(existing_stem):
+        return False
+    sig1, sig2 = _code_signature(candidate_stem), _code_signature(existing_stem)
+    if (sig1 or sig2) and sig1 != sig2:
+        return False
+
+    max_len = max(len(d1), len(d2))
+    if min(len(d1), len(d2)) / max_len < SAME_KIND_DUP_RATIO:
+        return False
+    return SequenceMatcher(None, d1, d2).ratio() >= SAME_KIND_DUP_RATIO
+
+
+def _is_duplicate_in_pool(stem: str, kind: str, pool: Sequence[tuple[str, str]]) -> bool:
+    for existing_stem, existing_kind in pool:
+        same_kind = bool(kind and existing_kind and kind == existing_kind) or not existing_kind
+        if is_near_duplicate_stem(stem, existing_stem, same_kind=same_kind):
+            return True
+    return False
+
+
+def _select_avoid_stems(
+    existing: Sequence[dict[str, Any]],
+    *,
+    kind: str,
+    batch_points: Sequence[str] = (),
+    limit: int = AVOID_PROMPT_LIMIT,
+) -> list[str]:
+    """按「同知识点+同题型 → 同知识点 → 同题型 → 其余新题」优先级挑选防重参考题干。"""
+    target_keys = {stem_key(p) for p in batch_points if stem_key(p)}
+    buckets: tuple[list[str], list[str], list[str], list[str]] = ([], [], [], [])
+    for entry in reversed(list(existing)):
+        if not isinstance(entry, dict):
+            continue
+        stem = str(entry.get("question") or entry.get("stem") or "").strip()
+        if not stem:
+            continue
+        e_kind = str(entry.get("type") or entry.get("kind") or "").strip()
+        raw_pts = entry.get("knowledge_points") or entry.get("points") or []
+        e_pts = {stem_key(str(p)) for p in raw_pts if stem_key(str(p))}
+        hit_kp = bool(target_keys and (e_pts & target_keys))
+        hit_kind = bool(kind and e_kind == kind)
+        if hit_kp and hit_kind:
+            buckets[0].append(stem)
+        elif hit_kp:
+            buckets[1].append(stem)
+        elif hit_kind:
+            buckets[2].append(stem)
+        else:
+            buckets[3].append(stem)
+    out: list[str] = []
+    seen_keys: set[str] = set()
+    for bucket in buckets:
+        for stem in bucket:
+            k = stem_key(stem)
+            if not k or k in seen_keys:
+                continue
+            seen_keys.add(k)
+            out.append(stem)
+            if len(out) >= limit:
+                return out
+    return out
 
 
 def _is_cover_or_toc_page(page: Any, loose_pages: set[int] = frozenset()) -> bool:
@@ -184,20 +640,23 @@ def build_context(pages: Sequence[Any], max_chars: int = MAX_CONTEXT_CHARS, *, s
 
 def build_blocks(kind: str, count: int, avoid: Sequence[str] = ()) -> str:
     """提示词里「出什么题」那一段。"""
-    lines = [f"题型：{TYPE_LABELS[kind]}（type 填 \"{kind}\"），共 {count} 道。",
-             "题目要分散在不同的知识点上，不要集中在同一页。",
-             "page_number 填题目依据的那一块讲义的编号（只填数字）。"]
+    lines = [
+        f'题型：{TYPE_LABELS[kind]}（type 填 "{kind}"），共 {count} 道。',
+        "题目要分散在不同的知识点上，不要集中在同一页；以中等难度为主，兼顾基础巩固与综合辨析，避免只出照抄定义的送分题。",
+        "提问方式必须多样化：在概念辨析、误区诊断、易混对比、场景选型、边界特例与推导追踪间均衡轮换，严禁多道题重复同一开头模板；若考查代码、公式或指令推导，必须把完整内容直接写进题干。",
+        "page_number 填题目依据的那一块讲义的编号（只填数字）。",
+    ]
     if kind == "multiple":
         lines.append("多选题的正确选项至少两个，answer 用数组。")
     if kind == "judge":
-        lines.append("判断题的 options 固定为 {\"a\": \"正确\", \"b\": \"错误\"}，正确与错误的题各占一半左右。")
+        lines.append('判断题的 options 固定为 {"a": "正确", "b": "错误"}，正确与错误的题各占一半左右。')
     if kind == "blank":
-        lines.append("填空题的题干用连续下划线 ____ 标出空位（每题 1～3 个空），options 填 {}，answer 用按空位顺序排列的字符串数组。")
+        lines.append("填空题的题干用连续下划线 ____ 标出空位（每题 1～3 个空），options 填 {}，answer 用按空位顺序排列的字符串数组（空位数与数组长度严格一致）。")
     if kind == "short":
         lines.append("简答题的 options 填 {}，answer 写分点清晰的参考答案（含采分要点，不少于 25 字），explanation 写评分标准或考点提示。")
     if avoid:
-        lines.append("下面这些题已经有了，不要出重复或只换说法的题：")
-        lines.extend(f"- {q}" for q in avoid[:40])
+        lines.append("下面这些题已经有了，不要出重复、只改措辞或换题型考同一句话的题：")
+        lines.extend(f"- {q}" for q in avoid[:AVOID_PROMPT_LIMIT])
     return "\n".join(lines)
 
 
@@ -211,6 +670,8 @@ def build_quota_blocks(
     label = TYPE_LABELS[kind]
     lines = [
         f'题型：{label}（type 填 "{kind}"），共 {batch_total} 道。',
+        "以中等难度为主，兼顾基础巩固与综合辨析；提问角度必须在概念辨析、误区诊断、易混对比、场景选型、边界特例与推导追踪间均衡轮换，严禁多道题重复同一开头模板。",
+        "题干必须 100% 自包含：若考查代码、公式或指令推导，必须把完整内容直接写进题干，严禁出现未附内容的图表或上下文引用。",
         "page_number 填题目依据的那一块讲义的编号（只填数字）。",
     ]
     if kind == "multiple":
@@ -218,7 +679,7 @@ def build_quota_blocks(
     if kind == "judge":
         lines.append('判断题的 options 固定为 {"a": "正确", "b": "错误"}，正确与错误的题各占一半左右。')
     if kind == "blank":
-        lines.append("填空题的题干用连续下划线 ____ 标出空位（每题 1～3 个空），options 填 {}，answer 用按空位顺序排列的字符串数组。")
+        lines.append("填空题的题干用连续下划线 ____ 标出空位（每题 1～3 个空），options 填 {}，answer 用按空位顺序排列的字符串数组（空位数与数组长度严格一致）。")
     if kind == "short":
         lines.append("简答题的 options 填 {}，answer 写分点清晰的参考答案（含采分要点，不少于 25 字），explanation 写评分标准或考点提示。")
     lines.append(
@@ -231,8 +692,8 @@ def build_quota_blocks(
         f"本批合计共 {batch_total} 道{label}，各知识点题量必须严格对齐，不得漏出或集中在单一知识点。"
     )
     if avoid:
-        lines.append("下面这些题已经有了，不要出重复或只换说法的题：")
-        lines.extend(f"- {q}" for q in avoid[:40])
+        lines.append("下面这些题已经有了，不要出重复、只改措辞或换题型考同一句话的题：")
+        lines.extend(f"- {q}" for q in avoid[:AVOID_PROMPT_LIMIT])
     return "\n".join(lines)
 
 
@@ -263,7 +724,13 @@ def _letters(raw: Any) -> list[str]:
     return sorted(out)
 
 
-def normalize_question(raw: Any, kind: str, valid_pages: set[int]) -> tuple[dict[str, Any] | None, str]:
+def normalize_question(
+    raw: Any,
+    kind: str,
+    valid_pages: set[int],
+    *,
+    strict_explanation: bool = True,
+) -> tuple[dict[str, Any] | None, str]:
     """一道题 → 规整后的字典。不合格返回 (None, 原因)。"""
     if not isinstance(raw, dict):
         return None, "不是对象"
@@ -272,6 +739,9 @@ def normalize_question(raw: Any, kind: str, valid_pages: set[int]) -> tuple[dict
         return None, "题干为空"
     if _PAGE_WORDS.search(stem):
         return None, "题干提到了页码"
+    stem_issue = check_stem_self_contained(stem)
+    if stem_issue:
+        return None, stem_issue
 
     options_raw = raw.get("options") if isinstance(raw.get("options"), dict) else {}
     options = {str(k).strip().lower()[:1]: str(v).strip() for k, v in options_raw.items() if str(v).strip()}
@@ -291,7 +761,8 @@ def normalize_question(raw: Any, kind: str, valid_pages: set[int]) -> tuple[dict
             return None, "判断题答案看不懂"
         options = dict(_JUDGE_OPTIONS)
     elif kind == "blank":
-        if not _BLANK_MARKER_RE.search(stem):
+        markers = _BLANK_MARKER_RE.findall(stem)
+        if not markers:
             return None, "填空题题干缺少空位"
         answer_raw = raw.get("answer")
         if isinstance(answer_raw, (list, tuple)):
@@ -300,7 +771,10 @@ def normalize_question(raw: Any, kind: str, valid_pages: set[int]) -> tuple[dict
             blanks = [s.strip() for s in re.split(r"[;；\n]+", str(answer_raw or "")) if s.strip()]
         if not blanks:
             return None, "填空题答案为空"
-        answer = blanks[:8]
+        blanks = blanks[:8]
+        if (len(markers) > 1 or len(blanks) > 1) and len(markers) != len(blanks):
+            return None, "填空题空位数与答案数量不一致"
+        answer = blanks
         options = {}
     elif kind == "short":
         answer_raw = raw.get("answer")
@@ -316,7 +790,7 @@ def normalize_question(raw: Any, kind: str, valid_pages: set[int]) -> tuple[dict
         options = {k: options[k] for k in "abcd" if k in options}
         if len(options) != 4:
             return None, "选项不是四个"
-        if len({_SQUEEZE.sub("", v) for v in options.values()}) != 4:
+        if len({re.sub(r"\s+", "", v).rstrip("。；;") for v in options.values()}) != 4:
             return None, "选项有重复"
         letters = _letters(raw.get("answer"))
         if kind == "single":
@@ -338,15 +812,32 @@ def normalize_question(raw: Any, kind: str, valid_pages: set[int]) -> tuple[dict
         points = re.split(r"[、,，;；]", points)
     points = [str(p).strip() for p in (points or []) if str(p).strip()][:6]
 
-    return {
+    explanation = clean_explanation(raw.get("explanation"))
+    exp_issue = check_explanation_clean(
+        explanation,
+        kind=kind,
+        answer=answer,
+        allow_short_note=not strict_explanation,
+    )
+    if exp_issue:
+        return None, exp_issue
+    py_issue = verify_python_objective_question(stem, kind, options, answer)
+    if py_issue:
+        return None, py_issue
+
+    out_item: dict[str, Any] = {
         "type": kind,
         "question": stem,
         "options": options,
         "answer": answer,
-        "explanation": clean_explanation(raw.get("explanation")),
+        "explanation": explanation,
         "knowledge_points": points,
         "page": page,
-    }, ""
+    }
+    norm_diff = _xuexitong_difficulty(raw.get("difficulty"))
+    if norm_diff:
+        out_item["difficulty"] = norm_diff
+    return out_item, ""
 
 
 def parse_questions(text: str, kind: str, valid_pages: set[int]) -> tuple[list[dict[str, Any]], str, list[str]]:
@@ -719,20 +1210,84 @@ def _generate_kind(client: LLMClient, model: str, context: str, kind: str, count
     messages = [{"role": "system", "content": prompts.PROMPT_EXERCISE_SYSTEM},
                 {"role": "user", "content": user}]
     last = ""
+    reply = ""
+    collected: list[dict[str, Any]] = []
+    monotonous_overflow: list[dict[str, Any]] = []
+    seen_pool: list[tuple[str, str]] = [(s, kind) for s in avoid if str(s or "").strip()]
+    template_counts: dict[str, int] = {}
+    all_rejected: list[str] = []
+    summary = ""
+    max_tokens = min(12000, max(4500, count * 650))
+
     for attempt in range(2):
         try:
-            reply = client.chat(model, messages, temperature=0.4, max_tokens=max(4000, count * 600))
-            questions, summary, rejected = parse_questions(reply, kind, valid_pages)
+            reply = client.chat(model, messages, temperature=0.4, max_tokens=max_tokens)
+            questions, kind_summary, rejected = parse_questions(reply, kind, valid_pages)
         except BudgetExceeded:
             raise
         except ValueError as e:
             last = f"{TYPE_LABELS[kind]}：模型回复不是合法 JSON（{e}）"
-            messages = messages[:2] + [{"role": "user", "content": "上一次的回复无法解析。仅输出 JSON，不要任何其它文字。"}]
+            messages = messages[:2] + [
+                {"role": "assistant", "content": (reply or "")[:2000] or "（无效输出）"},
+                {"role": "user", "content": "上一次的回复无法解析。仅输出 JSON，不要任何其它文字。"},
+            ]
             continue
         except Exception as e:                      # 网络、鉴权等
+            if collected:
+                break
             return [], "", f"{TYPE_LABELS[kind]}：{e}"
-        note = f"{TYPE_LABELS[kind]}：有 {len(rejected)} 道不合格已丢弃（{'、'.join(sorted(set(rejected)))}）" if rejected else ""
-        return questions[:count], summary, note
+
+        summary = summary or kind_summary
+        questions, overflow = prune_monotonous_questions(
+            questions,
+            target_count=count,
+            template_counts=template_counts,
+        )
+        if overflow:
+            monotonous_overflow.extend(overflow)
+            rejected.extend(["题干句式雷同（同一提问模板过多）"] * len(overflow))
+        all_rejected.extend(rejected)
+
+        for q in questions:
+            if _is_duplicate_in_pool(q["question"], kind, seen_pool):
+                continue
+            seen_pool.append((q["question"], kind))
+            tpl = opening_template_key(q["question"])
+            if tpl:
+                template_counts[tpl] = template_counts.get(tpl, 0) + 1
+            collected.append(q)
+
+        need = count - len(collected)
+        if need <= 0 or (attempt == 0 and not rejected):
+            break
+        if attempt == 0:
+            reasons = "、".join(sorted(set(rejected)))
+            existing_hint = ""
+            if collected:
+                existing_hint = "\n以下题目已采用，请勿重复：\n" + "\n".join(f"- {q['question']}" for q in collected)
+            messages = messages[:2] + [
+                {"role": "assistant", "content": (reply or "")[:3000] or "{}"},
+                {
+                    "role": "user",
+                    "content": (
+                        f"上一轮有题目未通过质检（原因：{reasons}）。"
+                        f"请补充生成 {need} 道新的{TYPE_LABELS[kind]}，务必改用概念辨析、误区诊断、易混对比、场景应用或边界特例等不同角度，"
+                        f"禁止重复同一开头模板，确保题干自包含且先在 reasoning 验算无误后再输出正式解析。仅输出 JSON。{existing_hint}"
+                    ),
+                },
+            ]
+
+    if len(collected) < count and monotonous_overflow:
+        for q in monotonous_overflow:
+            if len(collected) >= count:
+                break
+            if not _is_duplicate_in_pool(q["question"], kind, seen_pool):
+                seen_pool.append((q["question"], kind))
+                collected.append(q)
+
+    if collected or not last:
+        note = f"{TYPE_LABELS[kind]}：有 {len(all_rejected)} 道不合格已丢弃（{'、'.join(sorted(set(all_rejected)))}）" if all_rejected else ""
+        return collected[:count], summary, note
     return [], "", last
 
 
@@ -740,7 +1295,7 @@ def generate(client: LLMClient, model: str, pages: Sequence[Any], counts: dict[s
              existing: Sequence[dict[str, Any]] = (), knowledge: dict[str, Any] | None = None) -> dict[str, Any]:
     """按各题型题量出题。返回 `{"questions": [...], "summary": str, "notes": [...]}`。
 
-    三个题型并行调用；和 `existing` 以及彼此之间按题干去重。
+    各题型并行调用；和 `existing` 以及彼此之间按精确与近似题干去重。
     `knowledge` 是 `knowledge.load()` 的结果：已经有知识点时把清单交给模型，回来逐题 `check_points`；
     没传或 `source == "auto"` 时和以前一样。
     """
@@ -749,7 +1304,6 @@ def generate(client: LLMClient, model: str, pages: Sequence[Any], counts: dict[s
     usable_pages = filter_content_pages(pages, knowledge)
     context = build_context(usable_pages)
     valid_pages = {int(p.index) for p in usable_pages}
-    avoid = [str(q.get("question") or "") for q in existing]
     wanted = [(k, max(0, min(MAX_PER_TYPE, int(counts.get(k) or 0)))) for k in TYPE_LABELS]
     wanted = [(k, n) for k, n in wanted if n]
     if not context or not wanted:
@@ -757,8 +1311,20 @@ def generate(client: LLMClient, model: str, pages: Sequence[Any], counts: dict[s
 
     results: dict[str, tuple[list[dict[str, Any]], str, str]] = {}
     with futures.ThreadPoolExecutor(max_workers=len(wanted)) as pool:
-        tasks = {pool.submit(_generate_kind, client, model, context, k, n, valid_pages, avoid, block): k
-                 for k, n in wanted}
+        tasks = {
+            pool.submit(
+                _generate_kind,
+                client,
+                model,
+                context,
+                k,
+                n,
+                valid_pages,
+                _select_avoid_stems(existing, kind=k),
+                block,
+            ): k
+            for k, n in wanted
+        }
         for task in futures.as_completed(tasks):
             kind = tasks[task]
             try:
@@ -766,7 +1332,11 @@ def generate(client: LLMClient, model: str, pages: Sequence[Any], counts: dict[s
             except BudgetExceeded as e:
                 results[kind] = ([], "", f"{TYPE_LABELS[kind]}：{e}")
 
-    seen = {stem_key(a) for a in avoid}
+    seen_pool: list[tuple[str, str]] = [
+        (str(q.get("question") or ""), str(q.get("type") or ""))
+        for q in existing
+        if isinstance(q, dict) and str(q.get("question") or "").strip()
+    ]
     out, notes, summary = [], [], ""
     fell_back = 0
     now = time.strftime("%Y-%m-%d %H:%M:%S")
@@ -776,10 +1346,9 @@ def generate(client: LLMClient, model: str, pages: Sequence[Any], counts: dict[s
         if note:
             notes.append(note)
         for q in questions:
-            key = stem_key(q["question"])
-            if key in seen:
+            if not stem_key(q["question"]) or _is_duplicate_in_pool(q["question"], kind, seen_pool):
                 continue
-            seen.add(key)
+            seen_pool.append((q["question"], kind))
             if catalog:
                 q["knowledge_points"], used_pages = check_points(q["knowledge_points"], q["page"], catalog)
                 fell_back += used_pages
@@ -832,24 +1401,89 @@ def _generate_quota_batch(
         {"role": "user", "content": user},
     ]
     last = ""
-    max_tokens = min(8000, max(4000, batch_total * 500))
-    for _ in range(2):
+    reply = ""
+    collected: list[dict[str, Any]] = []
+    batch_overflow: list[dict[str, Any]] = []
+    seen_pool: list[tuple[str, str]] = [(s, kind) for s in avoid if str(s or "").strip()]
+    template_counts: dict[str, int] = {}
+    all_rejected: list[str] = []
+    summary = ""
+    max_tokens = min(12000, max(4500, batch_total * 650))
+
+    for attempt in range(2):
         try:
             reply = client.chat(model, messages, temperature=0.4, max_tokens=max_tokens)
-            questions, summary, rejected = parse_questions(reply, kind, valid_pages)
+            questions, batch_sum, rejected = parse_questions(reply, kind, valid_pages)
         except BudgetExceeded:
             raise
         except ValueError as e:
             last = f"{TYPE_LABELS[kind]}：模型回复不是合法 JSON（{e}）"
-            messages = messages[:2] + [{"role": "user", "content": "上一次的回复无法解析。仅输出 JSON，不要任何其它文字。"}]
+            messages = messages[:2] + [
+                {"role": "assistant", "content": (reply or "")[:2000] or "（无效输出）"},
+                {"role": "user", "content": "上一次的回复无法解析。仅输出 JSON，不要任何其它文字。"},
+            ]
             continue
         except Exception as e:
+            if collected:
+                break
             return [], "", f"{TYPE_LABELS[kind]}：{e}"
-        note = (
-            f"{TYPE_LABELS[kind]}：有 {len(rejected)} 道不合格已丢弃（{'、'.join(sorted(set(rejected)))}）"
-            if rejected else ""
+
+        summary = summary or batch_sum
+        questions, overflow = prune_monotonous_questions(
+            questions,
+            target_count=batch_total,
+            template_counts=template_counts,
         )
-        return questions, summary, note
+        if overflow:
+            batch_overflow.extend(overflow)
+            rejected.extend(["题干句式雷同（同一提问模板过多）"] * len(overflow))
+        all_rejected.extend(rejected)
+
+        for q in questions:
+            if _is_duplicate_in_pool(q["question"], kind, seen_pool):
+                continue
+            seen_pool.append((q["question"], kind))
+            tpl = opening_template_key(q["question"])
+            if tpl:
+                template_counts[tpl] = template_counts.get(tpl, 0) + 1
+            collected.append(q)
+
+        need = batch_total - len(collected)
+        if need <= 0 or (attempt == 0 and not rejected):
+            break
+        if attempt == 0:
+            reasons = "、".join(sorted(set(rejected)))
+            existing_hint = ""
+            if collected:
+                existing_hint = "\n以下题目已采用，请勿重复：\n" + "\n".join(f"- {q['question']}" for q in collected)
+            kp_hint = "、".join(f"「{kp['title']}」" for kp, _ in batch_items)
+            messages = messages[:2] + [
+                {"role": "assistant", "content": (reply or "")[:3000] or "{}"},
+                {
+                    "role": "user",
+                    "content": (
+                        f"上一轮有题目未通过质检（原因：{reasons}）。"
+                        f"请围绕本批目标知识点（{kp_hint}）再补充生成 {need} 道新的{TYPE_LABELS[kind]}，"
+                        f"务必改用概念辨析、误区诊断、易混对比、场景应用或边界特例等不同角度，禁止重复同一开头模板，"
+                        f"确保题干自包含且先在 reasoning 验算无误后再输出正式解析。仅输出 JSON。{existing_hint}"
+                    ),
+                },
+            ]
+
+    if len(collected) < batch_total and batch_overflow:
+        for q in batch_overflow:
+            if len(collected) >= batch_total:
+                break
+            if not _is_duplicate_in_pool(q["question"], kind, seen_pool):
+                seen_pool.append((q["question"], kind))
+                collected.append(q)
+
+    if collected or not last:
+        note = (
+            f"{TYPE_LABELS[kind]}：有 {len(all_rejected)} 道不合格已丢弃（{'、'.join(sorted(set(all_rejected)))}）"
+            if all_rejected else ""
+        )
+        return collected, summary, note
     return [], "", last
 
 
@@ -858,15 +1492,19 @@ def _assign_batch_questions(
     batch_items: Sequence[tuple[dict[str, Any], int]],
     seen: set[str],
     valid_catalog: Sequence[dict[str, Any]],
+    seen_pool: list[tuple[str, str]] | None = None,
 ) -> list[list[dict[str, Any]]]:
     """将模型返回的合格题目去重后匹配归位到本批目标知识点，并按目标题量精确截断。"""
     candidates: list[dict[str, Any]] = []
     local_seen: set[str] = set()
+    local_pool: list[tuple[str, str]] = list(seen_pool or [])
     for q in questions:
         key = stem_key(q["question"])
-        if not key or key in seen or key in local_seen:
+        q_kind = str(q.get("type") or "")
+        if not key or key in seen or key in local_seen or _is_duplicate_in_pool(q["question"], q_kind, local_pool):
             continue
         local_seen.add(key)
+        local_pool.append((q["question"], q_kind))
         candidates.append(dict(q))
 
     buckets: list[list[dict[str, Any]]] = [[] for _ in batch_items]
@@ -954,6 +1592,8 @@ def _assign_batch_questions(
         target_title = kp["title"]
         for q in bucket:
             seen.add(stem_key(q["question"]))
+            if seen_pool is not None:
+                seen_pool.append((q["question"], str(q.get("type") or "")))
             others = [
                 t for t in pick_points(q.get("knowledge_points") or [], valid_catalog, limit=MAX_LINKED_POINTS + 1)
                 if t != target_title
@@ -1075,7 +1715,6 @@ def generate_by_point_quotas(
             notes.append("没有可用的讲义或题量为 0")
         return {"questions": [], "summary": "", "notes": notes}
 
-    avoid = [str(q.get("question") or "") for q in existing if str(q.get("question") or "").strip()]
     batch_results: dict[tuple[str, int], tuple[list[dict[str, Any]], str, str]] = {}
 
     with futures.ThreadPoolExecutor(max_workers=QUOTA_MAX_WORKERS) as pool:
@@ -1090,6 +1729,11 @@ def generate_by_point_quotas(
                 for kp, _ in b_items
             ]
             k_block = knowledge_block(batch_cat)
+            batch_avoid = _select_avoid_stems(
+                existing,
+                kind=kind,
+                batch_points=[kp["title"] for kp, _ in b_items],
+            )
             fut = pool.submit(
                 _generate_quota_batch,
                 client,
@@ -1098,7 +1742,7 @@ def generate_by_point_quotas(
                 kind,
                 b_items,
                 valid_pages,
-                avoid,
+                batch_avoid,
                 k_block,
             )
             future_map[fut] = (kind, b_idx)
@@ -1110,7 +1754,12 @@ def generate_by_point_quotas(
             except BudgetExceeded as e:
                 batch_results[key] = ([], "", f"{TYPE_LABELS[key[0]]}：{e}")
 
-    seen = {stem_key(a) for a in avoid if stem_key(a)}
+    seen = {stem_key(str(q.get("question") or "")) for q in existing if isinstance(q, dict) and stem_key(str(q.get("question") or ""))}
+    seen_pool: list[tuple[str, str]] = [
+        (str(q.get("question") or ""), str(q.get("type") or ""))
+        for q in existing
+        if isinstance(q, dict) and str(q.get("question") or "").strip()
+    ]
     out: list[dict[str, Any]] = []
     summary = ""
     now = time.strftime("%Y-%m-%d %H:%M:%S")
@@ -1121,7 +1770,7 @@ def generate_by_point_quotas(
             summary = summary or batch_summary
             if batch_note:
                 notes.append(batch_note)
-            buckets = _assign_batch_questions(questions, b_items, seen, valid_catalog)
+            buckets = _assign_batch_questions(questions, b_items, seen, valid_catalog, seen_pool=seen_pool)
             for (kp, target_n), bucket in zip(b_items, buckets):
                 for q in bucket:
                     out.append({"id": uuid.uuid4().hex[:10], **q, "reviewed": False, "created_at": now})
@@ -1213,6 +1862,7 @@ def link_knowledge(client: LLMClient, model: str, directory: Path) -> dict[str, 
                 {"role": "user", "content": user}]
     links: dict[int, list[str]] | None = None
     problem = ""
+    reply = ""
     for _ in range(2):
         try:
             reply = client.chat(model, messages, temperature=0.2,
@@ -1223,7 +1873,10 @@ def link_knowledge(client: LLMClient, model: str, directory: Path) -> dict[str, 
             raise
         except ValueError as e:
             problem = f"模型回复不是合法 JSON（{e}）"
-            messages = messages[:2] + [{"role": "user", "content": "上一次的回复无法解析。仅输出 JSON，不要任何其它文字。"}]
+            messages = messages[:2] + [
+                {"role": "assistant", "content": (reply or "")[:2000] or "（无效输出）"},
+                {"role": "user", "content": "上一次的回复无法解析。仅输出 JSON，不要任何其它文字。"},
+            ]
         except Exception as e:                      # 网络、鉴权等
             raise RuntimeError(str(e)) from e
     if links is None:
@@ -1291,11 +1944,19 @@ def apply_edit(question: dict[str, Any], patch: dict[str, Any], valid_pages: set
         "explanation": patch.get("explanation", question.get("explanation")),
         "knowledge_points": patch.get("knowledge_points", question.get("knowledge_points")),
         "page_number": patch.get("page", question.get("page")),
+        "difficulty": patch.get("difficulty", question.get("difficulty")),
     }
-    fixed, reason = normalize_question(merged, str(question.get("type") or "single"), valid_pages)
+    fixed, reason = normalize_question(
+        merged,
+        str(question.get("type") or "single"),
+        valid_pages,
+        strict_explanation=False,
+    )
     if not fixed:
         return reason
     question.update(fixed)
+    if "difficulty" not in fixed and "difficulty" in question:
+        del question["difficulty"]
     if "reviewed" in patch:
         question["reviewed"] = bool(patch["reviewed"])
     return ""
@@ -1689,6 +2350,10 @@ def validate_xuexitong_export(questions: Sequence[dict[str, Any]], *, preserve_o
             continue
         if len(stem) < 4:
             errors.append(f"第 {idx} 题题干过短")
+        else:
+            stem_issue = check_stem_self_contained(stem)
+            if stem_issue:
+                warnings.append(f"第 {idx} 题可能不完整：{stem_issue}")
         if qtype in ("single", "multiple"):
             options = q.get("options") if isinstance(q.get("options"), dict) else {}
             present = [k for k in "abcd" if str(options.get(k) or "").strip()]
@@ -1723,8 +2388,20 @@ def validate_xuexitong_export(questions: Sequence[dict[str, Any]], *, preserve_o
                 errors.append(f"第 {idx} 题简答题参考答案为空")
             elif len(ans) < 20:
                 warnings.append(f"第 {idx} 题简答题参考答案偏短（{len(ans)} 字，建议至少 20 字）")
-        if qtype != "short" and not str(q.get("explanation") or "").strip():
-            warnings.append(f"第 {idx} 题缺少答案解析")
+        if qtype != "short":
+            exp_text = clean_explanation(q.get("explanation"))
+            if not exp_text:
+                warnings.append(f"第 {idx} 题缺少答案解析")
+            else:
+                ans_norm = xuexitong_answer(q).lower() if qtype == "judge" else q.get("answer")
+                exp_issue = check_explanation_clean(exp_text, kind=qtype, answer=ans_norm, allow_short_note=True)
+                if exp_issue:
+                    warnings.append(f"第 {idx} 题解析异常：{exp_issue}")
+            opts_dict = q.get("options") if isinstance(q.get("options"), dict) else {}
+            ans_for_py = xuexitong_answer(q).lower() if qtype == "judge" else q.get("answer")
+            py_issue = verify_python_objective_question(stem, qtype, opts_dict, ans_for_py)
+            if py_issue:
+                warnings.append(f"第 {idx} 题答案疑有误：{py_issue}")
 
     txt = export_xuexitong_txt(ordered, preserve_order=True)
     blocks = [b.strip() for b in txt.split("\n\n") if b.strip()]
@@ -1741,3 +2418,102 @@ def validate_xuexitong_export(questions: Sequence[dict[str, Any]], *, preserve_o
         errors.append("导出文本题号不连续")
 
     return {"ok": not errors, "total": len(ordered), "errors": errors, "warnings": warnings}
+
+
+# ---------------------------------------------------------------- 锁定答案的独立解析重写
+
+def _format_question_for_explanation(no: int, q: dict[str, Any]) -> str:
+    qtype = str(q.get("type") or "").strip()
+    label = TYPE_LABELS.get(qtype, qtype or "试题")
+    lines = [f"【第 {no} 题 · {label}】"]
+    stem = str(q.get("question") or "").strip()
+    lines.append(f"题干：\n{stem}")
+    options = q.get("options")
+    if isinstance(options, dict) and options and qtype in ("single", "multiple", "judge"):
+        opt_lines = [f"{k.upper()}. {options[k]}" for k in "abcd" if str(options.get(k) or "").strip()]
+        if opt_lines:
+            lines.append("选项：\n" + "\n".join(opt_lines))
+    locked_answer = answer_text(q) if qtype in TYPE_LABELS else ""
+    if locked_answer:
+        lines.append(f"已核验标准答案：{locked_answer}")
+    kps = [str(p).strip() for p in (q.get("knowledge_points") or []) if str(p).strip()]
+    if kps:
+        lines.append("关联知识点：" + "、".join(kps[:3]))
+    return "\n".join(lines)
+
+
+def generate_question_explanations(
+    client: LLMClient,
+    model: str,
+    questions: Sequence[dict[str, Any]],
+    *,
+    note_pages: Sequence[Any] = (),
+) -> dict[str, Any]:
+    """为已定稿题目按批生成或重写纯净学生版解析，自动隔离题干与答案冲突的题目。"""
+    if not questions:
+        return {"explanations": {}, "flags": {}, "rejected": []}
+    notes = (
+        build_context(note_pages, max_chars=8000)
+        if note_pages
+        else "（无附加参考讲义，请仅依据题干与已核验标准答案编写）"
+    )
+    explanations: dict[int, str] = {}
+    flags: dict[int, str] = {}
+    rejected: list[str] = []
+
+    for offset in range(0, len(questions), EXPLANATION_BATCH_SIZE):
+        chunk = questions[offset : offset + EXPLANATION_BATCH_SIZE]
+        formatted = "\n\n".join(
+            _format_question_for_explanation(idx, q)
+            for idx, q in enumerate(chunk, start=offset + 1)
+        )
+        user_prompt = prompts.PROMPT_EXERCISE_EXPLANATION_USER.format(questions=formatted, notes=notes)
+        messages = [
+            {"role": "system", "content": prompts.PROMPT_EXERCISE_EXPLANATION_SYSTEM},
+            {"role": "user", "content": user_prompt},
+        ]
+        reply = ""
+        items: list[Any] | None = None
+        for _ in range(2):
+            reply = client.chat(model, messages, temperature=0.2, max_tokens=min(8000, 1200 + 350 * len(chunk)))
+            try:
+                data = _extract_json(reply)
+                cand = data.get("explanations") if isinstance(data, dict) else data
+                if not isinstance(cand, list):
+                    raise ValueError("缺少 explanations 数组")
+                items = cand
+                break
+            except ValueError:
+                messages = messages[:2] + [
+                    {"role": "assistant", "content": (reply or "")[:2000] or "（无效输出）"},
+                    {"role": "user", "content": "上一次回复无法解析。请仅输出包含 explanations 数组的合法 JSON 对象。"},
+                ]
+        if items is None:
+            raise RuntimeError("解析生成结果不是合法 JSON")
+
+        for entry in items:
+            if not isinstance(entry, dict):
+                continue
+            m_no = re.search(r"\d+", str(entry.get("no") or ""))
+            no = int(m_no.group()) if m_no else 0
+            if not (offset + 1 <= no <= offset + len(chunk)):
+                continue
+            flag = str(entry.get("flag") or "ok").strip().lower()
+            if flag == "mismatch":
+                reason = str(entry.get("flag_reason") or "题干与标准答案存在矛盾").strip()[:200]
+                flags[no] = reason
+                continue
+            q = questions[no - 1]
+            qtype = str(q.get("type") or "")
+            ans_norm = xuexitong_answer(q).lower() if qtype == "judge" else q.get("answer")
+            cleaned = clean_explanation(entry.get("explanation"))
+            if not cleaned:
+                rejected.append(f"第 {no} 题解析为空")
+                continue
+            issue = check_explanation_clean(cleaned, kind=qtype, answer=ans_norm)
+            if issue:
+                rejected.append(f"第 {no} 题：{issue}")
+                continue
+            explanations[no] = cleaned[:2000]
+
+    return {"explanations": explanations, "flags": flags, "rejected": rejected}

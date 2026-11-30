@@ -205,6 +205,7 @@ def generate_topics(
     ]
     parsed: list[dict[str, Any]] | None = None
     problem = ""
+    reply = ""
     for _ in range(2):
         try:
             reply = client.chat(model, messages, temperature=0.4, max_tokens=4000)
@@ -221,7 +222,10 @@ def generate_topics(
             raise
         except ValueError as e:
             problem = f"模型回复不是合法 JSON（{e}）"
-            messages = messages[:2] + [{"role": "user", "content": "上一次回复无法解析。请仅输出合法 JSON 对象。"}]
+            messages = messages[:2] + [
+                {"role": "assistant", "content": (reply or "")[:2000] or "（无效输出）"},
+                {"role": "user", "content": "上一次回复无法解析。请仅输出合法 JSON 对象。"},
+            ]
         except Exception as e:
             raise RuntimeError(str(e)) from e
     if parsed is None:
@@ -254,6 +258,7 @@ def generate_guide(
     ]
     parsed: dict[str, Any] | None = None
     problem = ""
+    reply = ""
     for _ in range(2):
         try:
             reply = client.chat(model, messages, temperature=0.3, max_tokens=4000)
@@ -269,7 +274,10 @@ def generate_guide(
             raise
         except ValueError as e:
             problem = f"模型回复不是合法 JSON（{e}）"
-            messages = messages[:2] + [{"role": "user", "content": "上一次回复无法解析。请仅输出合法 JSON 对象。"}]
+            messages = messages[:2] + [
+                {"role": "assistant", "content": (reply or "")[:2000] or "（无效输出）"},
+                {"role": "user", "content": "上一次回复无法解析。请仅输出合法 JSON 对象。"},
+            ]
         except Exception as e:
             raise RuntimeError(str(e)) from e
     if parsed is None:

@@ -78,7 +78,7 @@ from jobs import _load_sources as _job_sources  # noqa: E402
 # ---------------------------------------------------------------- 常量
 
 #: 与 pyproject.toml 的 version 保持一致（桌面壳用它判断要不要提示"后端要重启"）
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 SERVICE = "lectio"
 DEFAULT_PORT = 8765
 STARTED_AT = time.time()

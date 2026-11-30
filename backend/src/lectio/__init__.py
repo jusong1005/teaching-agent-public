@@ -5,7 +5,7 @@ PPT → 讲义与讲稿 → 音频 → 字幕 → 视频，以及出题。各模
 
 from __future__ import annotations
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 __all__ = [
     "__version__",

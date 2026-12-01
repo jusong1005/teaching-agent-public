@@ -153,10 +153,11 @@ cargo test
 
 当前包含 **6 项 Rust 单元测试**，覆盖端口计划隔离（`matches_plan`）、孤儿进程识别与路径规范化等核心逻辑。
 
+- **应用内自动更新（`tauri-plugin-updater`）**：公钥与多源回退端点见 `src-tauri/tauri.conf.json`。本机存在 `~/.tauri/lectio-updater.key`（或设置 `TAURI_SIGNING_PRIVATE_KEY`）时，`build.cmd` 会通过 `sign.py` 自动开启 `.exe.sig` 签名并在 `nsis/` 目录一并生成 `latest.json`（发版时将 `Lectio_<版本>_x64-setup.exe` 与 `latest.json` 一同上传至公开库 Releases 即可）；未配置私钥时自动跳过，不影响普通打包。
+
 ---
 
 ## 后续计划
 
 - **正式代码签名验证**：接入正式代码签名证书后复测 SmartScreen 放行体验；
-- **无 Office 环境全流程验证**：在未安装 Office 的干净 Windows 环境中验证安装、PDF / LibreOffice 渲染与视频合成流程；
-- **应用内自动更新**：接入 Tauri Updater 实现版本检测与增量升级。
+- **无 Office 环境全流程验证**：在未安装 Office 的干净 Windows 环境中验证安装、PDF / LibreOffice 渲染与视频合成流程。

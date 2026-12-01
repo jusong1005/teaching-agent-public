@@ -32,8 +32,10 @@ import { formatSize } from '@/lib/format'
 import { useLiveStore } from '@/stores/live'
 import { useProviderStore } from '@/stores/providers'
 import { useUiStore, type Density, type ThemeMode } from '@/stores/ui'
+import { useUpdaterStore } from '@/stores/updater'
 
 const ui = useUiStore()
+const updater = useUpdaterStore()
 const appVersion = __APP_VERSION__
 const live = useLiveStore()
 
@@ -911,7 +913,31 @@ const editorShortcuts = [
                 <span>本地优先的微课教学智能体工作台</span>
               </div>
               <div class="kv"><span>应用</span><span class="strong">Lectio</span></div>
-              <div class="kv"><span>版本</span><span class="mono">v{{ appVersion }}</span></div>
+              <div class="kv">
+                <span>版本</span>
+                <span class="kv-status">
+                  <span class="mono">v{{ appVersion }}</span>
+                  <template v-if="isDesktop">
+                    <el-button
+                      v-if="updater.hasUpdate"
+                      size="small"
+                      type="primary"
+                      @click="updater.dialogOpen = true"
+                    >
+                      {{ updater.status === 'ready' ? `重启安装 v${updater.version}` : `发现新版本 v${updater.version}` }}
+                    </el-button>
+                    <el-button
+                      v-else
+                      size="small"
+                      :loading="updater.status === 'checking'"
+                      @click="updater.checkUpdate({ silent: false })"
+                    >
+                      检查更新
+                    </el-button>
+                  </template>
+                  <el-button size="small" text @click="updater.openReleasesPage">发布页面</el-button>
+                </span>
+              </div>
               <div class="kv">
                 <span>本机服务</span>
                 <span class="kv-status">

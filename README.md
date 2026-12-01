@@ -14,7 +14,7 @@
 </p>
 
 <p>
-  <code>v0.3.1</code> &nbsp;·&nbsp;
+  <code>v0.3.2</code> &nbsp;·&nbsp;
   <code>Windows 10 / 11 (x64)</code> &nbsp;·&nbsp;
   <code>内置 Python &amp; FFmpeg · 开箱即用</code> &nbsp;·&nbsp;
   <code>本地优先 · DPAPI 密钥加密</code> &nbsp;·&nbsp;
@@ -38,7 +38,7 @@
 
 <img src="frontend/screenshots/slides-pane.png" alt="Lectio 工作台全景" width="100%" />
 
-<sub><em>Lectio v0.3.1 课件与微课工作台实拍：左侧按章节与知识点导航，中间播放带字幕的微课视频，右侧同步对照讲义、讲稿与课件原文</em></sub>
+<sub><em>Lectio v0.3.2 课件与微课工作台实拍：左侧按章节与知识点导航，中间播放带字幕的微课视频，右侧同步对照讲义、讲稿与课件原文</em></sub>
 
 </div>
 
@@ -154,7 +154,7 @@ flowchart LR
     <td width="33.3%" align="center" valign="top">
       <code>STEP 01</code><br />
       <strong>安装并启动</strong><br /><br />
-      <sub>双击 <code>Lectio_0.3.1_x64-setup.exe</code> 安装到非系统盘，免装 Python 与 FFmpeg</sub>
+      <sub>双击 <code>Lectio_0.3.2_x64-setup.exe</code> 安装到非系统盘，免装 Python 与 FFmpeg</sub>
     </td>
     <td width="33.3%" align="center" valign="top">
       <code>STEP 02</code><br />
@@ -171,7 +171,7 @@ flowchart LR
 
 ### 1. 下载并安装软件
 
-1. 获取安装包 `Lectio_0.3.1_x64-setup.exe` 并双击，按简体中文向导安装（当前用户模式，无需管理员权限）。
+1. 获取安装包 `Lectio_0.3.2_x64-setup.exe` 并双击，按简体中文向导安装（当前用户模式，无需管理员权限）。
 2. **推荐安装到非系统盘**（如 `D:\Lectio`）：软件默认将数据目录 `workspace\` 建在安装目录下，选在非系统盘可避免后续微课视频占满 C 盘。
 3. 安装完成后启动 **Lectio**；首次打开需拉起内嵌本机服务，稍等数秒即可进入界面。
 
@@ -442,8 +442,8 @@ workspace/
 <table>
   <tr>
     <td width="33.3%" valign="top">
-      <strong>版本覆盖升级</strong><br /><br />
-      直接运行新版安装包覆盖安装即可。仅更新程序本体，所有课程、课件、微课视频、题库与 API Key 配置完整保留。
+      <strong>自动更新与覆盖升级</strong><br /><br />
+      软件会自动检测新版本，支持顶栏胶囊或「设置 → 关于 → 检查更新」一键后台下载并重启升级，也可直接双击新版安装包覆盖安装；所有课程、课件、微课视频与 API Key 配置完整保留。
     </td>
     <td width="33.3%" valign="top">
       <strong>迁移到另一台电脑</strong><br /><br />
@@ -589,7 +589,10 @@ workspace/
 
 ### 版本记录
 
-- **`v0.3.1`**（当前版本）
+- **`v0.3.2`**（当前版本）
+  - 新增**应用内自动更新**（`tauri-plugin-updater`）：启动后静默探新版本，支持顶栏新版本胶囊与「设置 → 关于 → 检查更新」后台边备课边下载、Ed25519 签名校验、运行中任务防误断提醒及一键重启升级；
+  - 强化 NSIS 覆盖安装与卸载防占用机制：自动关闭主程序、精准终止内嵌 `lectio-backend.exe` 进程树并清理旧版运行库，彻底杜绝文件占用报错。
+- **`v0.3.1`**
   - 全面升级五题型命题、知识点挂标、独立解析重写、知识点抽取、图像转写等 13 个核心提示词；
   - 新增题干自包含检查、去草稿独白与判断题自洽校验、防模板扎堆剪枝重试、近似去重与纯 Python 客观题沙箱验题护栏；
   - 优化多行题干与分段解析在前端页面及导出 Word 试卷中的换行排版，完善面向教师的图文使用指南。
@@ -606,7 +609,7 @@ workspace/
 
 如遇文档未涵盖的问题或有功能建议，欢迎联系项目维护团队或指导老师；反馈时请附上：
 
-1. **软件版本号**（在「设置 → 关于」查看，如 `v0.3.1`）；
+1. **软件版本号**（在「设置 → 关于」查看，如 `v0.3.2`）；
 2. **问题现象与报错截图**；
 3. 若涉及任务失败，请附带 `<数据目录>\.work\jobs\<任务ID>.log` 末尾日志。
 

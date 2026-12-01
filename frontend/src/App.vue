@@ -8,6 +8,7 @@ import { clearSetupSeen, markSetupSeen, setupSeen } from '@/lib/setup'
 import CommandPalette from '@/components/CommandPalette.vue'
 import IconRail from '@/components/IconRail.vue'
 import TitleBar from '@/components/TitleBar.vue'
+import UpdateDialog from '@/components/UpdateDialog.vue'
 import {
   chooseExportDir,
   dataDirBusy,
@@ -19,15 +20,18 @@ import {
   onFilesDropped,
   revealInFolder,
   setTrayTooltip,
+  updatingInstall,
   type ExportEvent,
 } from '@/lib/desktop'
 import { useLiveStore } from '@/stores/live'
 import { useProviderStore } from '@/stores/providers'
 import { useUiStore } from '@/stores/ui'
+import { useUpdaterStore } from '@/stores/updater'
 
 const ui = useUiStore()
 const providers = useProviderStore()
 const live = useLiveStore()
+const updater = useUpdaterStore()
 const router = useRouter()
 const route = useRoute()
 
@@ -128,6 +132,7 @@ async function importDropped(paths: string[]) {
  * - 弹窗的 × 或 Esc：哪儿也不去。
  */
 async function confirmClose(): Promise<boolean> {
+  if (updatingInstall.value) return true
   if (dataDirBusy.value) {
     ElMessage.warning('正在更改数据目录，完成后再关闭')
     return false
@@ -216,6 +221,9 @@ onMounted(async () => {
       failed: (error) => ElMessage.error(`设置导出位置失败：${error instanceof Error ? error.message : String(error)}`),
     }),
   )
+  // 启动 5 秒后后台静默探一次新版本（避开首屏拉起 Python 服务高峰；网络不通完全静默）
+  const updateTimer = window.setTimeout(() => void updater.checkUpdate({ silent: true }), 5000)
+  cleanups.push(() => window.clearTimeout(updateTimer))
 })
 onBeforeUnmount(() => cleanups.forEach((stop) => stop()))
 
@@ -273,6 +281,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
       </div>
     </div>
     <CommandPalette v-model:open="ui.searchOpen" />
+    <UpdateDialog />
     <!-- 桌面壳：拖着课件悬在窗口上时的提示 -->
     <div v-if="dropHover" class="drop-overlay">
       <div class="drop-card">松开即可导入课件（.ppt / .pptx / .pdf、幻灯片图片，或压缩包）</div>

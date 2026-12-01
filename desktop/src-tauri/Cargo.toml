@@ -1,6 +1,6 @@
 [package]
 name = "lectio-desktop"
-version = "0.3.1"
+version = "0.3.2"
 description = "Lectio 桌面壳：窗口、本机服务（Python sidecar）的启停、拖文件导入"
 authors = ["Lectio"]
 license = ""
@@ -31,6 +31,8 @@ tauri-plugin-dialog = "2"
 tauri-plugin-clipboard-manager = "2"
 # 只开一份：再双击图标时把已经打开的窗口提到前面，不会多起一个后端去抢 8765
 tauri-plugin-single-instance = "2"
+# 应用内更新：检查公开库 latest.json、校验 Ed25519 签名并拉起 NSIS 覆盖升级
+tauri-plugin-updater = "2"
 
 # 把自己起的后端挂进 Windows Job Object：壳不管怎么退出（包括崩溃、被结束任务），
 # 系统都会连带结束后端和它起的生成任务（见 src/job.rs）

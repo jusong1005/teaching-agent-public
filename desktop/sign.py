@@ -1,25 +1,28 @@
-"""代码签名（可选）：配了证书就给桌面壳、安装包和本机服务的 exe 签名；没配就什么都不做。
+"""代码签名与自动更新清单（可选）：
+- Windows 代码签名：配了证书就给桌面壳、安装包和本机服务的 exe 签名；没配就跳过。
+- Tauri Updater 签名：检测到 TAURI_SIGNING_PRIVATE_KEY 或 ~/.tauri/lectio-updater.key 时，
+  自动开启 createUpdaterArtifacts 产出 .exe.sig，并在构建后生成标准 latest.json；
+  未配置私钥（例如外部开发者 clone 公开库自行编译）时自动跳过，保证普通打包不报错。
 
-没签名的安装包第一次运行时，Windows SmartScreen 会拦一下（「Windows 已保护你的电脑」），
-老师要点「更多信息 → 仍要运行」。有了代码签名证书以后，设好下面的环境变量（二选一）再跑 build.cmd：
-
+环境变量（Windows Authenticode 代码签名，可选，二选一）：
     LECTIO_SIGN_THUMBPRINT     证书指纹（SHA1）。证书要已经导入「当前用户 → 个人」证书存储
       LECTIO_SIGN_TIMESTAMP_URL  时间戳服务器（RFC 3161），默认 http://timestamp.digicert.com
-    LECTIO_SIGN_COMMAND        自定义签名命令，%1 代表要签名的文件（U 盾、云签名服务用这个）。
-                                       路径里有空格就用双引号括起来，例如：
-                                       signtool sign /fd sha256 /tr http://timestamp.digicert.com /td sha256 /a %1
+    LECTIO_SIGN_COMMAND        自定义签名命令，%1 代表要签名的文件（U 盾、云签名服务用这个）
 
-环境变量请在「系统属性 → 环境变量」或 PowerShell（`$env:名字 = "值"`）里设：
-在 .cmd 文件里写 `set` 的话，`%1` 会被当成批处理参数替换掉。
+环境变量（Tauri 自动更新 Ed25519 签名，可选）：
+    TAURI_SIGNING_PRIVATE_KEY  私钥内容或私钥文件路径（默认自动探测 ~/.tauri/lectio-updater.key）
+    LECTIO_PUBLIC_REPO         公开 Release 仓库，默认 jusong1005/teaching-agent-public
 
-build.cmd 会自动调用这个脚本，一般不用手动跑：
-    py -3.12 sign.py config        写 .build/sign.conf.json（tauri build 叠加这份配置，签桌面壳和安装包）；
-                                   没配签名就删掉它
-    py -3.12 sign.py file <文件>   签一个文件（build_backend.py 用它签本机服务的 exe）
+build.cmd 会自动调用这个脚本：
+    py -3.12 sign.py config                     写 .build/sign.conf.json（按需叠加代码签名与 updater 产物开关）
+    py -3.12 sign.py file <文件>                给单个 exe 签名（build_backend.py 调用）
+    py -3.12 sign.py manifest [--notes <说明>]  构建完成后读取 .exe.sig 生成 latest.json
 """
 
 from __future__ import annotations
 
+import argparse
+from datetime import datetime, timezone
 import json
 import os
 import shlex
@@ -30,6 +33,10 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 CONFIG = HERE / ".build" / "sign.conf.json"
+TAURI_CONF = HERE / "src-tauri" / "tauri.conf.json"
+NSIS_DIR = HERE / "src-tauri" / "target" / "release" / "bundle" / "nsis"
+DEFAULT_UPDATER_KEY = Path.home() / ".tauri" / "lectio-updater.key"
+DEFAULT_PUBLIC_REPO = "jusong1005/teaching-agent-public"
 DEFAULT_TIMESTAMP = "http://timestamp.digicert.com"
 
 
@@ -43,7 +50,7 @@ def _split(command: str) -> list[str]:
 
 
 def settings() -> dict | None:
-    """环境变量里的签名设置（tauri 配置 `bundle.windows` 的写法）；没配返回 None。"""
+    """环境变量里的 Windows 代码签名设置（tauri 配置 `bundle.windows` 的写法）；没配返回 None。"""
     command = _env("LECTIO_SIGN_COMMAND")
     if command:
         parts = _split(command)
@@ -61,17 +68,120 @@ def settings() -> dict | None:
     return None
 
 
-def write_config() -> Path | None:
-    current = settings()
-    if not current:
-        CONFIG.unlink(missing_ok=True)
-        print("未配置代码签名：安装包不签名（配置方法见 sign.py 开头）")
+def updater_key_configured(default_key_path: Path | None = None) -> bool:
+    """本机是否配置了 Tauri 自动更新私钥（环境变量或 ~/.tauri/lectio-updater.key）。"""
+    env_val = _env("TAURI_SIGNING_PRIVATE_KEY")
+    if env_val:
+        candidate = Path(env_val)
+        # 既支持直接填私钥全文，也支持填文件路径
+        if "untrusted comment:" in env_val or len(env_val) > 80 or candidate.is_file():
+            return True
+        return False
+    key_file = default_key_path if default_key_path is not None else DEFAULT_UPDATER_KEY
+    return key_file.is_file()
+
+
+def build_overlay_dict(default_key_path: Path | None = None) -> dict | None:
+    """组装写入 .build/sign.conf.json 的叠加配置；代码签名与自动更新均未配置时返回 None。"""
+    win_sign = settings()
+    has_updater = updater_key_configured(default_key_path)
+    if not win_sign and not has_updater:
         return None
-    CONFIG.parent.mkdir(parents=True, exist_ok=True)
-    CONFIG.write_text(json.dumps({"bundle": {"windows": current}}, ensure_ascii=False, indent=2), encoding="utf-8")
-    how = "自定义签名命令" if "signCommand" in current else f"证书 {current['certificateThumbprint'][:8]}…"
-    print(f"代码签名：{how}（{CONFIG.relative_to(HERE)}）")
-    return CONFIG
+    bundle: dict = {}
+    if win_sign:
+        bundle["windows"] = win_sign
+    if has_updater:
+        bundle["createUpdaterArtifacts"] = True
+    return {"bundle": bundle}
+
+
+def write_config(config_path: Path = CONFIG, default_key_path: Path | None = None) -> Path | None:
+    overlay = build_overlay_dict(default_key_path)
+    if not overlay:
+        config_path.unlink(missing_ok=True)
+        print("未配置代码签名与自动更新私钥：构建普通安装包（配置方法见 sign.py 开头）")
+        return None
+
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    config_path.write_text(json.dumps(overlay, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    bundle = overlay["bundle"]
+    parts: list[str] = []
+    if "windows" in bundle:
+        win = bundle["windows"]
+        parts.append("自定义代码签名" if "signCommand" in win else f"证书签名 {win['certificateThumbprint'][:8]}…")
+    else:
+        parts.append("未配 Windows 代码签名")
+    if bundle.get("createUpdaterArtifacts"):
+        parts.append("已开启自动更新签名（.sig）")
+    print(f"构建叠加配置：{' · '.join(parts)}（{config_path.name}）")
+    return config_path
+
+
+def build_latest_manifest(
+    *,
+    version: str,
+    signature: str,
+    exe_name: str,
+    repo: str = DEFAULT_PUBLIC_REPO,
+    notes: str = "",
+    pub_date: str | None = None,
+) -> dict:
+    """生成符合 Tauri v2 Updater 规范的 latest.json 字典。"""
+    ver = version.lstrip("v").strip()
+    stamp = pub_date or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    clean_notes = notes.strip() or f"Lectio v{ver} 版本更新，详见 GitHub Releases 发布说明。"
+    url = f"https://github.com/{repo.strip('/')}/releases/download/v{ver}/{exe_name}"
+    return {
+        "version": ver,
+        "notes": clean_notes,
+        "pub_date": stamp,
+        "platforms": {
+            "windows-x86_64": {
+                "signature": signature.strip(),
+                "url": url,
+            }
+        },
+    }
+
+
+def write_manifest(
+    *,
+    tauri_conf_path: Path = TAURI_CONF,
+    nsis_dir: Path = NSIS_DIR,
+    notes: str = "",
+    out_path: Path | None = None,
+) -> Path | None:
+    """读取构建生成的 .exe.sig，在 nsis 目录写出 latest.json；无 .sig 时优雅跳过。"""
+    conf = json.loads(tauri_conf_path.read_text(encoding="utf-8"))
+    product = conf.get("productName", "Lectio")
+    version = str(conf.get("version", "")).strip()
+    if not version:
+        raise SystemExit(f"{tauri_conf_path} 缺少 version 字段")
+
+    exe_name = f"{product}_{version}_x64-setup.exe"
+    sig_path = nsis_dir / f"{exe_name}.sig"
+    if not sig_path.is_file():
+        print(f"未找到 {sig_path.name}，跳过 latest.json 生成")
+        return None
+
+    sig_text = sig_path.read_text(encoding="utf-8").strip()
+    if not sig_text:
+        raise SystemExit(f"签名文件为空：{sig_path}")
+
+    repo = _env("LECTIO_PUBLIC_REPO") or DEFAULT_PUBLIC_REPO
+    manifest = build_latest_manifest(
+        version=version,
+        signature=sig_text,
+        exe_name=exe_name,
+        repo=repo,
+        notes=notes,
+    )
+    target = out_path or (nsis_dir / "latest.json")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(f"已生成自动更新清单：{target}")
+    return target
 
 
 def find_signtool() -> str | None:
@@ -129,6 +239,18 @@ def main(argv: list[str]) -> int:
     if argv[:1] == ["file"] and len(argv) == 2:
         if not sign_file(Path(argv[1])):
             print("未配置代码签名，跳过")
+        return 0
+    if argv[:1] == ["manifest"]:
+        parser = argparse.ArgumentParser(prog="sign.py manifest")
+        parser.add_argument("--notes", default="", help="写入 latest.json 的更新说明文本")
+        parser.add_argument("--notes-file", default="", help="从文件读取更新说明文本")
+        parser.add_argument("--out", default="", help="输出 latest.json 路径（默认在 nsis/ 目录下）")
+        args = parser.parse_args(argv[1:])
+        notes = args.notes
+        if args.notes_file:
+            notes = Path(args.notes_file).read_text(encoding="utf-8")
+        out = Path(args.out) if args.out else None
+        write_manifest(notes=notes, out_path=out)
         return 0
     print(__doc__)
     return 2

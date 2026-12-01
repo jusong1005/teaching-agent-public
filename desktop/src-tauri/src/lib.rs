@@ -277,6 +277,22 @@ fn kill_tree(child: &mut Child) {
     let _ = child.wait();
 }
 
+/// 应用内安装更新前先停掉自己起的本机服务并等端口与文件句柄释放，防止 NSIS 覆写 backend/ 时遇到文件占用。
+#[tauri::command]
+fn prepare_for_update(state: tauri::State<'_, Backend>) {
+    if let Ok(mut slot) = state.child.lock()
+        && let Some(mut child) = slot.take()
+    {
+        log::info!("准备安装更新，先关闭本机服务（pid {}）", child.id());
+        kill_tree(&mut child);
+    }
+    if let Ok(plan_slot) = state.plan.lock()
+        && let Some((_, port)) = plan_slot.as_ref()
+    {
+        wait_port_free(*port, Duration::from_secs(5));
+    }
+}
+
 fn norm_path(p: &Path) -> String {
     let resolved = p.canonicalize().map(plain).unwrap_or_else(|_| p.to_path_buf());
     let s = resolved.to_string_lossy().replace('/', "\\");
@@ -442,12 +458,14 @@ pub fn run() {
         // 设置页「导出位置 → 更改…」用的文件夹选择框
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
             exports::get_export_dir,
             exports::set_export_dir,
             datadir::data_dir_info,
             datadir::inspect_data_dir,
             datadir::change_data_dir,
+            prepare_for_update,
         ])
         .plugin(
             tauri_plugin_log::Builder::default()

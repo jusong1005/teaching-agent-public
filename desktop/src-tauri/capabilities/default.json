@@ -15,9 +15,13 @@
     "opener:allow-reveal-item-in-dir",
     {
       "identifier": "opener:allow-open-url",
-      "allow": [{ "url": "https://zh-cn.libreoffice.org/*" }]
+      "allow": [
+        { "url": "https://zh-cn.libreoffice.org/*" },
+        { "url": "https://github.com/jusong1005/teaching-agent-public/*" }
+      ]
     },
     "dialog:allow-open",
-    "clipboard-manager:allow-write-text"
+    "clipboard-manager:allow-write-text",
+    "updater:default"
   ]
 }

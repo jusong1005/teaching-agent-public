@@ -7,9 +7,11 @@ import AppIcon from '@/components/AppIcon.vue'
 import { closeWindow, isDesktop, minimizeWindow, toggleMaximizeWindow, watchMaximized } from '@/lib/desktop'
 import { useLiveStore } from '@/stores/live'
 import { useUiStore, type ThemeMode } from '@/stores/ui'
+import { useUpdaterStore } from '@/stores/updater'
 
 const ui = useUiStore()
 const live = useLiveStore()
+const updater = useUpdaterStore()
 const route = useRoute()
 const router = useRouter()
 
@@ -129,6 +131,21 @@ const where = computed(() => {
     </el-dropdown>
     <button v-else class="chip" :class="live.online ? 'chip--ok' : 'chip--outline'" @click="router.push('/courses')">
       {{ live.sourceLabel }}
+    </button>
+
+    <button
+      v-if="updater.showBadge"
+      type="button"
+      class="chip chip--ok update-chip"
+      :title="`发现新版本 v${updater.version}，点击查看更新详情`"
+      @click="updater.dialogOpen = true"
+    >
+      <AppIcon v-if="updater.status === 'downloading'" name="loader" :size="12" class="spin" />
+      <AppIcon v-else-if="updater.status === 'ready'" name="rocket" :size="12" />
+      <AppIcon v-else name="download" :size="12" />
+      <span v-if="updater.status === 'downloading'">更新 {{ updater.percent }}%</span>
+      <span v-else-if="updater.status === 'ready'">重启更新 v{{ updater.version }}</span>
+      <span v-else>新版本 v{{ updater.version }}</span>
     </button>
 
     <button class="tb-btn" :title="`主题：${themeLabel}`" @click="cycleTheme">

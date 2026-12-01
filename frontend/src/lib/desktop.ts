@@ -298,3 +298,81 @@ export async function onExport(handlers: {
   ])
   return () => stops.forEach((stop) => stop())
 }
+
+/* -------------------------------------------------------------- 应用内自动更新 */
+
+/** 公开库 Releases 页面（应用内下载缓慢或浏览器模式下手动获取安装包兜底） */
+export const RELEASES_URL = 'https://github.com/jusong1005/teaching-agent-public/releases/latest'
+
+/** 正在执行重启安装更新：窗口关闭守卫（App.vue）据此直接放行，避免拦住安装器退出壳进程 */
+export const updatingInstall = { value: false }
+
+export interface UpdateProgress {
+  phase: 'started' | 'progress' | 'finished'
+  downloadedBytes: number
+  totalBytes: number | null
+}
+
+export interface AppUpdateHandle {
+  currentVersion: string
+  version: string
+  date?: string
+  body?: string
+  download: (onProgress?: (p: UpdateProgress) => void) => Promise<void>
+  install: () => Promise<void>
+  close: () => Promise<void>
+}
+
+/**
+ * 检查是否有新版本可用；无更新或非桌面环境返回 null。
+ * 拆分为 download() 与 install() 两阶段：下载期间无需关闭本机 Python 服务，不打断备课。
+ */
+export async function checkAppUpdate(timeoutMs = 12000): Promise<AppUpdateHandle | null> {
+  if (!isDesktop) return null
+  const { check } = await import('@tauri-apps/plugin-updater')
+  const update = await check({ timeout: timeoutMs })
+  if (!update) return null
+
+  let downloaded = 0
+  let total: number | null = null
+
+  return {
+    currentVersion: update.currentVersion,
+    version: update.version,
+    date: update.date,
+    body: update.body,
+    async download(onProgress) {
+      downloaded = 0
+      total = null
+      await update.download((event) => {
+        if (event.event === 'Started') {
+          total = event.data.contentLength ?? null
+          onProgress?.({ phase: 'started', downloadedBytes: 0, totalBytes: total })
+        } else if (event.event === 'Progress') {
+          downloaded += event.data.chunkLength
+          onProgress?.({ phase: 'progress', downloadedBytes: downloaded, totalBytes: total })
+        } else if (event.event === 'Finished') {
+          onProgress?.({ phase: 'finished', downloadedBytes: downloaded, totalBytes: total })
+        }
+      })
+    },
+    async install() {
+      const { invoke } = await import('@tauri-apps/api/core')
+      updatingInstall.value = true
+      try {
+        await invoke('prepare_for_update')
+        await update.install()
+      } catch (error) {
+        updatingInstall.value = false
+        throw error
+      }
+    },
+    async close() {
+      try {
+        await update.close()
+      } catch {
+        /* 已释放时忽略 */
+      }
+    },
+  }
+}

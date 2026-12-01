@@ -26,7 +26,15 @@ if not exist "..\frontend\node_modules\.bin\vite.cmd" (
   popd
 )
 
-rem 代码签名（可选）：配了 LECTIO_SIGN_THUMBPRINT 或 LECTIO_SIGN_COMMAND 才签，见 sign.py
+rem 自动更新签名私钥（可选）：本机存在 ~/.tauri/lectio-updater.key 时自动注入给 tauri build
+if not defined TAURI_SIGNING_PRIVATE_KEY (
+  if exist "%USERPROFILE%\.tauri\lectio-updater.key" (
+    set "TAURI_SIGNING_PRIVATE_KEY=%USERPROFILE%\.tauri\lectio-updater.key"
+    if not defined TAURI_SIGNING_PRIVATE_KEY_PASSWORD set "TAURI_SIGNING_PRIVATE_KEY_PASSWORD="
+  )
+)
+
+rem 代码签名与自动更新叠加配置（可选）：见 sign.py
 %PY% sign.py config || (pause & exit /b 1)
 
 echo [1/2] 打包本机服务（%PY%）...
@@ -37,6 +45,9 @@ if exist ".build\sign.conf.json" (
 ) else (
   call npm run build || (pause & exit /b 1)
 )
+
+rem 若生成了 .exe.sig，顺带在 nsis 目录写出 latest.json 供公开库 Release 上传
+%PY% sign.py manifest || (pause & exit /b 1)
 
 echo.
 echo 安装包在 %~dp0src-tauri\target\release\bundle\nsis\

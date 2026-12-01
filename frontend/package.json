@@ -1,7 +1,7 @@
 {
   "name": "lectio-frontend",
   "private": true,
-  "version": "0.3.1",
+  "version": "0.3.2",
   "type": "module",
   "description": "Lectio · 前端（Vue 3 + Vite + TS + Pinia + Element Plus）",
   "scripts": {
@@ -25,6 +25,7 @@
     "@tauri-apps/plugin-clipboard-manager": "^2.5.0",
     "@tauri-apps/plugin-dialog": "^2.8.4",
     "@tauri-apps/plugin-opener": "^2.7.3",
+    "@tauri-apps/plugin-updater": "^2.14.1",
     "element-plus": "^2.14.8",
     "lucide-vue-next": "^1.0.0",
     "pinia": "^4.1.0",

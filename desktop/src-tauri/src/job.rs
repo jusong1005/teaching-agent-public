@@ -83,11 +83,19 @@ mod imp {
 
 #[cfg(not(windows))]
 mod imp {
+    use std::process::{Command, Stdio};
+
     pub fn adopt(_child: &std::process::Child) -> bool {
         false
     }
-    pub fn alive(_pid: u32) -> bool {
-        true
+    pub fn alive(pid: u32) -> bool {
+        Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
     }
 }
 

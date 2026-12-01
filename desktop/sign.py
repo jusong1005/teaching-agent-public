@@ -72,11 +72,12 @@ def updater_key_configured(default_key_path: Path | None = None) -> bool:
     """本机是否配置了 Tauri 自动更新私钥（环境变量或 ~/.tauri/lectio-updater.key）。"""
     env_val = _env("TAURI_SIGNING_PRIVATE_KEY")
     if env_val:
-        candidate = Path(env_val)
-        # 既支持直接填私钥全文，也支持填文件路径
-        if "untrusted comment:" in env_val or len(env_val) > 80 or candidate.is_file():
+        if "untrusted comment:" in env_val or len(env_val) > 80:
             return True
-        return False
+        try:
+            return Path(env_val).is_file()
+        except OSError:
+            return False
     key_file = default_key_path if default_key_path is not None else DEFAULT_UPDATER_KEY
     return key_file.is_file()
 

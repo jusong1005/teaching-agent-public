@@ -37,7 +37,7 @@
 #     pip install -e ".[all]"        # 全装（含 Flask）
 #     pip install -e ".[server]"     # 只要本机 API 的依赖
 
-pywin32>=306
+pywin32>=306 ; sys_platform == 'win32'
 pypdfium2>=4.30
 python-pptx>=1.0.2
 Pillow>=10.0.0

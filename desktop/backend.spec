@@ -12,6 +12,7 @@
 #                                  发音表在 assets/，ffmpeg 在 imageio_ffmpeg/binaries/
 
 from pathlib import Path
+import sys
 
 from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
@@ -38,12 +39,23 @@ datas += collect_data_files("certifi")
 hiddenimports = [
     # 流水线的模块有的是函数里按需导入的，整包收进来最稳
     *collect_submodules("lectio"),
-    # PowerPoint / WPS 渲染走 COM
-    "win32com.client",
-    "pythoncom",
-    "pywintypes",
-    "win32timezone",
 ]
+if sys.platform == "win32":
+    # PowerPoint / WPS 渲染走 Windows COM
+    hiddenimports += [
+        "win32com.client",
+        "pythoncom",
+        "pywintypes",
+        "win32timezone",
+    ]
+
+_ICON = (
+    str(CODE / "desktop" / "src-tauri" / "icons" / "icon.icns")
+    if sys.platform == "darwin"
+    else str(CODE / "desktop" / "src-tauri" / "icons" / "icon.ico")
+    if sys.platform == "win32"
+    else None
+)
 
 a = Analysis(
     [str(BACKEND / "sidecar.py")],
@@ -65,7 +77,7 @@ exe = EXE(
     [("X utf8=1", None, "OPTION")],
     exclude_binaries=True,
     name=NAME,
-    icon=str(CODE / "desktop" / "src-tauri" / "icons" / "icon.ico"),
+    icon=_ICON,
     # 控制台程序：壳起它时用 CREATE_NO_WINDOW，不会弹窗；日志照常写进壳给的文件。
     # 出问题时也能直接在终端里跑 `lectio-backend.exe serve` 看输出
     console=True,

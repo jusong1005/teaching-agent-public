@@ -47,8 +47,11 @@ const SERVICE: &str = "lectio";
 /// 等后端起来的上限。源码运行冷启动一般 2~5 秒；安装版刚装好第一次启动时，
 /// 杀毒软件会把 `_internal` 里上千个文件扫一遍，要慢得多，所以给足余量
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
-/// 安装包里的本机服务：资源目录下的 `backend/lectio-backend.exe`（tauri.release.conf.json 把它装在这里）
+/// 安装包里的本机服务：资源目录下的 `backend/lectio-backend(.exe)`（tauri.release.conf.json 把它装在这里）
+#[cfg(windows)]
 const BUNDLED_BACKEND: [&str; 2] = ["backend", "lectio-backend.exe"];
+#[cfg(not(windows))]
+const BUNDLED_BACKEND: [&str; 2] = ["backend", "lectio-backend"];
 /// 安装版的数据目录名（在安装目录下）
 const WORKSPACE: &str = "workspace";
 /// 主窗口的标签：单实例回调里按它找窗口
@@ -175,9 +178,12 @@ fn data_root(app: &AppHandle) -> PathBuf {
         }
         log::warn!("设置里的数据目录不可用：{}，改用默认位置", dir.display());
     }
-    let beside_exe = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|d| d.join(WORKSPACE)));
-    if let Some(dir) = beside_exe.filter(|d| writable(d)) {
-        return dir;
+    #[cfg(not(target_os = "macos"))]
+    {
+        let beside_exe = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|d| d.join(WORKSPACE)));
+        if let Some(dir) = beside_exe.filter(|d| writable(d)) {
+            return dir;
+        }
     }
     let fallback = app
         .path()
@@ -191,8 +197,23 @@ fn data_root(app: &AppHandle) -> PathBuf {
 /// 安装包里有打包好的后端就用它，否则按开发时的方式用 python 起源码
 fn launch_plan(app: &AppHandle) -> Launch {
     if let Ok(dir) = app.path().resource_dir() {
-        let exe = BUNDLED_BACKEND.iter().fold(plain(dir), |path, part| path.join(part));
+        let res_dir = plain(dir);
+        let exe = BUNDLED_BACKEND.iter().fold(res_dir.clone(), |path, part| path.join(part));
         if exe.is_file() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755));
+                let ff_dir = res_dir.join("backend").join("_internal").join("imageio_ffmpeg").join("binaries");
+                if let Ok(entries) = std::fs::read_dir(ff_dir) {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        if p.is_file() {
+                            let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755));
+                        }
+                    }
+                }
+            }
             return Launch::Bundled { exe, root: data_root(app) };
         }
     }
@@ -268,7 +289,14 @@ fn kill_pid(pid: u32) {
             .status();
     }
     #[cfg(not(windows))]
-    let _ = pid;
+    {
+        let s = pid.to_string();
+        let _ = Command::new("pkill").args(["-TERM", "-P", &s]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        let _ = Command::new("kill").args(["-TERM", &s]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        thread::sleep(Duration::from_millis(200));
+        let _ = Command::new("pkill").args(["-KILL", "-P", &s]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        let _ = Command::new("kill").args(["-KILL", &s]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    }
 }
 
 fn kill_tree(child: &mut Child) {

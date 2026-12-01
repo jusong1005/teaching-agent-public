@@ -63,7 +63,9 @@ def ensure_venv(python_tag: str) -> Path:
 
 def install(py: Path) -> None:
     if LOCK.exists():
-        run([py, "-m", "pip", "install", "--disable-pip-version-check", "-r", LOCK])
+        # 非 Windows 下额外附带 PYINSTALLER，确保自动补齐 macOS 所需的 macholib 等平台子依赖
+        extra = [] if os.name == "nt" else [PYINSTALLER]
+        run([py, "-m", "pip", "install", "--disable-pip-version-check", "-r", LOCK, *extra])
         return
     run([py, "-m", "pip", "install", "--disable-pip-version-check", "-r", REQUIREMENTS, PYINSTALLER])
     frozen = run([py, "-m", "pip", "freeze", "--disable-pip-version-check"],
@@ -116,15 +118,21 @@ def main() -> int:
          "--distpath", DIST, "--workpath", WORK, HERE / "backend.spec"])
 
     out = DIST / NAME
-    exe = out / f"{NAME}.exe"
+    exe = out / (f"{NAME}.exe" if os.name == "nt" else NAME)
     if not exe.exists():
         raise SystemExit(f"没有生成 {exe}")
+    if os.name != "nt":
+        exe.chmod(0o755)
+        for ff in out.rglob("ffmpeg*"):
+            if ff.is_file():
+                ff.chmod(0o755)
     smoke_test(exe)
-    # 配了代码签名就把本机服务的 exe 也签上（tauri 只签桌面壳和安装包，不管资源里的 exe）
-    import sign
+    # Windows 下配了代码签名就把本机服务的 exe 也签上（tauri 只签桌面壳和安装包，不管资源里的 exe）
+    if os.name == "nt":
+        import sign
 
-    if sign.sign_file(exe):
-        smoke_test(exe)
+        if sign.sign_file(exe):
+            smoke_test(exe)
     print(f"本机服务：{out}（{dir_size_mb(out):.0f} MB，Python {tag}）")
     return 0
 

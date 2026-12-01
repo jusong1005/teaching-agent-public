@@ -16,7 +16,7 @@ dependencies = []
 
 [project.optional-dependencies]
 # 处理老式二进制 .ppt（PowerPoint COM）—— 不装就只能处理 .pptx
-office = ["pywin32>=306"]
+office = ["pywin32>=306 ; sys_platform == 'win32'"]
 # 没装 Office 时走 LibreOffice：soffice 转 PDF，pypdfium2 逐页出 PNG（还要 Pillow 存图）。
 # LibreOffice 本体要另装：winget install TheDocumentFoundation.LibreOffice
 libreoffice = ["pypdfium2>=4.30", "Pillow>=10.0.0"]
@@ -29,7 +29,7 @@ tts = ["edge-tts>=7.0.0", "mutagen>=1.47"]
 # 音频 + 图片 → 视频：ffmpeg（imageio-ffmpeg 自带静态二进制，免管理员权限）
 video = ["imageio-ffmpeg>=0.5.1"]
 # 全都装
-all = ["pywin32>=306", "python-pptx>=1.0.2", "Pillow>=10.0.0", "pypdfium2>=4.30",
+all = ["pywin32>=306 ; sys_platform == 'win32'", "python-pptx>=1.0.2", "Pillow>=10.0.0", "pypdfium2>=4.30",
        "edge-tts>=7.0.0", "mutagen>=1.47", "imageio-ffmpeg>=0.5.1", "Flask>=3.0"]
 # 本机 API（桌面端 sidecar，server.py）。
 #   **为什么是 Flask 而不是 FastAPI**：sidecar 只需要十来个只读端点 + 本地单进程，

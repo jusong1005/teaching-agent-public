@@ -451,10 +451,18 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn path_checks_ignore_case() {
         assert!(is_within(Path::new(r"C:\Data\WS\output"), Path::new(r"c:\data\ws")));
         assert!(!is_within(Path::new(r"C:\Data\WS2"), Path::new(r"c:\data\ws")));
         assert_eq!(volume(Path::new(r"D:\a")), volume(Path::new(r"d:\b")));
         assert_ne!(volume(Path::new(r"C:\a")), volume(Path::new(r"D:\a")));
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn path_checks_posix() {
+        assert!(is_within(Path::new("/Users/t/WS/output"), Path::new("/Users/t/WS")));
+        assert!(!is_within(Path::new("/Users/t/WS2"), Path::new("/Users/t/WS")));
     }
 }

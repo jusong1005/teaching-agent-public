@@ -20,15 +20,15 @@ MarkupSafe==3.0.4
 multidict==7.2.1
 mutagen==1.48.1
 packaging==26.3
-pefile==2024.8.26
+pefile==2024.8.26 ; sys_platform == 'win32'
 pillow==13.0.0
 propcache==0.5.4
 pyinstaller==6.20.0
 pyinstaller-hooks-contrib==2026.10
 pypdfium2==5.15.2
 python-pptx==1.0.2
-pywin32==312
-pywin32-ctypes==0.2.3
+pywin32==312 ; sys_platform == 'win32'
+pywin32-ctypes==0.2.3 ; sys_platform == 'win32'
 setuptools==84.2.1
 tabulate==0.10.0
 typing_extensions==4.16.0

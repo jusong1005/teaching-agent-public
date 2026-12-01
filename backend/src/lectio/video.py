@@ -111,8 +111,10 @@ def default_workers() -> int:
 #: 这一组参数（白字 + 半透明黑底衬 + 抬高 40）实测可读性最好：
 #: `BorderStyle=3` 是「不透明底框」，框的颜色取 `OutlineColour`，
 #: `&H80000000` 里的 `80` 是透明度（半透明，不挡幻灯片）。
+_DEFAULT_SUB_FONT = "PingFang SC" if sys.platform == "darwin" else "Microsoft YaHei"
+
 DEFAULT_SUBTITLE_STYLE = (
-    "FontName=Microsoft YaHei,FontSize=16,"
+    f"FontName={_DEFAULT_SUB_FONT},FontSize=16,"
     "BorderStyle=3,Outline=2,Shadow=0,"
     "OutlineColour=&H80000000,PrimaryColour=&H00FFFFFF,MarginV=24"
 )

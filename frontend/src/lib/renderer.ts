@@ -15,7 +15,14 @@ import { useLiveStore } from '@/stores/live'
  * （不带时主按钮是已经不再维护的 32 位版）。后端 `ppt.LIBREOFFICE_DOWNLOAD_URL` 是同一个地址；
  * 桌面壳只允许打开这个站点（capabilities/default.json）。
  */
-export const LIBREOFFICE_URL = 'https://zh-cn.libreoffice.org/download/libreoffice/?type=win-x86_64'
+function detectLibreOfficeType(): string {
+  if (typeof navigator !== 'undefined' && /mac/i.test(navigator.userAgent)) {
+    return 'mac-aarch64'
+  }
+  return 'win-x86_64'
+}
+
+export const LIBREOFFICE_URL = `https://zh-cn.libreoffice.org/download/libreoffice/?type=${detectLibreOfficeType()}`
 
 export function downloadLibreOffice() {
   void openExternal(LIBREOFFICE_URL)

@@ -15,9 +15,9 @@
 
 <p>
   <code>v0.3.2</code> &nbsp;·&nbsp;
-  <code>Windows 10 / 11 (x64)</code> &nbsp;·&nbsp;
+  <code>Windows 10/11 &amp; macOS 11+</code> &nbsp;·&nbsp;
   <code>内置 Python &amp; FFmpeg · 开箱即用</code> &nbsp;·&nbsp;
-  <code>本地优先 · DPAPI 密钥加密</code> &nbsp;·&nbsp;
+  <code>本地优先 · 密钥加密</code> &nbsp;·&nbsp;
   <code>直连超星学习通</code>
 </p>
 
@@ -171,12 +171,16 @@ flowchart LR
 
 ### 1. 下载并安装软件
 
-1. 获取安装包 `Lectio_0.3.2_x64-setup.exe` 并双击，按简体中文向导安装（当前用户模式，无需管理员权限）。
-2. **推荐安装到非系统盘**（如 `D:\Lectio`）：软件默认将数据目录 `workspace\` 建在安装目录下，选在非系统盘可避免后续微课视频占满 C 盘。
-3. 安装完成后启动 **Lectio**；首次打开需拉起内嵌本机服务，稍等数秒即可进入界面。
+前往 [GitHub Releases](https://github.com/jusong1005/teaching-agent-public/releases/latest) 按电脑类型下载对应安装包（3 个版本均已内置 Python 运行时与 FFmpeg，免配环境）：
+
+- **Windows（64 位）**：下载 `Lectio_0.3.2_x64-setup.exe` 双击按简体中文向导安装（当前用户模式，无需管理员权限）。建议选在空间充裕的非系统盘（如 `D:\Lectio`），默认数据目录 `workspace\` 会随安装目录落盘，避免视频占满 C 盘。
+- **macOS（Apple Silicon M1/M2/M3/M4 芯片）**：下载 `Lectio_0.3.2_aarch64.dmg`，打开后将 `Lectio` 拖入「应用程序（Applications）」。
+- **macOS（2020 年及更早 Intel 芯片）**：下载 `Lectio_0.3.2_x64.dmg`（支持 macOS 11 Big Sur 及以上），打开后将 `Lectio` 拖入「应用程序」。
 
 > [!IMPORTANT]
-> **关于 Windows SmartScreen 提示**：当前版本安装包尚未接入商业代码签名证书。首次运行若弹出「Windows 已保护你的电脑」，点击「**更多信息**」→「**仍要运行**」即可正常放行。
+> **首次打开的系统安全放行提示**（当前安装包暂未附加商业签名证书）：
+> - **Windows**：若弹出 SmartScreen「Windows 已保护你的电脑」，点击「**更多信息**」→「**仍要运行**」即可。
+> - **macOS**：首次打开若提示「无法验证开发者」或「已损坏」，前往「**系统设置 → 隐私与安全性**」底部点击「**仍要打开**」，或在终端执行一次 `xattr -cr /Applications/Lectio.app` 即可正常启动。
 
 ### 2. 完成「初始设置」
 
@@ -204,7 +208,7 @@ flowchart LR
 
 | 项目 | 最低 / 推荐要求 | 说明 |
 | --- | --- | --- |
-| **操作系统** | Windows 10 / 11（64 位） | 界面依托系统 WebView2 Runtime（Win11 默认内置，Win10 缺失时可从微软官网安装） |
+| **操作系统** | Windows 10 / 11（64 位）或 macOS 11 Big Sur 及以上（Apple Silicon / Intel） | Windows 依托系统 WebView2；macOS 使用系统原生 WebKit |
 | **内存与硬盘** | 内存 ≥ 8 GB · 可用空间 ≥ 2 GB | 若制作多门课程微课视频，建议数据目录所在盘预留 `5~10 GB` 空间 |
 | **显卡（GPU）** | **不要求独立显卡** | 内置 FFmpeg 采用静帧高压缩方案在 CPU 上合成视频，普通办公笔记本即可流畅运行 |
 | **Office / WPS** | **PDF / 图片免 Office** | 导入 `.ppt` / `.pptx` 需本机已装 PowerPoint、WPS 演示或 LibreOffice 之一 |

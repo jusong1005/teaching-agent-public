@@ -263,12 +263,26 @@ def find_soffice() -> str | None:
     return None
 
 
-#: LibreOffice 简体中文官网的下载页。带 `type=win-x86_64` 时主按钮直接是 64 位安装包
-#: （不带时主按钮是已经不再维护的 32 位版）。前端 `lib/renderer.ts` 用的是同一个地址
-LIBREOFFICE_DOWNLOAD_URL = "https://zh-cn.libreoffice.org/download/libreoffice/?type=win-x86_64"
+def _libreoffice_download_url() -> str:
+    if sys.platform == "darwin":
+        import platform
+
+        arch = "mac-aarch64" if platform.machine().lower() in ("arm64", "aarch64") else "mac-x86_64"
+        return f"https://zh-cn.libreoffice.org/download/libreoffice/?type={arch}"
+    return "https://zh-cn.libreoffice.org/download/libreoffice/?type=win-x86_64"
+
+
+#: LibreOffice 简体中文官网的下载页（按当前系统与架构定位安装包）
+LIBREOFFICE_DOWNLOAD_URL = _libreoffice_download_url()
 
 
 def _install_hint() -> str:
+    if sys.platform == "darwin":
+        if paths.FROZEN:
+            return ("可直接导入 PDF 或幻灯片图片（免 Office 渲染）；如需在 macOS 上直接渲染 PPT，"
+                    f"请安装免费的 LibreOffice（{LIBREOFFICE_DOWNLOAD_URL}）。")
+        return ("可直接导入 PDF 或幻灯片图片（免 Office 渲染）；如需在 macOS 上直接渲染 PPT，"
+                "请安装 LibreOffice（brew install --cask libreoffice）并 pip install pypdfium2 Pillow。")
     if paths.FROZEN:
         # 安装版里 pywin32 / pypdfium2 / Pillow 都打包好了，老师缺的只是渲染软件本身，没有 pip 可敲
         return ("可直接导入 PDF 或幻灯片图片（免 Office 渲染）；如需直接渲染 PPT，请安装 Microsoft PowerPoint、WPS Office 或免费的 LibreOffice"

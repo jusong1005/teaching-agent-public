@@ -1,0 +1,236 @@
+name: Build & Publish macOS
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "目标 Release 标签（如 v0.3.2；留空则仅构建产物不上传 Release）"
+        required: false
+        default: "v0.3.2"
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    name: macOS (${{ matrix.arch_label }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            rust_target: aarch64-apple-darwin
+            python_arch: arm64
+            arch_label: aarch64
+            platform_key: darwin-aarch64
+          - runner: macos-15-intel
+            rust_target: x86_64-apple-darwin
+            python_arch: x64
+            arch_label: x64
+            platform_key: darwin-x86_64
+
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+      CI: "true"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Setup Python 3.12 (${{ matrix.python_arch }})
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: ${{ matrix.python_arch }}
+
+      - name: Setup Rust stable (${{ matrix.rust_target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "desktop/src-tauri -> target"
+          key: ${{ matrix.rust_target }}
+
+      - name: Install frontend & desktop CLI dependencies
+        run: |
+          cd frontend
+          npm install
+          cd ../desktop
+          npm install
+
+      - name: Run Python backend unit tests on macOS
+        run: |
+          pip install -r backend/requirements.txt
+          python -m unittest backend/tests/test_state_and_providers.py backend/tests/test_updater_manifest.py
+
+      - name: Build bundled Python backend (PyInstaller)
+        working-directory: desktop
+        run: |
+          python build_backend.py
+
+      - name: Configure updater signing & build Tauri macOS bundle (.dmg + .app)
+        working-directory: desktop
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+        run: |
+          python sign.py config
+          if [ -f ".build/sign.conf.json" ]; then
+            npx tauri build --target "${{ matrix.rust_target }}" --config src-tauri/tauri.release.conf.json --config .build/sign.conf.json
+          else
+            npx tauri build --target "${{ matrix.rust_target }}" --config src-tauri/tauri.release.conf.json
+          fi
+
+      - name: Collect & normalize macOS artifacts
+        env:
+          ARCH_LABEL: ${{ matrix.arch_label }}
+          PLATFORM_KEY: ${{ matrix.platform_key }}
+          RUST_TARGET: ${{ matrix.rust_target }}
+        run: |
+          python - <<'PY'
+          import json, os, shutil
+          from pathlib import Path
+
+          conf = json.loads(Path("desktop/src-tauri/tauri.conf.json").read_text(encoding="utf-8"))
+          product = conf["productName"]
+          version = conf["version"]
+          arch = os.environ["ARCH_LABEL"]
+          plat = os.environ["PLATFORM_KEY"]
+          target = os.environ["RUST_TARGET"]
+
+          roots = [
+              Path(f"desktop/src-tauri/target/{target}/release/bundle"),
+              Path("desktop/src-tauri/target/release/bundle"),
+          ]
+          bundle_dir = next((r for r in roots if r.is_dir()), None)
+          if not bundle_dir:
+              raise SystemExit("未找到 Tauri bundle 输出目录")
+
+          out_dir = Path("dist-macos")
+          out_dir.mkdir(parents=True, exist_ok=True)
+
+          dmgs = sorted((bundle_dir / "dmg").glob("*.dmg"))
+          if not dmgs:
+              raise SystemExit(f"未在 {bundle_dir / 'dmg'} 找到 .dmg 安装包")
+          dmg_name = f"{product}_{version}_{arch}.dmg"
+          shutil.copy2(dmgs[0], out_dir / dmg_name)
+          print("Collected DMG:", dmg_name)
+
+          macos_dir = bundle_dir / "macos"
+          tarballs = sorted(macos_dir.glob("*.app.tar.gz")) if macos_dir.is_dir() else []
+          if tarballs:
+              tb = tarballs[0]
+              sig = Path(str(tb) + ".sig")
+              tb_name = f"{product}_{version}_{arch}.app.tar.gz"
+              shutil.copy2(tb, out_dir / tb_name)
+              if sig.is_file():
+                  meta = {
+                      "version": version,
+                      "platform": plat,
+                      "file": tb_name,
+                      "signature": sig.read_text(encoding="utf-8").strip(),
+                  }
+                  (out_dir / f"updater-{plat}.json").write_text(
+                      json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
+                  )
+                  print("Collected signed updater bundle:", tb_name)
+          PY
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.arch_label }}
+          path: dist-macos/*
+          if-no-files-found: error
+
+  publish-macos:
+    name: Upload macOS DMGs & Merge latest.json
+    needs: build-macos
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download macOS build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Upload DMGs and merge latest.json into GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          TAG="${INPUT_TAG}"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${REF_NAME}"
+          fi
+          echo "Publishing macOS assets to Release: ${TAG}"
+
+          mkdir -p upload-staging
+          find artifacts -type f \( -name "*.dmg" -o -name "*.app.tar.gz" \) -exec cp -v {} upload-staging/ \;
+
+          if ! gh release view "${TAG}" -R "${REPO}" >/dev/null 2>&1; then
+            VER="${TAG#v}"
+            gh release create "${TAG}" -R "${REPO}" --title "Lectio ${VER}" --notes "Lectio ${TAG}"
+          fi
+
+          # Merge darwin-aarch64 & darwin-x86_64 into latest.json (preserving windows-x86_64 if present)
+          gh release download "${TAG}" -R "${REPO}" -p "latest.json" -D upload-staging --clobber || true
+
+          TAG_ENV="${TAG}" REPO_ENV="${REPO}" python3 - <<'PY'
+          from datetime import datetime, timezone
+          import hashlib, json, os
+          from pathlib import Path
+
+          tag = os.environ["TAG_ENV"]
+          ver = tag.lstrip("v")
+          repo = os.environ["REPO_ENV"]
+          staging = Path("upload-staging")
+
+          for dmg in sorted(staging.glob("*.dmg")):
+              digest = hashlib.sha256(dmg.read_bytes()).hexdigest()
+              print(f"SHA256({dmg.name}) = {digest}")
+
+          latest_path = staging / "latest.json"
+          if latest_path.is_file():
+              manifest = json.loads(latest_path.read_text(encoding="utf-8"))
+          else:
+              manifest = {
+                  "version": ver,
+                  "notes": f"Lectio {tag} 版本更新，详见 GitHub Releases 发布说明。",
+                  "pub_date": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                  "platforms": {},
+              }
+
+          platforms = manifest.setdefault("platforms", {})
+          added = 0
+          for meta_file in sorted(Path("artifacts").rglob("updater-*.json")):
+              meta = json.loads(meta_file.read_text(encoding="utf-8"))
+              platforms[meta["platform"]] = {
+                  "signature": meta["signature"],
+                  "url": f"https://github.com/{repo}/releases/download/{tag}/{meta['file']}",
+              }
+              added += 1
+
+          if added:
+              latest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+              print(f"Updated latest.json with {added} macOS platform entries: {list(platforms.keys())}")
+          PY
+
+          gh release upload "${TAG}" upload-staging/* -R "${REPO}" --clobber

@@ -1,46 +1,52 @@
-"""把 API Key 加密后再落盘（Windows DPAPI）。
+"""把 API Key 加密后再落盘（Windows DPAPI / macOS 用户级主密钥认证加密）。
 
-为什么是 DPAPI 而不是自己做 AES
---------------------------------
-- 标准库没有 AES，引第三方加密库违背"核心零依赖"；
-- 自己管主密钥还得回答"主密钥放哪"——放磁盘上等于没加密；
-- DPAPI 的主密钥由 Windows 按**当前登录用户**托管：同一台机器换个用户、
-  或者把数据库文件拷到别的电脑，都解不开。这正是桌面单用户场景要的。
-
-密文格式：`dpapi:v1:<base64>`。带版本前缀是为了以后能换方案而不必猜旧数据是什么。
-
-非 Windows 平台直接报 `SecretStoreUnavailable`——宁可明说存不了，也不退回明文。
-（借鉴 wenflow 的做法：密文带版本前缀、发送前确认不是密文、界面只给尾号。）
+设计原则
+--------
+- 标准库优先，不引入第三方加密依赖；
+- Windows 使用系统级 DPAPI（`dpapi:v1:<base64>`），主密钥由 Windows 当前登录用户托管；
+- macOS 使用保存在用户应用支持目录（`~/Library/Application Support/com.lectio.desktop/master.key`，权限 `0600`，
+  位于 `workspace/` 之外）的 32 字节随机主密钥，配合随机 Nonce + SHA256-CTR + HMAC-SHA256 认证加密
+  （`macbox:v1:<base64>`）。既保证把 `workspace/` 拷到别的电脑或换系统用户无法解密，又避免未公证应用每次升级
+  触发 macOS 钥匙串重复弹密码框；
+- 其他未适配平台直接报 `SecretStoreUnavailable`——宁可明说存不了，也不退回明文。
 """
 
 from __future__ import annotations
 
 import base64
+import hashlib
+import hmac
+import os
+from pathlib import Path
+import struct
 import sys
 
-PREFIX = "dpapi:v1:"
+DPAPI_PREFIX = "dpapi:v1:"
+MACBOX_PREFIX = "macbox:v1:"
+PREFIX = DPAPI_PREFIX if sys.platform == "win32" else MACBOX_PREFIX
 
-#: 附加熵：把密文绑在"这个应用的服务商 Key"这个用途上，别的程序拿同一用户身份
-#: 调 DPAPI 也得知道它才能解。不是秘密，只是防误用。
+#: 附加熵：把密文绑在"这个应用的服务商 Key"这个用途上。
 #: 里面的 teaching-agent 是改名 Lectio 之前的旧名，**不要跟着改**：一改，已经存进库的 Key 全都解不开。
 _ENTROPY = b"teaching-agent/provider-key/v1"
+_NONCE_LEN = 16
+_TAG_LEN = 32
 
 
 class SecretStoreUnavailable(RuntimeError):
-    """这台机器上没有可用的系统级加密（不是 Windows）。"""
+    """这台机器上没有可用的本地加密存储。"""
 
 
 def available() -> bool:
-    return sys.platform == "win32"
+    return sys.platform in ("win32", "darwin") or bool(os.environ.get("LECTIO_KEYFILE", "").strip())
 
 
 def is_ciphertext(value: str) -> bool:
-    return isinstance(value, str) and value.startswith(PREFIX)
+    return isinstance(value, str) and (value.startswith(DPAPI_PREFIX) or value.startswith(MACBOX_PREFIX))
 
 
-def _crypt(data: bytes, protect: bool) -> bytes:
-    if not available():
-        raise SecretStoreUnavailable("API Key 的加密存储目前只支持 Windows（DPAPI）")
+def _dpapi_crypt(data: bytes, protect_mode: bool) -> bytes:
+    if sys.platform != "win32":
+        raise SecretStoreUnavailable("DPAPI 仅在 Windows 上可用")
 
     import ctypes
     from ctypes import wintypes
@@ -61,7 +67,7 @@ def _crypt(data: bytes, protect: bool) -> bytes:
     out = DATA_BLOB()
     CRYPTPROTECT_UI_FORBIDDEN = 0x1
 
-    if protect:
+    if protect_mode:
         ok = crypt32.CryptProtectData(
             ctypes.byref(source), None, ctypes.byref(entropy), None, None,
             CRYPTPROTECT_UI_FORBIDDEN, ctypes.byref(out))
@@ -71,7 +77,7 @@ def _crypt(data: bytes, protect: bool) -> bytes:
             CRYPTPROTECT_UI_FORBIDDEN, ctypes.byref(out))
     if not ok:
         raise OSError(ctypes.get_last_error() or 0,
-                      "DPAPI 加密失败" if protect else
+                      "DPAPI 加密失败" if protect_mode else
                       "DPAPI 解密失败（数据是别的 Windows 用户或别的电脑上存的？）")
     try:
         return ctypes.string_at(out.pbData, out.cbData)
@@ -79,16 +85,108 @@ def _crypt(data: bytes, protect: bool) -> bytes:
         kernel32.LocalFree(ctypes.cast(out.pbData, ctypes.c_void_p))
 
 
+def _mac_keyfile_path() -> Path:
+    override = os.environ.get("LECTIO_KEYFILE", "").strip()
+    if override:
+        return Path(override)
+    return Path.home() / "Library" / "Application Support" / "com.lectio.desktop" / "master.key"
+
+
+def _load_or_create_master_key(key_path: Path | None = None) -> bytes:
+    target = key_path or _mac_keyfile_path()
+    if target.is_file():
+        raw = target.read_bytes()
+        if len(raw) >= 32:
+            return raw[:32]
+        raise ValueError(f"主密钥文件已损坏：{target}")
+
+    parent = target.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(parent, 0o700)
+    except OSError:
+        pass
+
+    fresh = os.urandom(32)
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+    try:
+        fd = os.open(str(target), flags, 0o600)
+        try:
+            os.write(fd, fresh)
+        finally:
+            os.close(fd)
+        return fresh
+    except FileExistsError:
+        raw = target.read_bytes()
+        if len(raw) >= 32:
+            return raw[:32]
+        raise ValueError(f"主密钥文件已损坏：{target}")
+
+
+def _keystream(enc_key: bytes, nonce: bytes, length: int) -> bytes:
+    blocks: list[bytes] = []
+    counter = 0
+    needed = length
+    while needed > 0:
+        blk = hmac.new(enc_key, nonce + struct.pack(">I", counter), hashlib.sha256).digest()
+        blocks.append(blk)
+        needed -= len(blk)
+        counter += 1
+    return b"".join(blocks)[:length]
+
+
+def _macbox_encrypt(plaintext: bytes, key_path: Path | None = None) -> bytes:
+    master = _load_or_create_master_key(key_path)
+    enc_key = hmac.new(master, b"enc:" + _ENTROPY, hashlib.sha256).digest()
+    mac_key = hmac.new(master, b"mac:" + _ENTROPY, hashlib.sha256).digest()
+    nonce = os.urandom(_NONCE_LEN)
+    stream = _keystream(enc_key, nonce, len(plaintext))
+    body = bytes(a ^ b for a, b in zip(plaintext, stream))
+    tag = hmac.new(mac_key, nonce + body, hashlib.sha256).digest()
+    return nonce + body + tag
+
+
+def _macbox_decrypt(blob: bytes, key_path: Path | None = None) -> bytes:
+    if len(blob) < _NONCE_LEN + _TAG_LEN:
+        raise ValueError("密文长度不合法")
+    key_file = key_path or _mac_keyfile_path()
+    if not key_file.is_file():
+        raise OSError("解密失败：未找到本机主密钥（数据是别的电脑或别的账户存的？）")
+    master = _load_or_create_master_key(key_file)
+    enc_key = hmac.new(master, b"enc:" + _ENTROPY, hashlib.sha256).digest()
+    mac_key = hmac.new(master, b"mac:" + _ENTROPY, hashlib.sha256).digest()
+
+    nonce = blob[:_NONCE_LEN]
+    body = blob[_NONCE_LEN:-_TAG_LEN]
+    got_tag = blob[-_TAG_LEN:]
+    expect_tag = hmac.new(mac_key, nonce + body, hashlib.sha256).digest()
+    if not hmac.compare_digest(got_tag, expect_tag):
+        raise OSError("解密失败：密钥不匹配或密文已损坏（数据是别的电脑存的？）")
+    stream = _keystream(enc_key, nonce, len(body))
+    return bytes(a ^ b for a, b in zip(body, stream))
+
+
 def protect(plaintext: str) -> str:
-    """明文 → `dpapi:v1:…`。"""
-    return PREFIX + base64.b64encode(_crypt(plaintext.encode("utf-8"), True)).decode("ascii")
+    """明文 → `dpapi:v1:…`（Windows）或 `macbox:v1:…`（macOS）。"""
+    raw = plaintext.encode("utf-8")
+    if sys.platform == "win32" and not os.environ.get("LECTIO_KEYFILE", "").strip():
+        return DPAPI_PREFIX + base64.b64encode(_dpapi_crypt(raw, True)).decode("ascii")
+    if available():
+        return MACBOX_PREFIX + base64.b64encode(_macbox_encrypt(raw)).decode("ascii")
+    raise SecretStoreUnavailable("API Key 的加密存储目前仅支持 Windows 与 macOS")
 
 
 def unprotect(ciphertext: str) -> str:
-    """`dpapi:v1:…` → 明文。格式不对或解不开都抛异常，绝不返回半成品。"""
+    """密文 → 明文。格式不对或解不开都抛异常，绝不返回半成品。"""
     if not is_ciphertext(ciphertext):
         raise ValueError("不是本应用写的密文")
-    return _crypt(base64.b64decode(ciphertext[len(PREFIX):]), False).decode("utf-8")
+    if ciphertext.startswith(DPAPI_PREFIX):
+        raw_b64 = ciphertext[len(DPAPI_PREFIX):]
+        return _dpapi_crypt(base64.b64decode(raw_b64), False).decode("utf-8")
+    if ciphertext.startswith(MACBOX_PREFIX):
+        raw_b64 = ciphertext[len(MACBOX_PREFIX):]
+        return _macbox_decrypt(base64.b64decode(raw_b64)).decode("utf-8")
+    raise ValueError("不支持的密文版本")
 
 
 def tail(plaintext: str, n: int = 4) -> str:

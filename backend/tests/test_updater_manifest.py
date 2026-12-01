@@ -106,5 +106,30 @@ class UpdaterManifestTests(unittest.TestCase):
             self.assertFalse((nsis_dir / "latest.json").exists())
 
 
+class MacSecretBoxTests(unittest.TestCase):
+    def test_macbox_roundtrip_and_tamper_detection(self):
+        import sys as _sys
+
+        src = Path(__file__).resolve().parents[1] / "src"
+        if str(src) not in _sys.path:
+            _sys.path.insert(0, str(src))
+        from lectio import secretbox
+
+        with tempfile.TemporaryDirectory() as tmp:
+            keyfile = Path(tmp) / "master.key"
+            with patch.dict(os.environ, {"LECTIO_KEYFILE": str(keyfile)}, clear=False):
+                token = secretbox.protect("sk-test-1234567890")
+                self.assertTrue(token.startswith(secretbox.MACBOX_PREFIX))
+                self.assertTrue(secretbox.is_ciphertext(token))
+                self.assertEqual(secretbox.unprotect(token), "sk-test-1234567890")
+
+                # 换到另一台电脑（无对应 master.key 或不同 master.key）必须拒绝解密
+                other_key = Path(tmp) / "other.key"
+                other_key.write_bytes(b"x" * 32)
+                with patch.dict(os.environ, {"LECTIO_KEYFILE": str(other_key)}, clear=False):
+                    with self.assertRaises(OSError):
+                        secretbox.unprotect(token)
+
+
 if __name__ == "__main__":
     unittest.main()

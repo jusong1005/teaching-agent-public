@@ -182,6 +182,16 @@ const videoUrl = computed(() => {
   if (knowledgeVideos.value[0]) return withMediaRev(fileUrl(knowledgeVideos.value[0].videoUrl))
   return ''
 })
+/** macOS WebKit 在点击播放前不会主动解码绘制视频第 0 帧，绑定对应首帧课件图作封面避免未播放时黑屏 */
+const videoPosterUrl = computed(() => {
+  const kv = activeKpVideo.value ?? knowledgeVideos.value[0] ?? null
+  const targetPage = kv?.pages?.includes(index.value)
+    ? index.value
+    : (kv?.pages?.[0] ?? index.value)
+  const matched = rows.value.find((r) => r.index === targetPage)?.imageUrl
+  const raw = matched || imageUrl.value || rows.value.find((r) => r.imageUrl)?.imageUrl || ''
+  return raw ? withMediaRev(fileUrl(raw)) : ''
+})
 const audioUrl = computed(() => (page.value?.index === index.value && page.value.audioUrl ? withMediaRev(fileUrl(page.value.audioUrl)) : ''))
 const fullTimeline = computed(() => live.detail?.timeline ?? [])
 const timeline = computed<TimelineEntry[]>(() => {
@@ -268,11 +278,11 @@ async function switchMode(mode: 'video' | 'slides') {
   }
   videoOn.value = true
   const start = timeline.value.find((t) => t.page === index.value)?.start ?? 0
-  pendingSeek = start
+  pendingSeek = start > 0.05 ? start : null
   await nextTick()
-  if (videoEl.value && videoEl.value.readyState >= 1) {
-    videoEl.value.currentTime = start
-    currentTime.value = start
+  if (pendingSeek !== null && videoEl.value && videoEl.value.readyState >= 1) {
+    videoEl.value.currentTime = pendingSeek
+    currentTime.value = pendingSeek
     pendingSeek = null
   }
 }
@@ -445,8 +455,11 @@ function onVideoTime(event: Event) {
 function onVideoLoaded(event: Event) {
   const el = event.target as HTMLVideoElement
   if (pendingSeek !== null) {
-    el.currentTime = pendingSeek
-    currentTime.value = pendingSeek
+    // 暂停态下且目标在片头（0 秒）时不要改写 currentTime，避免 WebKit 撤掉 poster 封面退回黑屏
+    if (pendingSeek > 0.05 || playing.value) {
+      el.currentTime = pendingSeek
+      currentTime.value = pendingSeek
+    }
     pendingSeek = null
   }
   if (playing.value) void el.play().catch(playFailed)
@@ -939,10 +952,13 @@ onBeforeUnmount(() => {
       <div class="stage" @wheel="onWheel">
         <video
           v-if="videoOn"
+          :key="videoUrl"
           ref="videoEl"
           class="screen"
           :src="videoUrl"
+          :poster="videoPosterUrl || undefined"
           controls
+          playsinline
           preload="auto"
           @timeupdate="onVideoTime"
           @loadedmetadata="onVideoLoaded"

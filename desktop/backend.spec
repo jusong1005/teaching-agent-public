@@ -39,6 +39,8 @@ datas += collect_data_files("certifi")
 hiddenimports = [
     # 流水线的模块有的是函数里按需导入的，整包收进来最稳
     *collect_submodules("lectio"),
+    # macOS 打包版独立 OpenSSL 无默认证书路径，lectio.ensure_ssl_certs() 需用 certifi 注入根证书
+    "certifi",
 ]
 if sys.platform == "win32":
     # PowerPoint / WPS 渲染走 Windows COM

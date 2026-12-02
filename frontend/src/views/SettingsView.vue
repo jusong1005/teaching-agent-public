@@ -23,6 +23,7 @@ import {
   getExportDir,
   inspectDataDir,
   isDesktop,
+  isMac,
   pickDataDir,
   revealInFolder,
   type DataDirInfo,
@@ -376,16 +377,17 @@ async function clearCustomStyle() {
   }
 }
 
+const modKey = isMac ? '⌘' : 'Ctrl'
 const globalShortcuts = [
-  { k: ['Ctrl', 'K'], what: '搜索页面、课程、讲义页' },
-  { k: ['Ctrl', '1~3'], what: '切换一级页面' },
-  { k: ['Ctrl', ','], what: '打开设置' },
+  { k: [modKey, 'K'], what: '搜索页面、课程、讲义页' },
+  { k: [modKey, '1~3'], what: '切换一级页面' },
+  { k: [modKey, ','], what: '打开设置' },
 ]
 const editorShortcuts = [
   { k: ['← →'], what: '切换上一页、下一页' },
-  { k: ['Ctrl', 'S'], what: '保存讲义或讲稿' },
-  { k: ['Ctrl', 'Enter'], what: '重新合成本页' },
-  { k: ['Ctrl', 'Shift', 'V'], what: '重新生成视频' },
+  { k: [modKey, 'S'], what: '保存讲义或讲稿' },
+  { k: [modKey, isMac ? '↩' : 'Enter'], what: '重新合成本页' },
+  { k: [modKey, isMac ? '⇧' : 'Shift', 'V'], what: '重新生成视频' },
 ]
 </script>
 

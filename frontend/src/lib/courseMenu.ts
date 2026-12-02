@@ -14,7 +14,7 @@ import { computed, reactive, type Ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 
-import { copyText, isDesktop, revealInFolder } from '@/lib/desktop'
+import { copyText, isDesktop, isMac, revealInFolder } from '@/lib/desktop'
 import { API_BASE, ApiError, api, type CourseSummary } from '@/api/client'
 import { divider, type MenuCloseReason, type MenuEntry } from '@/lib/menu'
 import { useLiveStore } from '@/stores/live'
@@ -62,7 +62,13 @@ export function useCourseMenu(options: { list?: Ref<HTMLElement | null>; onMove?
       divider(),
       { key: 'copy-info', label: '复制课程信息', icon: 'copy' },
       { key: 'copy-dir', label: '复制输出目录', icon: 'folder' },
-      { key: 'reveal', label: '在文件夹中打开', icon: 'external-link', disabled: !isDesktop, hint: isDesktop ? '' : '桌面版可用' },
+      {
+        key: 'reveal',
+        label: isMac ? '在访达中显示' : '在文件夹中打开',
+        icon: 'external-link',
+        disabled: !isDesktop,
+        hint: isDesktop ? '' : '桌面版可用',
+      },
       divider(),
       { key: 'delete', label: '删除本章', icon: 'trash', danger: true },
     ]

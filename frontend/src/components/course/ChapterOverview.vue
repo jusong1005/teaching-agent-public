@@ -725,7 +725,12 @@ async function startJob(kind: JobKind) {
     if (speechRate.value) payload.speechRate = Number(speechRate.value)
     payload.sectionLevel = sectionLevel.value
     payload.qualityCheck = qualityCheck.value
-    if (noResume.value) payload.noResume = true
+    if (noResume.value) {
+      payload.noResume = true
+    } else if (failedPagesCount.value > 0) {
+      // 界面上重新生成且存在上次失败页时，自动重跑失败页，同时复用已成功的页
+      payload.retryFailed = true
+    }
   }
 
   if (kind.id === 'media' || kind.id === 'tts' || kind.id === 'full') {
@@ -753,14 +758,36 @@ async function startJob(kind: JobKind) {
   watchJobDone(job.id)
 }
 
+/** 存在失败页的统计与首条报错，供顶部醒目提示与自动重试使用 */
+const failedPageRows = computed(() => (live.detail?.pageRows ?? []).filter((r) => Boolean(r.error)))
+const failedPagesCount = computed(() => Math.max(course.value?.failedPages ?? 0, failedPageRows.value.length))
+const firstFailedReason = computed(() => {
+  const raw = (failedPageRows.value[0]?.error ?? '').trim()
+  return raw.length > 140 ? `${raw.slice(0, 140)}…` : raw
+})
+
+async function retryFailedPages() {
+  const notesKind = live.jobKinds.find((k) => k.id === 'notes')
+  if (!notesKind) {
+    ElMessage.warning('当前无法发起重试，请稍后刷新')
+    return
+  }
+  await startJob(notesKind)
+}
+
 /** 盯住这一个任务，跑完/失败给一条提示：免费任务七八秒就结束，老师一低头就错过了 */
 function watchJobDone(id: string) {
   const timer = window.setInterval(() => {
     const done = live.jobs.find((j) => j.id === id)
     if (!done || done.status === 'running') return
     window.clearInterval(timer)
-    if (done.status === 'done') ElMessage.success(`任务完成：${done.title}（${done.elapsedSeconds}s）`)
-    else if (done.status === 'failed') ElMessage.error(`任务失败：${done.title}`)
+    if (done.status === 'done') {
+      if (done.note && done.note.includes('失败')) {
+        ElMessage.warning({ message: `${done.title}：${done.note}`, duration: 6000 })
+      } else {
+        ElMessage.success(`任务完成：${done.title}（${done.elapsedSeconds}s）`)
+      }
+    } else if (done.status === 'failed') ElMessage.error(`任务失败：${done.title}`)
     else ElMessage.warning(`任务已停止：${done.title}${done.note ? `（${done.note}）` : ''}`)
   }, 1500)
   window.setTimeout(() => window.clearInterval(timer), 30 * 60 * 1000)
@@ -906,6 +933,28 @@ defineExpose({ scrollToGenerate })
           <AppIcon name="info" :size="15" class="nudge-ico" />
           <span>尚未配置 API Key，无法生成</span>
           <el-button size="small" type="primary" @click="router.push('/settings')">前往设置</el-button>
+        </div>
+
+        <div v-if="failedPagesCount > 0" class="failed-nudge">
+          <AppIcon name="circle-alert" :size="15" class="failed-nudge-ico" />
+          <div class="failed-nudge-body">
+            <b>上次生成有 {{ failedPagesCount }} 页失败</b>
+            <span v-if="firstFailedReason" class="failed-nudge-reason" :title="failedPageRows[0]?.error">
+              {{ firstFailedReason }}
+            </span>
+          </div>
+          <div class="failed-nudge-actions">
+            <el-button size="small" @click="router.push('/settings')">检查模型设置</el-button>
+            <el-button
+              size="small"
+              type="primary"
+              :disabled="!!live.activeJob"
+              :loading="live.starting && pendingKind === 'notes'"
+              @click="retryFailedPages"
+            >
+              重试 {{ failedPagesCount }} 页失败页
+            </el-button>
+          </div>
         </div>
 
         <!-- 2. 生成与参数控制 -->
@@ -1663,6 +1712,49 @@ defineExpose({ scrollToGenerate })
 
 .setup-nudge span {
   flex: 1;
+}
+
+.failed-nudge {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  border-left: 3px solid var(--danger, #dc2626);
+  border-radius: 0 var(--r-btn) var(--r-btn) 0;
+  background: var(--danger-weak, rgba(220, 38, 38, 0.08));
+  color: var(--text-1);
+  font-size: var(--fs-md);
+}
+
+.failed-nudge-ico {
+  flex: 0 0 auto;
+  color: var(--danger, #dc2626);
+}
+
+.failed-nudge-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.failed-nudge-body b {
+  color: var(--danger, #dc2626);
+  font-weight: 600;
+}
+
+.failed-nudge-reason {
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+  word-break: break-all;
+}
+
+.failed-nudge-actions {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
 /* ---------------------------------------------------------- 生成任务与参数 */

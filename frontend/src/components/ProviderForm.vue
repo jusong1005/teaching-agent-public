@@ -9,6 +9,7 @@ import StatusDot from '@/components/StatusDot.vue'
 import VoicePreviewButton from '@/components/VoicePreviewButton.vue'
 import { buildModelGroups, testSummary, visionModelWarning, type ProviderConfig } from '@/config/providers'
 import { TTS_ENGINE_MODELS, TTS_ENGINE_NAMES, normalizeVoiceInput, ttsEngineOf, voiceDisplayName } from '@/lib/voices'
+import { isMac } from '@/lib/desktop'
 import { useProviderStore } from '@/stores/providers'
 
 const props = defineProps<{ id: string }>()
@@ -407,7 +408,7 @@ async function remove() {
       <span class="spacer" />
       <span class="secure">
         <AppIcon name="shield" :size="13" />
-        <span>API Key 经 Windows 账户加密后保存在本机，界面仅显示尾号</span>
+        <span>{{ isMac ? 'API Key 经 macOS 钥匙串加密后保存在本机，界面仅显示尾号' : 'API Key 经 Windows 账户加密后保存在本机，界面仅显示尾号' }}</span>
       </span>
     </div>
   </div>

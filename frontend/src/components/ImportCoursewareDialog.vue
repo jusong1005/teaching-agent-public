@@ -110,16 +110,14 @@ const currentChapterId = computed(() => {
   return (path.split(/[\\/]/).pop() ?? '').replace(/\.(pptx?|pdf|zip)$/i, '')
 })
 
-/** 当前导入课件的后台自动渲染状态 */
-const renderStatus = computed<'rendering' | 'ready' | 'no-renderer' | 'idle'>(() => {
+/** 当前导入课件的后台自动转图状态 */
+const renderStatus = computed<'rendering' | 'ready' | 'idle'>(() => {
   const data = result.value
   if (!data) return 'idle'
   const cid = currentChapterId.value
   if (cid && live.isRenderPending(cid)) return 'rendering'
   if (cid && live.detail?.id === cid && live.detail.pageRows.some((r) => r.hasImage)) return 'ready'
-  const path = chapterPath.value || data.path || ''
-  if (live.noRenderer && !/\.pdf$/i.test(path)) return 'no-renderer'
-  // 刚导完但还没查到 detail（例如 PDF 图片包已自带画面）：若没有在渲染队列中，多半已就绪
+  // 刚导完但还没查到 detail（例如 PDF 图片包已自带画面）：若没有在转图队列中，多半已就绪
   const finishedRender = live.jobs.some((j) => j.courseId === cid && j.kind === 'render' && j.status === 'done')
   if (finishedRender || (pickedImages.value.length > 0 && data.name.toLowerCase().endsWith('.pdf'))) return 'ready'
   return 'idle'
@@ -375,15 +373,11 @@ async function start(kind: 'notes' | 'full') {
 
         <p v-if="renderStatus === 'rendering'" class="render-hint render-hint--busy">
           <AppIcon name="presentation" :size="14" />
-          <span>正在后台自动渲染课件画面（免费、不调用模型），点击「直接查看课件」即可浏览 PPT</span>
+          <span>正在后台自动转换课件画面（PPT → PDF → 图片，免费且不调用模型），点击「直接查看课件」即可浏览</span>
         </p>
         <p v-else-if="renderStatus === 'ready'" class="render-hint render-hint--ok">
           <AppIcon name="circle-check" :size="14" />
-          <span>课件画面已就绪，点击「直接查看课件」即可浏览 PPT，无需先生成讲义</span>
-        </p>
-        <p v-else-if="renderStatus === 'no-renderer'" class="render-hint render-hint--warn">
-          <AppIcon name="circle-alert" :size="14" />
-          <span>未检测到 PowerPoint / WPS / LibreOffice，当前可先看文字层（另存为 PDF 或导入图片免 Office）</span>
+          <span>课件画面已就绪，点击「直接查看课件」即可浏览课件，无需先生成讲义</span>
         </p>
 
         <div v-if="zipFiles.length" class="chapters">

@@ -248,6 +248,28 @@ fn spawn_backend(plan: &Launch, port: u16) -> std::io::Result<Child> {
         .env(job::SHELL_PID_ENV, std::process::id().to_string())
         .stdin(Stdio::null());
 
+    // macOS / Linux：PyInstaller 内嵌的 Python 编译期 OpenSSL 证书路径指向构建机目录，
+    // 在用户机器上不存在会导致所有模型 API 报 [SSL: CERTIFICATE_VERIFY_FAILED]；优先注入内置 certifi 或系统 cert.pem
+    #[cfg(not(windows))]
+    if std::env::var_os("SSL_CERT_FILE").is_none() {
+        let bundled_ca = match plan {
+            Launch::Bundled { exe, .. } => exe
+                .parent()
+                .map(|d| d.join("_internal").join("certifi").join("cacert.pem"))
+                .filter(|p| p.is_file()),
+            Launch::Source { .. } => None,
+        };
+        let sys_ca = ["/etc/ssl/cert.pem", "/etc/ssl/certs/ca-certificates.crt"]
+            .into_iter()
+            .map(Path::new)
+            .find(|p| p.is_file())
+            .map(Path::to_path_buf);
+        if let Some(ca) = bundled_ca.or(sys_ca) {
+            log::info!("注入 SSL 根证书路径：{}", ca.display());
+            command.env("SSL_CERT_FILE", ca);
+        }
+    }
+
     if cfg!(debug_assertions) && matches!(plan, Launch::Source { .. }) {
         // 开发期：日志直接打在 `tauri dev` 的终端里
         command.stdout(Stdio::inherit()).stderr(Stdio::inherit());
@@ -404,19 +426,31 @@ fn wait_ready(port: u16, child: &mut Child) -> bool {
 }
 
 fn open_main_window(app: &AppHandle, port: u16) -> tauri::Result<()> {
-    // 页面脚本执行前注入：前端的 API_BASE 先认它
-    let init = format!("window.__LECTIO_API_BASE__ = \"http://127.0.0.1:{port}\";");
-    let window = WebviewWindowBuilder::new(app, MAIN_WINDOW, WebviewUrl::App("index.html".into()))
+    // 页面脚本执行前注入：前端的 API_BASE 与运行平台（macos / windows / linux）先认它
+    let init = format!(
+        "window.__LECTIO_API_BASE__ = \"http://127.0.0.1:{port}\"; window.__LECTIO_PLATFORM__ = \"{}\";",
+        std::env::consts::OS
+    );
+    let builder = WebviewWindowBuilder::new(app, MAIN_WINDOW, WebviewUrl::App("index.html".into()))
         .title("Lectio")
         .inner_size(1440.0, 900.0)
         .min_inner_size(1024.0, 680.0)
         .center()
-        // 标题栏由前端自绘（拖动区 + 最小化 / 最大化 / 关闭）
-        .decorations(false)
         .initialization_script(&init)
         // 导出 / 下载：存到「导出位置」，开始与结束通知前端（见 exports.rs）
-        .on_download(exports::on_download)
-        .build()?;
+        .on_download(exports::on_download);
+    #[cfg(target_os = "macos")]
+    let builder = builder
+        // macOS：保留系统原生圆角边框与左上角红绿灯按钮，隐藏原生标题文字并与 44px 顶栏融为一体
+        .decorations(true)
+        .title_bar_style(tauri::TitleBarStyle::Overlay)
+        .hidden_title(true)
+        .traffic_light_position(tauri::LogicalPosition::new(15.0, 18.0));
+    #[cfg(not(target_os = "macos"))]
+    let builder = builder
+        // Windows / Linux：标题栏由前端自绘（拖动区 + 右上角最小化 / 最大化 / 关闭）
+        .decorations(false);
+    let window = builder.build()?;
 
     // 1366×768 这类小屏：1440×900 放不下，直接最大化
     if let Ok(Some(monitor)) = window.current_monitor() {
@@ -457,15 +491,17 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
     let mut tray = TrayIconBuilder::with_id(TRAY)
         .tooltip("Lectio")
         .menu(&menu)
-        // 左键直接显示窗口，菜单留给右键
-        .show_menu_on_left_click(false)
+        // Windows 左键直接显示窗口、菜单留给右键；macOS 顶部菜单栏图标按系统习惯左键展开菜单
+        .show_menu_on_left_click(cfg!(target_os = "macos"))
         .on_menu_event(|app, event| match event.id().as_ref() {
             "show" => show_main_window(app),
             "quit" => quit_from_tray(app),
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
-            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
+            if !cfg!(target_os = "macos")
+                && let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event
+            {
                 show_main_window(tray.app_handle());
             }
         });
@@ -539,6 +575,10 @@ pub fn run() {
         .expect("桌面壳初始化失败");
 
     app.run(|handle, event| {
+        #[cfg(target_os = "macos")]
+        if let RunEvent::Reopen { .. } = event {
+            show_main_window(handle);
+        }
         if let RunEvent::Exit = event
             && let Ok(mut slot) = handle.state::<Backend>().child.lock()
             && let Some(mut child) = slot.take()

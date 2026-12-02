@@ -74,17 +74,22 @@ class TestRendererChoice(TempDirCase):
 
     def test_auto_lists_powerpoint_first(self):
         with mock.patch.object(ta_ppt, "renderer_problems", _problems()):
-            self.assertEqual(ta_ppt.renderer_candidates(), ["powerpoint", "wps", "libreoffice"])
+            self.assertEqual(ta_ppt.renderer_candidates(), ["powerpoint", "wps", "libreoffice", "builtin"])
 
     def test_auto_without_office_uses_wps_then_libreoffice(self):
         with mock.patch.object(ta_ppt, "renderer_problems", _problems(powerpoint=["没装"])):
-            self.assertEqual(ta_ppt.renderer_candidates(), ["wps", "libreoffice"])
+            self.assertEqual(ta_ppt.renderer_candidates(), ["wps", "libreoffice", "builtin"])
         with mock.patch.object(ta_ppt, "renderer_problems", _problems(powerpoint=["没装"], wps=["没装"])):
-            self.assertEqual(ta_ppt.renderer_candidates(), ["libreoffice"])
+            self.assertEqual(ta_ppt.renderer_candidates(), ["libreoffice", "builtin"])
+        with mock.patch.object(ta_ppt, "renderer_problems",
+                               _problems(powerpoint=["没装"], wps=["没装"], libreoffice=["没装"])):
+            self.assertEqual(ta_ppt.renderer_candidates(), ["builtin"])
 
     def test_nothing_available_says_how_to_fix(self):
         with mock.patch.object(ta_ppt, "renderer_problems",
-                               _problems(powerpoint=["没装 PPT"], wps=["没装 WPS"], libreoffice=["没装 LO"])):
+                               _problems(powerpoint=["没装 PPT"], wps=["没装 WPS"],
+                                         libreoffice=["没装 LO"], builtin=["缺少 pypdfium2"])), \
+                mock.patch.object(ta_ppt.sys, "platform", "win32"):
             with self.assertRaises(ta_ppt.RenderError) as ctx:
                 ta_ppt.renderer_candidates()
         message = str(ctx.exception)
@@ -94,7 +99,8 @@ class TestRendererChoice(TempDirCase):
     def test_packaged_hint_has_nothing_to_pip(self):
         """安装版里依赖都打包好了：只让老师装渲染软件，给 LibreOffice 的下载地址，不出现 pip。"""
         with mock.patch.object(ta_ppt, "renderer_problems",
-                               _problems(powerpoint=["没装 PPT"], wps=["没装 WPS"], libreoffice=["没装 LO"])), \
+                               _problems(powerpoint=["没装 PPT"], wps=["没装 WPS"],
+                                         libreoffice=["没装 LO"], builtin=["缺少 pypdfium2"])), \
                 mock.patch.object(ta_ppt.paths, "FROZEN", True):
             with self.assertRaises(ta_ppt.RenderError) as ctx:
                 ta_ppt.renderer_candidates()
@@ -118,6 +124,9 @@ class TestRendererChoice(TempDirCase):
             self.assertTrue(any("WPS 渲染" in n for n in ta_ppt.describe_missing()))
         with mock.patch.object(ta_ppt, "renderer_problems",
                                _problems(powerpoint=["x"], wps=["x"], libreoffice=["y"])):
+            self.assertTrue(any("内置 PDF 转换 渲染" in n for n in ta_ppt.describe_missing()))
+        with mock.patch.object(ta_ppt, "renderer_problems",
+                               _problems(powerpoint=["x"], wps=["x"], libreoffice=["y"], builtin=["z"])):
             self.assertTrue(any("没有可用的 PPT 渲染引擎" in n for n in ta_ppt.describe_missing()))
 
 

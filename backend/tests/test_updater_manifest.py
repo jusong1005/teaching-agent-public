@@ -131,5 +131,78 @@ class MacSecretBoxTests(unittest.TestCase):
                         secretbox.unprotect(token)
 
 
+class MacInstallerHelperTests(unittest.TestCase):
+    def setUp(self):
+        root = Path(__file__).resolve().parents[2]
+        installer_py = root / "desktop" / "build_macos_installer.py"
+        spec = importlib.util.spec_from_file_location("desktop_macos_installer", installer_py)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        self.mod = mod
+
+    def test_disable_bundle_relocation_rewrites_component_plist(self):
+        import plistlib
+
+        raw = plistlib.dumps([{"RootRelativeBundlePath": "Lectio.app", "BundleIsRelocatable": True}])
+        patched = plistlib.loads(self.mod.disable_bundle_relocation(raw))
+        self.assertEqual(len(patched), 1)
+        self.assertFalse(patched[0]["BundleIsRelocatable"])
+        self.assertTrue(patched[0]["BundleHasStrictIdentifier"])
+        self.assertEqual(patched[0]["BundleOverwriteAction"], "upgrade")
+
+    def test_distribution_xml_and_dmgbuild_settings(self):
+        xml = self.mod.build_distribution_xml(
+            product="Lectio",
+            identifier="com.lectio.desktop",
+            version="0.3.2",
+            arch="aarch64",
+            component_pkg_name="component.pkg",
+        )
+        self.assertIn('hostArchitectures="arm64"', xml)
+        self.assertIn("component.pkg", xml)
+        self.assertIn('enable_localSystem="true"', xml)
+
+        src = self.mod.build_dmgbuild_settings_source(
+            app_path=Path("/tmp/Lectio.app"),
+            background_path=Path("/tmp/background.tiff"),
+            icon_path=None,
+        )
+        self.assertIn("'Lectio.app': (180, 190)", src)
+        self.assertIn("'Applications': (480, 190)", src)
+        self.assertIn("show_toolbar = False", src)
+        self.assertIn("show_status_bar = False", src)
+
+
+    def test_ensure_ssl_certs_loads_ca_bundle_on_macos_without_default_cafile(self):
+        import ssl
+        import sys as _sys
+
+        src = Path(__file__).resolve().parents[1] / "src"
+        if str(src) not in _sys.path:
+            _sys.path.insert(0, str(src))
+        import lectio
+
+        orig_ctx_factory = ssl._create_default_https_context
+        fake_paths = ssl.DefaultVerifyPaths(
+            None, None, "SSL_CERT_FILE", "/nonexistent/runner/cert.pem", "SSL_CERT_DIR", None
+        )
+        try:
+            with (
+                patch.dict(os.environ, {"SSL_CERT_FILE": ""}, clear=False),
+                patch.object(_sys, "platform", "darwin"),
+                patch.object(ssl, "get_default_verify_paths", return_value=fake_paths),
+            ):
+                cafile = lectio.ensure_ssl_certs()
+                self.assertIsNotNone(cafile)
+                assert cafile is not None
+                self.assertTrue(Path(cafile).is_file())
+                self.assertEqual(os.environ.get("SSL_CERT_FILE"), cafile)
+                ctx = ssl._create_default_https_context()
+                self.assertGreater(ctx.cert_store_stats().get("x509_ca", 0), 0)
+        finally:
+            ssl._create_default_https_context = orig_ctx_factory
+
+
 if __name__ == "__main__":
     unittest.main()

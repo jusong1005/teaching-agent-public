@@ -4,7 +4,15 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 import AppIcon from '@/components/AppIcon.vue'
-import { closeWindow, isDesktop, minimizeWindow, toggleMaximizeWindow, watchMaximized } from '@/lib/desktop'
+import {
+  closeWindow,
+  isDesktop,
+  isMac,
+  minimizeWindow,
+  toggleMaximizeWindow,
+  watchFullscreen,
+  watchMaximized,
+} from '@/lib/desktop'
 import { useLiveStore } from '@/stores/live'
 import { useUiStore, type ThemeMode } from '@/stores/ui'
 import { useUpdaterStore } from '@/stores/updater'
@@ -16,9 +24,12 @@ const route = useRoute()
 const router = useRouter()
 
 const maximized = ref(false)
+const fullscreen = ref(false)
 let stopWatching: () => void = () => {}
 onMounted(async () => {
-  stopWatching = await watchMaximized((value) => (maximized.value = value))
+  stopWatching = isMac
+    ? await watchFullscreen((value) => (fullscreen.value = value))
+    : await watchMaximized((value) => (maximized.value = value))
 })
 onBeforeUnmount(() => stopWatching())
 
@@ -63,7 +74,15 @@ const where = computed(() => {
 </script>
 
 <template>
-  <header class="titlebar" :class="{ desktop: isDesktop }" :data-tauri-drag-region="isDesktop || undefined">
+  <header
+    class="titlebar"
+    :class="{
+      desktop: isDesktop,
+      'mac-desktop': isDesktop && isMac,
+      'mac-fullscreen': isDesktop && isMac && fullscreen,
+    }"
+    :data-tauri-drag-region="isDesktop || undefined"
+  >
     <div class="brand" data-tauri-drag-region>
       <img class="mark" src="/logo.png" alt="" data-tauri-drag-region draggable="false" />
       <span class="app-name" data-tauri-drag-region>Lectio</span>
@@ -76,12 +95,12 @@ const where = computed(() => {
     <button
       type="button"
       class="search-trigger"
-      title="快速搜索页面、课程、讲义页 (Ctrl+K)"
+      :title="isMac ? '快速搜索页面、课程、讲义页 (⌘K)' : '快速搜索页面、课程、讲义页 (Ctrl+K)'"
       @click="ui.setSearchOpen(true)"
     >
       <AppIcon name="search" :size="13" />
       <span class="search-placeholder">搜索课程、页面…</span>
-      <span class="kbd">Ctrl K</span>
+      <span class="kbd">{{ isMac ? '⌘ K' : 'Ctrl K' }}</span>
     </button>
 
     <button
@@ -154,13 +173,13 @@ const where = computed(() => {
     <button
       class="tb-btn"
       :class="{ on: route.name === 'settings' }"
-      title="设置 (Ctrl+,)"
+      :title="isMac ? '设置 (⌘,)' : '设置 (Ctrl+,)'"
       @click="router.push('/settings')"
     >
       <AppIcon name="settings" :size="15" />
     </button>
 
-    <div v-if="isDesktop" class="win-controls">
+    <div v-if="isDesktop && !isMac" class="win-controls">
       <button class="win-btn" title="最小化" aria-label="最小化" @click="minimizeWindow">
         <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M0 5h10" stroke="currentColor" /></svg>
       </button>
@@ -195,6 +214,7 @@ const where = computed(() => {
   background: var(--bg-topbar);
   border-bottom: 1px solid var(--border);
   user-select: none;
+  transition: padding-left var(--dur-fast) var(--ease);
 }
 
 .brand {
@@ -355,8 +375,12 @@ const where = computed(() => {
   color: var(--accent);
 }
 
-.titlebar.desktop {
+.titlebar.desktop:not(.mac-desktop) {
   padding-right: 0;
+}
+
+.titlebar.mac-desktop:not(.mac-fullscreen) {
+  padding-left: 82px;
 }
 
 .win-controls {

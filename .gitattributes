@@ -19,6 +19,7 @@
 *.rs    text eol=lf
 *.css   text eol=lf
 *.html  text eol=lf
+*.sh    text eol=lf
 
 # Windows 脚本保持 CRLF
 *.bat   text eol=crlf
@@ -31,6 +32,7 @@
 *.jpeg  binary
 *.gif   binary
 *.ico   binary
+*.icns  binary
 *.pptx  binary
 *.ppt   binary
 *.doc   binary

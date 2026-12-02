@@ -73,14 +73,14 @@ jobs:
       - name: Run Python backend unit tests on macOS
         run: |
           pip install -r backend/requirements.txt
-          python -m unittest backend/tests/test_state_and_providers.py backend/tests/test_updater_manifest.py
+          python -m unittest backend/tests/test_state_and_providers.py backend/tests/test_updater_manifest.py backend/tests/test_ppt_pdf_builtin.py
 
       - name: Build bundled Python backend (PyInstaller)
         working-directory: desktop
         run: |
           python build_backend.py
 
-      - name: Configure updater signing & build Tauri macOS bundle (.dmg + .app)
+      - name: Configure updater signing & build Tauri macOS app bundle
         working-directory: desktop
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -88,65 +88,22 @@ jobs:
         run: |
           python sign.py config
           if [ -f ".build/sign.conf.json" ]; then
-            npx tauri build --target "${{ matrix.rust_target }}" --config src-tauri/tauri.release.conf.json --config .build/sign.conf.json
+            npx tauri build --bundles app --target "${{ matrix.rust_target }}" --config src-tauri/tauri.release.conf.json --config .build/sign.conf.json
           else
-            npx tauri build --target "${{ matrix.rust_target }}" --config src-tauri/tauri.release.conf.json
+            npx tauri build --bundles app --target "${{ matrix.rust_target }}" --config src-tauri/tauri.release.conf.json
           fi
 
-      - name: Collect & normalize macOS artifacts
+      - name: Build guided DMG & direct-install PKG + collect updater bundle
         env:
           ARCH_LABEL: ${{ matrix.arch_label }}
           PLATFORM_KEY: ${{ matrix.platform_key }}
           RUST_TARGET: ${{ matrix.rust_target }}
         run: |
-          python - <<'PY'
-          import json, os, shutil
-          from pathlib import Path
-
-          conf = json.loads(Path("desktop/src-tauri/tauri.conf.json").read_text(encoding="utf-8"))
-          product = conf["productName"]
-          version = conf["version"]
-          arch = os.environ["ARCH_LABEL"]
-          plat = os.environ["PLATFORM_KEY"]
-          target = os.environ["RUST_TARGET"]
-
-          roots = [
-              Path(f"desktop/src-tauri/target/{target}/release/bundle"),
-              Path("desktop/src-tauri/target/release/bundle"),
-          ]
-          bundle_dir = next((r for r in roots if r.is_dir()), None)
-          if not bundle_dir:
-              raise SystemExit("未找到 Tauri bundle 输出目录")
-
-          out_dir = Path("dist-macos")
-          out_dir.mkdir(parents=True, exist_ok=True)
-
-          dmgs = sorted((bundle_dir / "dmg").glob("*.dmg"))
-          if not dmgs:
-              raise SystemExit(f"未在 {bundle_dir / 'dmg'} 找到 .dmg 安装包")
-          dmg_name = f"{product}_{version}_{arch}.dmg"
-          shutil.copy2(dmgs[0], out_dir / dmg_name)
-          print("Collected DMG:", dmg_name)
-
-          macos_dir = bundle_dir / "macos"
-          tarballs = sorted(macos_dir.glob("*.app.tar.gz")) if macos_dir.is_dir() else []
-          if tarballs:
-              tb = tarballs[0]
-              sig = Path(str(tb) + ".sig")
-              tb_name = f"{product}_{version}_{arch}.app.tar.gz"
-              shutil.copy2(tb, out_dir / tb_name)
-              if sig.is_file():
-                  meta = {
-                      "version": version,
-                      "platform": plat,
-                      "file": tb_name,
-                      "signature": sig.read_text(encoding="utf-8").strip(),
-                  }
-                  (out_dir / f"updater-{plat}.json").write_text(
-                      json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
-                  )
-                  print("Collected signed updater bundle:", tb_name)
-          PY
+          python desktop/build_macos_installer.py \
+            --target "${RUST_TARGET}" \
+            --arch "${ARCH_LABEL}" \
+            --platform-key "${PLATFORM_KEY}" \
+            --out-dir dist-macos
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
@@ -183,7 +140,7 @@ jobs:
           echo "Publishing macOS assets to Release: ${TAG}"
 
           mkdir -p upload-staging
-          find artifacts -type f \( -name "*.dmg" -o -name "*.app.tar.gz" \) -exec cp -v {} upload-staging/ \;
+          find artifacts -type f \( -name "*.pkg" -o -name "*.dmg" -o -name "*.app.tar.gz" \) -exec cp -v {} upload-staging/ \;
 
           if ! gh release view "${TAG}" -R "${REPO}" >/dev/null 2>&1; then
             VER="${TAG#v}"
@@ -203,9 +160,9 @@ jobs:
           repo = os.environ["REPO_ENV"]
           staging = Path("upload-staging")
 
-          for dmg in sorted(staging.glob("*.dmg")):
-              digest = hashlib.sha256(dmg.read_bytes()).hexdigest()
-              print(f"SHA256({dmg.name}) = {digest}")
+          for pkg in sorted(list(staging.glob("*.pkg")) + list(staging.glob("*.dmg"))):
+              digest = hashlib.sha256(pkg.read_bytes()).hexdigest()
+              print(f"SHA256({pkg.name}) = {digest}")
 
           latest_path = staging / "latest.json"
           if latest_path.is_file():

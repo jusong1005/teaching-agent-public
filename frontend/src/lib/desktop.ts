@@ -12,12 +12,20 @@
 declare global {
   interface Window {
     __LECTIO_API_BASE__?: string
+    __LECTIO_PLATFORM__?: string
     __TAURI_INTERNALS__?: unknown
   }
 }
 
 /** 是否运行在桌面壳里 */
 export const isDesktop = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
+
+/** 是否运行在 macOS（桌面壳优先读取壳注入的 __LECTIO_PLATFORM__，浏览器回退读取系统 UA） */
+export const isMac =
+  typeof window !== 'undefined' &&
+  (window.__LECTIO_PLATFORM__
+    ? window.__LECTIO_PLATFORM__ === 'macos'
+    : typeof navigator !== 'undefined' && /mac|iphone|ipad|ipod/i.test(navigator.platform || navigator.userAgent))
 
 /** 壳注入的本机服务地址（不在壳里时为 undefined） */
 export const desktopApiBase: string | undefined =
@@ -47,6 +55,14 @@ export async function watchMaximized(onChange: (maximized: boolean) => void): Pr
   const win = await currentWindow()
   onChange(await win.isMaximized())
   return win.onResized(async () => onChange(await win.isMaximized()))
+}
+
+/** 窗口是否处于全屏状态（macOS 原生全屏时红绿灯自动收起，顶栏左侧无需再留白） */
+export async function watchFullscreen(onChange: (fullscreen: boolean) => void): Promise<() => void> {
+  if (!isDesktop) return () => {}
+  const win = await currentWindow()
+  onChange(await win.isFullscreen())
+  return win.onResized(async () => onChange(await win.isFullscreen()))
 }
 
 /**

@@ -16,6 +16,7 @@ import {
   guardFirstExport,
   hideWindow,
   isDesktop,
+  isMac,
   onExport,
   onFilesDropped,
   revealInFolder,
@@ -140,11 +141,14 @@ async function confirmClose(): Promise<boolean> {
   const running = live.runningJobs
   if (!running.length) return true
   const names = running.map((j) => `${j.courseId} · ${j.title}`).join('、')
+  const hideHint = isMac
+    ? `还有任务在运行：${names}。隐藏到后台后任务继续运行（点击程序坞或顶部菜单栏图标可回到窗口）；关闭会中断任务，已完成的页面会保留，下次重新运行会接着做。`
+    : `还有任务在运行：${names}。隐藏到托盘后任务继续运行；关闭会中断任务，已完成的页面会保留，下次重新运行会接着做。`
   try {
     await ElMessageBox.confirm(
-      `还有任务在运行：${names}。隐藏到托盘后任务继续运行；关闭会中断任务，已完成的页面会保留，下次重新运行会接着做。`,
+      hideHint,
       '还有任务在运行',
-      { confirmButtonText: '隐藏到托盘', cancelButtonText: '仍然关闭', distinguishCancelAndClose: true, type: 'warning' },
+      { confirmButtonText: isMac ? '隐藏到后台' : '隐藏到托盘', cancelButtonText: '仍然关闭', distinguishCancelAndClose: true, type: 'warning' },
     )
     await hideWindow()
     return false
@@ -179,7 +183,9 @@ function exportFinished(e: ExportEvent) {
     duration: 6000,
     message: h('div', { class: 'export-note' }, [
       h('div', { class: 'export-path', title: path }, path),
-      h(ElButton, { size: 'small', type: 'primary', link: true, onClick: () => void revealInFolder(path) }, () => '打开所在文件夹'),
+      h(ElButton, { size: 'small', type: 'primary', link: true, onClick: () => void revealInFolder(path) }, () =>
+        isMac ? '在访达中显示' : '打开所在文件夹',
+      ),
     ]),
   })
 }

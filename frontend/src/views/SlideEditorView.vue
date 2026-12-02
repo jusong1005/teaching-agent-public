@@ -841,7 +841,11 @@ async function run(kind: string, opts: { withTime?: boolean } = {}) {
   }
   if (kind === 'notes' || kind === 'full') {
     payload.qualityCheck = qualityCheck.value
-    if (noResume.value) payload.noResume = true
+    if (noResume.value) {
+      payload.noResume = true
+    } else if ((live.currentCourse?.failedPages ?? 0) > 0) {
+      payload.retryFailed = true
+    }
     if (opts.withTime) {
       // 输入框被清空时值是 null：不传，让后端用默认值，别把 0 发过去
       if (targetMinutes.value && !kpMode.value) payload.chapterMinutes = Number(targetMinutes.value)

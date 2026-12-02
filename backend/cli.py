@@ -161,9 +161,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--work", default=None,
                     help="中间产物目录，默认 <仓库根>/.work/ch<章节号>")
     ap.add_argument("--renderer", default=None,
-                    choices=("auto", "powerpoint", "wps", "libreoffice"),
-                    help="PPT 渲染引擎。auto（默认）按 PowerPoint → WPS → LibreOffice 的顺序，"
-                         "用不了或失败就换下一个；"
+                    choices=("auto", "powerpoint", "wps", "libreoffice", "builtin"),
+                    help="PPT 转图通道。auto（默认）按 PowerPoint → WPS → LibreOffice → 内置 PDF 转换 的顺序，"
+                         "用不了或失败就自动换下一个；"
                          f"不给就看环境变量 {ta_ppt.RENDERER_ENV}")
 
     # 这四项不给就按「界面保存的配置 > 环境变量 > 内置默认值」取（见 providers.resolve）

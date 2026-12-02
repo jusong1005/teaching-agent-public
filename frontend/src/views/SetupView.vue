@@ -11,6 +11,7 @@ import MetaLine from '@/components/MetaLine.vue'
 import SectionCard from '@/components/SectionCard.vue'
 import VoicePreviewButton from '@/components/VoicePreviewButton.vue'
 import { markSetupSeen } from '@/lib/setup'
+import { isMac } from '@/lib/desktop'
 import { buildModelGroups, testSummary, visionModelWarning } from '@/config/providers'
 import { SCRIPT_STYLE_OPTIONS, scriptStyleLabel } from '@/lib/scriptStyle'
 import {
@@ -46,7 +47,9 @@ const steps = [
     title: '模型服务',
     desc: '配置模型、语音与讲稿风格',
     kicker: '模型与密钥 · 分工配置',
-    intro: '讲稿生成与语音合成支持分开指定服务商，也可以提前选定授课讲稿风格；API Key 经 Windows 系统账户加密后仅保存在本机。',
+    intro: isMac
+      ? '讲稿生成与语音合成支持分开指定服务商，也可以提前选定授课讲稿风格；API Key 经 macOS 钥匙串加密后仅保存在本机。'
+      : '讲稿生成与语音合成支持分开指定服务商，也可以提前选定授课讲稿风格；API Key 经 Windows 系统账户加密后仅保存在本机。',
   },
   {
     no: 2,

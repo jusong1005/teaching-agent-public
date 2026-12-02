@@ -685,7 +685,18 @@ class JobRunner:
                     )
                 elif code == 0:
                     job.status = "done"
-                    job.note = job.note or "已完成"
+                    failed_pages = 0
+                    try:
+                        tail_text = job.log_path.read_text(encoding="utf-8", errors="replace")[-4000:]
+                        m_fail = re.findall(r"⚠️\s*(\d+)\s*页有错误", tail_text)
+                        if m_fail:
+                            failed_pages = int(m_fail[-1])
+                    except OSError:
+                        pass
+                    if failed_pages > 0:
+                        job.note = f"已完成，但有 {failed_pages} 页生成失败（请检查模型配置后点击重试失败页）"
+                    else:
+                        job.note = job.note or "已完成"
                     # 成功了才记映射：失败的任务不该让"这个课件已生成过"变成真
                     if not job.course_id:
                         self._remember_output(job)

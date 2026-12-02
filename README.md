@@ -174,8 +174,8 @@ flowchart LR
 前往 [GitHub Releases](https://github.com/jusong1005/teaching-agent-public/releases/latest) 按电脑类型下载对应安装包（3 个版本均已内置 Python 运行时与 FFmpeg，免配环境）：
 
 - **Windows（64 位）**：下载 `Lectio_0.3.2_x64-setup.exe` 双击按简体中文向导安装（当前用户模式，无需管理员权限）。建议选在空间充裕的非系统盘（如 `D:\Lectio`），默认数据目录 `workspace\` 会随安装目录落盘，避免视频占满 C 盘。
-- **macOS（Apple Silicon M1/M2/M3/M4 芯片）**：下载 `Lectio_0.3.2_aarch64.dmg`，打开后将 `Lectio` 拖入「应用程序（Applications）」。
-- **macOS（2020 年及更早 Intel 芯片）**：下载 `Lectio_0.3.2_x64.dmg`（支持 macOS 11 Big Sur 及以上），打开后将 `Lectio` 拖入「应用程序」。
+- **macOS（Apple Silicon M1/M2/M3/M4 芯片）**：推荐下载 `Lectio_0.3.2_aarch64.pkg`（双击按系统安装向导直接装入「应用程序」），或下载 `Lectio_0.3.2_aarch64.dmg`（打开后将左侧 `Lectio` 拖入右侧 `Applications`）。
+- **macOS（2020 年及更早 Intel 芯片）**：推荐下载 `Lectio_0.3.2_x64.pkg`（支持 macOS 11 Big Sur 及以上，双击按向导直接安装），或下载 `Lectio_0.3.2_x64.dmg` 拖入「应用程序」。
 
 > [!IMPORTANT]
 > **首次打开的系统安全放行提示**（当前安装包暂未附加商业签名证书）：
@@ -211,12 +211,12 @@ flowchart LR
 | **操作系统** | Windows 10 / 11（64 位）或 macOS 11 Big Sur 及以上（Apple Silicon / Intel） | Windows 依托系统 WebView2；macOS 使用系统原生 WebKit |
 | **内存与硬盘** | 内存 ≥ 8 GB · 可用空间 ≥ 2 GB | 若制作多门课程微课视频，建议数据目录所在盘预留 `5~10 GB` 空间 |
 | **显卡（GPU）** | **不要求独立显卡** | 内置 FFmpeg 采用静帧高压缩方案在 CPU 上合成视频，普通办公笔记本即可流畅运行 |
-| **Office / WPS** | **PDF / 图片免 Office** | 导入 `.ppt` / `.pptx` 需本机已装 PowerPoint、WPS 演示或 LibreOffice 之一 |
+| **Office / WPS** | **免装外部软件（开箱即用）** | 内置纯 Python「PPT → PDF → 图片」转换器与 `pypdfium2`，Windows / macOS 均无需安装 Office 或 LibreOffice（Windows 装有已激活 Office / WPS 时自动优先走原生导出） |
 | **网络连接** | 调用云端模型与在线配音时联网 | 浏览课件、编辑讲义、审校习题、格式校验、导出文档与重拼视频均可离线完成 |
 
 > [!NOTE]
-> **关于 Office 依赖与调用费用的坦诚说明**
-> - **渲染说明**：导入 **`.pdf` 课件**或**幻灯片图片**完全不需要安装任何 Office 软件，由内嵌 `pypdfium2` 直接渲染并提取文字层；导入 `.ppt` / `.pptx` 时按 `PowerPoint → WPS 演示 → LibreOffice` 顺序自动探测。若电脑三者均未安装，把 PPT 另存为 PDF 再导入即可。
+> **关于课件转换与调用费用的坦诚说明**
+> - **零外部依赖转换**：导入 `.pptx`、`.ppt`、`.pdf` 或幻灯片图片均统一走 **PPT → PDF → 图片（`pypdfium2`）** 通道，内嵌纯 Python 高保真转换器（支持母版、渐变文字、玻璃卡片、表格、环形弧与组合图形），macOS 与无 Office 的 Windows 电脑均可开箱即用；Windows 装有已激活的 PowerPoint / WPS 时会自动优先走原生 PDF 导出。
 > - **费用说明**：Lectio 软件本身免费且本地运行，不设账号收费。界面中带 `计费` 标记的操作通过你自己的 API Key 直连对应服务商按官方价结算，软件在「概览」与「任务」页如实记录**真实 Token 用量**。
 
 ---
@@ -227,7 +227,7 @@ flowchart LR
 
 | 导入类型 | 支持格式 | 状态 | 说明与体积上限 |
 | --- | --- | :---: | --- |
-| **演示文稿（PPT）** | `.ppt`、`.pptx` | ✅ 已支持 | 自动提取文字层与内容图位置，按 PowerPoint → WPS → LibreOffice 顺序探测渲染；单文件上限 **`400 MB`** |
+| **演示文稿（PPT）** | `.ppt`、`.pptx` | ✅ 已支持 | 自动提取文字层与内容图，统一走「PPT → PDF → 图片」通道（内置纯 Python 转换器兜底，免 Office / 免 LibreOffice）；单文件上限 **`400 MB`** |
 | **PDF 课件** | `.pdf` | ✅ 已支持 | 免 Office，由内嵌 `pypdfium2` 直接高清渲染并提取文字层；单文件上限 **`400 MB`** |
 | **幻灯片图片** | `.png`、`.jpg`、`.jpeg`、`.webp`、`.bmp` | ✅ 已支持 | 一次多选组为一章，按文件名自然序（`1.png, 2.png, …, 10.png`）自动排序，纯视觉读图生成讲义 |
 | **整课压缩包** | `.zip`、`.7z`、`.rar`、`.tar.gz`、`.tgz`、`.tar.bz2`、`.tar.xz` | ✅ 已支持 | 自动拆出包内各章课件并过滤无关文件，默认按包名新建课程；单文件上限 **`400 MB`**，解压上限 **`4000 MB`** |
@@ -310,8 +310,8 @@ flowchart LR
   - **精准单页操作**：支持「**重新生成本页**」（只重写这一页）、「**课件原文 → 重新识别本页**」（文件提取 / 读图模型识别）、「**重新合成本页**」（仅重做该页音频与分页片段，其余页复用缓存），以及「**历史版本**」预览与可逆还原。
 
 <div align="center">
-  <img src="frontend/screenshots/slides.png" alt="三栏讲义编辑器" width="96%" /><br />
-  <sub><em>三栏讲义编辑器：左侧缩略图，中间幻灯片与音频试听，右侧同步编辑讲义 / 讲稿 / 字幕 / 课件原文</em></sub>
+  <img src="frontend/screenshots/slides.png" alt="三栏讲义与口播讲稿编辑器" width="96%" /><br />
+  <sub><em>三栏讲义与讲稿编辑器：左侧页码缩略图，中间幻灯片与音频试听，右侧同步编辑讲义 / 口播讲稿 / 字幕 / 课件原文</em></sub>
 </div>
 
 #### 常用快捷键
@@ -382,8 +382,8 @@ flowchart LR
 <table>
   <tr>
     <td width="50%" align="center">
-      <img src="frontend/screenshots/exams.png" alt="课程级试卷与库存缺口检测" width="100%" /><br />
-      <sub><strong>课程试卷</strong> · 卷面设置、单卷 / AB 卷切换与题型库存缺口检测</sub>
+      <img src="frontend/screenshots/exams.png" alt="课程级试卷与 AB 卷组卷导出" width="100%" /><br />
+      <sub><strong>课程试卷</strong> · 自动组出单卷 / AB 卷，支持单题换题改分与导出 Word、双向细目表及学习通导入包</sub>
     </td>
     <td width="50%" align="center">
       <img src="frontend/screenshots/tasks.png" alt="任务中心与真实 Token 用量" width="100%" /><br />
@@ -483,7 +483,7 @@ workspace/
 <details>
 <summary><strong>3. 电脑上没装 Microsoft Office 或 WPS 能用吗？</strong></summary>
 
-可以。导入 **`.pdf` 课件** 或 **幻灯片图片** 完全不依赖任何 Office 软件，内置引擎直接渲染并提取文字。导入 **`.ppt` / `.pptx`** 时会自动探测 PowerPoint、WPS 演示或 LibreOffice；若本机三者均未安装，把 PPT 另存为 PDF 再导入即可。
+可以，**完全不需要安装 Office、WPS 或 LibreOffice**。Lectio 已内置纯 Python「PPT → PDF → 图片」高保真转换器与 `pypdfium2` 引擎，无论在 Windows 还是 macOS 上直接导入 `.pptx`、`.ppt`、`.pdf` 或幻灯片图片均可开箱即用；若 Windows 电脑装有已激活的 PowerPoint 或 WPS，会自动优先调用原生接口提速。
 
 </details>
 
@@ -573,7 +573,7 @@ workspace/
 | **SmartScreen 或杀毒软件拦截** | 安装包暂未接入商业代码签名证书 | SmartScreen 点「更多信息 → 仍要运行」；若被杀毒软件隔离，将 `Lectio.exe` 与安装目录加入信任区 |
 | **测试连接失败 / `401` / 余额不足 / 超时** | Base URL 缺失 `/v1`、Key 填错或账户欠费 | 进入「设置 → 模型服务」核对地址与 Key，点「保存并测试」查看文本 / 视觉 / 语音分路诊断结论 |
 | **含图表/公式页面读图失败或报错** | 「视觉模型」误选了纯文本模型 | 在下拉框改选多模态视觉模型（如 `qwen-vl-max`、`glm-4v-plus`、`gpt-4o`），再对异常页点「重新识别本页 → 读图模型识别」 |
-| **导入 `.ppt` / `.pptx` 渲染失败** | 未安装 Office/WPS/LibreOffice 或 COM 弹窗阻塞 | 关闭后台弹窗中的 PowerPoint / WPS 后重试；无办公软件时将课件另存为 `.pdf` 再导入 |
+| **导入 `.ppt` / `.pptx` 出现异常** | 文件损坏或被加密保护 | 若原文件设有打开密码，请先解除保护或导出为 `.pdf` 后导入；正常文件无需安装 Office / LibreOffice |
 | **改了讲稿但视频还是旧声音** | 修改讲稿后尚未重新合成该页音视频 | 在编辑器点「重新合成本页」（<kbd>Ctrl</kbd> + <kbd>Enter</kbd>）或在概览点「重新生成音视频」（未改页自动复用缓存） |
 | **无法更改数据目录** | 后台仍有生成任务正在运行 | 等待任务完成或在「任务」页停止后再迁移数据目录 |
 
@@ -594,8 +594,10 @@ workspace/
 ### 版本记录
 
 - **`v0.3.2`**（当前版本）
+  - 新增 **macOS 双架构原生桌面端**（Apple Silicon M1–M4 + Intel x64，`.pkg` 直接安装向导与 `.dmg` 映像）：原生红绿灯标题栏与 macOS 快捷键适配、独立 Python SSL 根证书自动注入与 ad-hoc 深度签名；
+  - 全面切换为 **免 Office / 免 LibreOffice 的「PPT → PDF → 图片」全平台统一通道**：内置纯 Python 高保真 `PPTX/PPT → PDF` 转换器（还原母版、线性渐变文字与玻璃卡片、环形弧/多边形矢量图、表格与内嵌图片），彻底移除渲染引擎弹窗拦截；
   - 新增**应用内自动更新**（`tauri-plugin-updater`）：启动后静默探新版本，支持顶栏新版本胶囊与「设置 → 关于 → 检查更新」后台边备课边下载、Ed25519 签名校验、运行中任务防误断提醒及一键重启升级；
-  - 强化 NSIS 覆盖安装与卸载防占用机制：自动关闭主程序、精准终止内嵌 `lectio-backend.exe` 进程树并清理旧版运行库，彻底杜绝文件占用报错。
+  - 强化失败页提示与一键自动重试机制（概览页醒目红条提示失败页数与原因、点重新生成自动重跑失败页并复用成功页缓存），修复 macOS WebKit 下微课视频未播放前黑屏问题，并加固 Windows NSIS 覆盖升级防占用机制。
 - **`v0.3.1`**
   - 全面升级五题型命题、知识点挂标、独立解析重写、知识点抽取、图像转写等 13 个核心提示词；
   - 新增题干自包含检查、去草稿独白与判断题自洽校验、防模板扎堆剪枝重试、近似去重与纯 Python 客观题沙箱验题护栏；
@@ -631,14 +633,21 @@ workspace/
 
 Lectio 采用 **桌面壳（Tauri 2 / Rust） + 前端界面（Vue 3 + TypeScript + Element Plus） + 本机后端（Python 3.11+ / Flask + 标准库优先核心引擎）** 三层解耦架构，同一套后端内核同时支撑桌面端 Sidecar 服务与独立命令行（CLI）。
 
-#### 1. 运行或构建 Windows 桌面端
+#### 1. 运行或构建桌面端（Windows / macOS）
 
-需 Windows 10/11 x64、Node.js ≥ 20、Python ≥ 3.11、Rust（MSVC）与 VS 2022 Build Tools（C++ 工具集）：
+需 Node.js ≥ 20、Python ≥ 3.11、Rust 工具链（Windows 另需 VS 2022 Build Tools C++ 工具集，macOS 需 Xcode Command Line Tools）：
 
 ```powershell
+# Windows
 cd desktop
 .\dev.cmd      # 开发态一键启动
 .\build.cmd    # 构建安装包至 desktop/src-tauri/target/release/bundle/nsis/
+```
+
+```bash
+# macOS（同时产出 .pkg 直接安装向导包与 .dmg 拖拽引导映像）
+cd desktop
+bash build.sh  # 产物位于 desktop/dist-macos/
 ```
 
 #### 2. 前后端分离开发（浏览器访问）

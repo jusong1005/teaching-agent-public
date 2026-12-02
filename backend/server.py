@@ -472,6 +472,9 @@ def _engines() -> tuple[list[dict[str, Any]], str | None, str]:
     lo_missing = (([] if soffice else ["未安装 LibreOffice"])
                   + ([] if ppt_mod.has_pypdfium2() else ["缺少 pypdfium2"])
                   + ([] if ppt_mod.has_pillow() else ["缺少 Pillow"]))
+    builtin_missing = (([] if ppt_mod.has_python_pptx() else ["缺少 python-pptx"])
+                       + ([] if ppt_mod.has_pypdfium2() else ["缺少 pypdfium2"])
+                       + ([] if ppt_mod.has_pillow() else ["缺少 Pillow"]))
     engines = [
         {
             "id": "powerpoint",
@@ -479,7 +482,7 @@ def _engines() -> tuple[list[dict[str, Any]], str | None, str]:
             "available": not pp_missing,
             "version": powerpoint or "未检测到",
             "reason": "、".join(pp_missing),
-            "note": "保真度最高，装了 Office 时优先使用",
+            "note": "保真度最高，装了 Office 时优先导出 PDF 再转图片",
         },
         {
             "id": "wps",
@@ -487,7 +490,7 @@ def _engines() -> tuple[list[dict[str, Any]], str | None, str]:
             "available": not wps_missing,
             "version": wps[1] if wps else "未检测到",
             "reason": "、".join(wps_missing),
-            "note": "没装 Office、装了 WPS 时使用",
+            "note": "没装 Office、装了 WPS 时导出 PDF 再转图片",
         },
         {
             "id": "libreoffice",
@@ -495,7 +498,15 @@ def _engines() -> tuple[list[dict[str, Any]], str | None, str]:
             "available": not lo_missing,
             "version": soffice or "未安装",
             "reason": "、".join(lo_missing),
-            "note": "没装 Office 时使用（转 PDF 再逐页出图），版式可能与 PowerPoint 略有出入",
+            "note": "装有 LibreOffice 时转 PDF 再逐页出图",
+        },
+        {
+            "id": "builtin",
+            "name": "内置 PDF 转换",
+            "available": not builtin_missing,
+            "version": "内置",
+            "reason": "、".join(builtin_missing),
+            "note": "免安装外部软件，直接将 PPT 转为 PDF 再逐页生成图片",
         },
     ]
     try:

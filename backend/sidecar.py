@@ -24,6 +24,9 @@ COMMANDS = ("serve", "cli")
 
 
 def main(argv: list[str] | None = None) -> int:
+    import lectio
+
+    lectio.ensure_ssl_certs()
     args = list(sys.argv[1:] if argv is None else argv)
     command = args.pop(0) if args and args[0] in COMMANDS else "serve"
     if command == "cli":

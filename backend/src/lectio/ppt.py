@@ -133,12 +133,26 @@ RENDERER_ENV = "LECTIO_RENDERER"
 #: soffice 不在常见位置时，用这个环境变量指过去（soffice.exe 的完整路径）
 SOFFICE_ENV = "LECTIO_SOFFICE"
 
-#: 按优先级排：auto 时先试 PowerPoint（保真度最高），再试 WPS，最后 LibreOffice
-RENDERERS = ("powerpoint", "wps", "libreoffice")
-RENDERER_LABELS = {"powerpoint": "PowerPoint", "wps": "WPS", "libreoffice": "LibreOffice"}
-_RENDERER_ALIASES = {"com": "powerpoint", "ppt": "powerpoint", "office": "powerpoint",
-                     "kingsoft": "wps", "wpp": "wps",
-                     "lo": "libreoffice", "soffice": "libreoffice"}
+#: 按优先级排：auto 时先试 PowerPoint / WPS / LibreOffice（导出 PDF 后转图），最后使用内置纯 Python（PPT → PDF → 图片）兜底
+RENDERERS = ("powerpoint", "wps", "libreoffice", "builtin")
+RENDERER_LABELS = {
+    "powerpoint": "PowerPoint",
+    "wps": "WPS",
+    "libreoffice": "LibreOffice",
+    "builtin": "内置 PDF 转换",
+}
+_RENDERER_ALIASES = {
+    "com": "powerpoint",
+    "ppt": "powerpoint",
+    "office": "powerpoint",
+    "kingsoft": "wps",
+    "wpp": "wps",
+    "lo": "libreoffice",
+    "soffice": "libreoffice",
+    "pdf": "builtin",
+    "pdfium": "builtin",
+    "python": "builtin",
+}
 
 #: WPS 演示注册的自动化 ProgID：新版是 KWPP，个别旧版是 WPP
 WPS_PROGIDS = ("KWPP.Application", "WPP.Application")
@@ -321,6 +335,13 @@ def renderer_problems(name: str) -> list[str]:
             problems.append("缺少 pypdfium2（pip install pypdfium2），用来把 PDF 逐页转成图片")
         if not has_pillow():
             problems.append("缺少 Pillow（pip install Pillow），用来保存 PNG")
+    elif name == "builtin":
+        if not has_python_pptx():
+            problems.append("缺少 python-pptx（pip install python-pptx）")
+        if not has_pypdfium2():
+            problems.append("缺少 pypdfium2（pip install pypdfium2），用来把 PDF 逐页转成图片")
+        if not has_pillow():
+            problems.append("缺少 Pillow（pip install Pillow），用来生成 PDF 与 PNG")
     else:
         raise ValueError(f"不认识的渲染引擎：{name}")
     return problems
@@ -332,11 +353,11 @@ def available_renderers() -> list[str]:
 
 
 def requested_renderer(value: str | None = None) -> str:
-    """调用方 / 环境变量要求的引擎：auto、powerpoint 或 libreoffice。"""
+    """调用方 / 环境变量要求的引擎：auto / powerpoint / wps / libreoffice / builtin。"""
     raw = (value or os.environ.get(RENDERER_ENV) or "auto").strip().lower()
     name = _RENDERER_ALIASES.get(raw, raw)
     if name != "auto" and name not in RENDERERS:
-        raise RenderError(f"不认识的渲染引擎：{raw}（可选 auto / powerpoint / libreoffice）")
+        raise RenderError(f"不认识的渲染引擎：{raw}（可选 auto / powerpoint / wps / libreoffice / builtin）")
     return name
 
 
@@ -1066,6 +1087,7 @@ def wps_render(app, ppt_path: Path, work_dir: Path, width: int = RENDER_WIDTH,
     try:
         prs = _open_readonly(app, ppt_path)
         count = int(prs.Slides.Count)
+        _raise_if_cancelled()
         try:
             setup = prs.PageSetup
             w, h = _fit(float(setup.SlideWidth), float(setup.SlideHeight), width, height)
@@ -1102,7 +1124,7 @@ def wps_render(app, ppt_path: Path, work_dir: Path, width: int = RENDER_WIDTH,
         _close_quietly(prs)
 
 
-# ---------------------------------------------------------------- 三个引擎的统一入口
+# ---------------------------------------------------------------- 转换引擎统一入口
 #
 # 签名一致：拿到「还缺什么」（pptx 为 None = 缺文字层的来源；pngs 为空 = 缺渲染图），
 # 补齐后返回 (pptx, pngs)。已有的东西原样带回，不重做。
@@ -1152,10 +1174,37 @@ def _render_with_wps(ppt_path: Path, work_dir: Path, width: int, height: int,
     return pptx, pngs
 
 
+def _render_with_builtin(ppt_path: Path, work_dir: Path, width: int, height: int,
+                         pptx: Path | None, pngs: list[Path]) -> tuple[Path | None, list[Path]]:
+    """纯 Python 内置路线：PPT / PPTX → PDF → pypdfium2 逐页转图片，无需安装任何外部软件。"""
+    from . import ppt_pdf
+
+    if not pngs:
+        pdf_path = Path(work_dir) / "pdf" / (Path(ppt_path).stem + ".pdf")
+        pdf_path.parent.mkdir(parents=True, exist_ok=True)
+        if not _nonempty(pdf_path):
+            src_pptx = pptx if (pptx is not None and Path(pptx).is_file()) else None
+            if src_pptx is None and Path(ppt_path).suffix.lower() == ".pptx":
+                src_pptx = Path(ppt_path)
+            if src_pptx is not None:
+                ppt_pdf.convert_pptx_to_pdf(src_pptx, pdf_path, width, height)
+            elif Path(ppt_path).suffix.lower() == ".ppt" and is_ole_ppt(ppt_path):
+                ole_texts = extract_text_via_ole_ppt(ppt_path)
+                ppt_pdf.convert_texts_to_pdf(ole_texts, pdf_path, width, height)
+            else:
+                raise RenderError(f"无法直接解析课件格式：{Path(ppt_path).name}")
+        pngs = render_pdf_pages(pdf_path, Path(work_dir) / "png", width, height)
+    return pptx, pngs
+
+
 def _runner(name: str):
     # 调用时再查：测试可以替换 `_render_with_*`
-    return {"powerpoint": _render_with_powerpoint, "wps": _render_with_wps,
-            "libreoffice": _render_with_libreoffice}[name]
+    return {
+        "powerpoint": _render_with_powerpoint,
+        "wps": _render_with_wps,
+        "libreoffice": _render_with_libreoffice,
+        "builtin": _render_with_builtin,
+    }[name]
 
 
 def _run_engine(name: str, timeout: float, *args):

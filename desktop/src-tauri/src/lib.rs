@@ -505,7 +505,12 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
                 show_main_window(tray.app_handle());
             }
         });
-    if let Some(icon) = app.default_window_icon() {
+    if cfg!(target_os = "macos") {
+        // macOS 顶部菜单栏使用 44×44 Retina 单色模板图标，自动随系统浅/深色反色
+        tray = tray
+            .icon(tauri::include_image!("icons/tray-macos-template.png"))
+            .icon_as_template(true);
+    } else if let Some(icon) = app.default_window_icon() {
         tray = tray.icon(icon.clone());
     }
     tray.build(app)?;

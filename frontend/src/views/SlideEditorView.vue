@@ -629,7 +629,7 @@ watch(
 /** 要合成音频时先看语音合成配好没有，没配好就别发任务，直接说去哪配 */
 function ttsBlocked(): boolean {
   if (!providerStore.ttsProblem) return false
-  ElMessage.warning(`${providerStore.ttsProblem}，请在「设置 → 模型服务 → 模型分配」中配置`)
+  ElMessage.warning(`${providerStore.ttsProblem}，请在「设置 → 模型服务 → 语音合成」中配置`)
   return true
 }
 

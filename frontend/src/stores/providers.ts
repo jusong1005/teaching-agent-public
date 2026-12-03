@@ -6,12 +6,21 @@ import {
   type ClonedVoice,
   type ProviderSettings,
   type ProviderTestPart,
+  type ProviderTestScope,
   type ScriptStyle,
   type ScriptStylePreset,
   type TaskThinking,
   type TaskThinkingMode,
 } from '@/api/client'
-import { localStamp, providerFromPreset, providerPresets, type ProviderConfig, type ProviderPreset } from '@/config/providers'
+import {
+  localStamp,
+  providerFromPreset,
+  providerPresets,
+  testSummary,
+  type ProviderConfig,
+  type ProviderPreset,
+  type ProviderTestParts,
+} from '@/config/providers'
 import {
   EDGE_PROVIDER_ID,
   ENGINE_DEFAULT_VOICE,
@@ -49,10 +58,18 @@ type PersistedShape = {
 let seq = 1
 const newId = () => `p-${Date.now().toString(36)}-${seq++}`
 
-/** 第一次打开时的默认状态：填了预设、**没有 Key**（老师必须自己填一把才能真跑） */
+export interface ScopedTestOutcome {
+  ok: boolean
+  tone: 'ok' | 'warn' | 'bad'
+  text: string
+  latencyMs?: number
+}
+
+/** 第一次打开时的默认状态：预置 DeepSeek（文本与视觉推荐）与阿里云百炼（语音合成推荐），均未填 Key */
 function firstRunItems(): ProviderConfig[] {
-  const item = providerFromPreset('dashscope', 'p-dashscope')
-  return [{ ...item, isDefault: true }]
+  const deepseek = { ...providerFromPreset('deepseek', 'p-deepseek'), isDefault: true }
+  const dashscope = providerFromPreset('dashscope', 'p-dashscope')
+  return [deepseek, dashscope]
 }
 
 function messageOf(error: unknown): string {
@@ -70,8 +87,8 @@ function messageOf(error: unknown): string {
 export const useProviderStore = defineStore('providers', {
   state: () => ({
     items: firstRunItems(),
-    /** 模型分工：provider id。语音合成只认这里分配的那家（阿里云百炼或 DeepSeek），不自动换 */
-    roles: { text: 'p-dashscope', vision: 'p-dashscope', tts: 'p-dashscope' } as Roles,
+    /** 模型分工：文本与视觉默认推荐 DeepSeek，语音合成默认推荐阿里云百炼（千问 3.1） */
+    roles: { text: 'p-deepseek', vision: 'p-deepseek', tts: 'p-dashscope' } as Roles,
     /** 出题的思考设置（以后端为准） */
     taskThinking: { exercise: 'inherit' } as TaskThinking,
     /** 各语音合成引擎的默认音色（老师设置过的优先，切换服务商时各自保留） */
@@ -86,6 +103,7 @@ export const useProviderStore = defineStore('providers', {
     scriptStyle: { preset: 'natural', customPrompt: '' } as ScriptStyle,
     presets: providerPresets as ProviderPreset[],
     testing: '' as string,
+    testingScope: '' as ProviderTestScope | '',
     /** 每个服务商通过 GET /models 拉取到的该 Key 全部可用模型（仅会话内存缓存） */
     remoteModels: {} as Record<string, string[]>,
     /** 正在拉取模型列表的服务商状态 */
@@ -292,7 +310,7 @@ export const useProviderStore = defineStore('providers', {
           // 全新空数据目录（卸载重装或清数据后）：清掉旧 WebView2 localStorage 残留，以干净默认预设初始化
           if (saved.setupDone === false) {
             this.items = firstRunItems()
-            this.roles = { text: 'p-dashscope', vision: 'p-dashscope', tts: 'p-dashscope' }
+            this.roles = { text: 'p-deepseek', vision: 'p-deepseek', tts: 'p-dashscope' }
             this.taskThinking = { exercise: 'inherit' }
             this.defaultVoices = { ...ENGINE_DEFAULT_VOICE }
             this.clonedVoices = []
@@ -375,21 +393,25 @@ export const useProviderStore = defineStore('providers', {
           customPrompt: String(saved.scriptStyle.customPrompt ?? ''),
         }
       }
-      const ttsUsable = (pid?: string) =>
+      const ttsAssignedValid = (pid?: string) =>
         pid === EDGE_PROVIDER_ID ||
-        Boolean(pid && this.items.some((p) => p.id === pid && p.enabled && p.keySet && Boolean(ttsEngineOf(p.baseUrl, p.ttsModel))))
-      if (saved.roles.tts && ttsUsable(saved.roles.tts)) {
+        Boolean(pid && this.items.some((p) => p.id === pid && p.enabled && Boolean(ttsEngineOf(p.baseUrl, p.ttsModel))))
+      if (saved.roles.tts && ttsAssignedValid(saved.roles.tts)) {
+        // 只要当前选中的语音服务商依然存在且具备语音能力，无论是否已填 Key 都保留用户的明确选择，不偷偷切走
         this.roles.tts = saved.roles.tts
       } else {
-        // 语音合成单独分配：若后端未保存或当前指向的服务商尚未配置有效 Key，优先自动切到已有 Key 的百炼 → DeepSeek → 兼容服务商
+        // 仅当后端未指定或所指服务商已删除/不支持语音时，按优先级回落：已有 Key 的百炼 → DeepSeek → 兼容服务商 → 任意候选
         const withKey = (engine: Exclude<TtsEngine, 'edge'>) =>
           this.items.find((p) => p.enabled && p.keySet && ttsEngineOf(p.baseUrl, p.ttsModel) === engine)
+        const byEngine = (engine: Exclude<TtsEngine, 'edge'>) =>
+          this.items.find((p) => p.enabled && ttsEngineOf(p.baseUrl, p.ttsModel) === engine)
         const picked =
           withKey('qwen') ??
           withKey('deepseek') ??
           withKey('openai') ??
-          this.items.find((p) => p.id === saved.roles.tts && ttsEngineOf(p.baseUrl, p.ttsModel)) ??
-          this.items.find((p) => p.id === this.roles.tts && ttsEngineOf(p.baseUrl, p.ttsModel))
+          byEngine('qwen') ??
+          byEngine('deepseek') ??
+          byEngine('openai')
         this.roles.tts = picked?.id ?? (saved.roles.tts || '')
         if (picked && picked.id !== saved.roles.tts) void this.push()
       }
@@ -478,7 +500,7 @@ export const useProviderStore = defineStore('providers', {
     },
 
     /** `baseUrl` 不给就用预设的地址；给了就用它（走代理、换地域、自建网关） */
-    addProvider(presetId: string, baseUrl?: string): string {
+    addProvider(presetId: string, baseUrl?: string, ttsModel?: string): string {
       const preset = this.presets.find((p) => p.id === presetId) ?? this.presets[0]
       const id = newId()
       const isFirst = this.items.length === 0
@@ -490,7 +512,7 @@ export const useProviderStore = defineStore('providers', {
         keySet: false,
         textModel: preset.textModels[0] ?? '',
         visionModel: preset.visionModels[0] ?? '',
-        ttsModel: preset.ttsModels?.[0] ?? '',
+        ttsModel: (ttsModel ?? '').trim() || (preset.ttsModels?.[0] ?? ''),
         thinking: preset.thinking ?? 'auto',
         enabled: true,
         isDefault: isFirst,
@@ -505,15 +527,22 @@ export const useProviderStore = defineStore('providers', {
       const item = this.items.find((p) => p.id === id)
       if (!item) return
       Object.assign(item, patch)
-      // 改了地址或模型，之前的测试结果就不算数了
-      if (patch.baseUrl !== undefined || patch.textModel !== undefined || patch.visionModel !== undefined || patch.ttsModel !== undefined) {
+      if (patch.baseUrl !== undefined) {
         item.status = 'untested'
         item.testedAt = undefined
         item.latencyMs = undefined
         item.testParts = undefined
-      }
-      if (patch.baseUrl !== undefined) {
         delete this.remoteModels[id]
+      } else if (patch.textModel !== undefined || patch.visionModel !== undefined || patch.ttsModel !== undefined) {
+        item.status = 'untested'
+        item.testedAt = undefined
+        if (item.testParts) {
+          const nextParts: ProviderTestParts = { ...item.testParts }
+          if (patch.textModel !== undefined) delete nextParts.text
+          if (patch.visionModel !== undefined) delete nextParts.vision
+          if (patch.ttsModel !== undefined) delete nextParts.tts
+          item.testParts = nextParts.text || nextParts.vision || nextParts.tts ? nextParts : undefined
+        }
       }
       this.save()
     },
@@ -521,10 +550,13 @@ export const useProviderStore = defineStore('providers', {
     /**
      * 存 Key：交给后端加密入库。返回空串表示成功，否则是给老师看的失败原因。
      * 明文不留在界面这边。
+     * `opts.scope` 控制自动兜底分工的范围：例如在「语音合成」模块存 Key 时绝不改写文本/视觉分工，
+     * 在「文本与视觉」模块存 Key 时也绝不抢占语音合成分工。
      */
-    async setKey(id: string, key: string): Promise<string> {
+    async setKey(id: string, key: string, opts: { scope?: ProviderTestScope | 'none' } = {}): Promise<string> {
       const item = this.items.find((p) => p.id === id)
       if (!item) return '服务商不存在'
+      const scope = opts.scope ?? 'all'
       // 后端得先认识这家服务商，才能给它存 Key
       this.persistLocal()
       if (!(await this.push())) return `保存失败：${this.syncError}`
@@ -535,19 +567,29 @@ export const useProviderStore = defineStore('providers', {
         item.keyTail = mine?.keyTail || undefined
         item.status = 'untested'
         item.lastError = undefined
-        // 填了有效 Key：分工若为空或仍指着没有有效 Key 的服务商，自动切到这家（阿里云百炼优先接管未配 Key 的语音合成）
-        if (item.keySet) {
+        item.testParts = undefined
+        if (item.keySet && scope !== 'none') {
           const usable = (pid: string) => this.items.some((p) => p.id === pid && p.enabled && p.keySet)
           const ttsUsable = (pid: string) =>
             pid === EDGE_PROVIDER_ID ||
             this.items.some((p) => p.id === pid && p.enabled && p.keySet && Boolean(ttsEngineOf(p.baseUrl, p.ttsModel)))
-          if (!usable(this.roles.text)) this.roles.text = id
-          if (!usable(this.roles.vision) && item.visionModel) this.roles.vision = id
-          const engine = ttsEngineOf(item.baseUrl, item.ttsModel)
-          if (engine === 'qwen' && (!this.roles.tts || !ttsUsable(this.roles.tts))) {
-            this.roles.tts = id
-          } else if (engine && (!this.roles.tts || !ttsUsable(this.roles.tts))) {
-            this.roles.tts = id
+          if (scope === 'all') {
+            if (!usable(this.roles.text)) this.roles.text = id
+            if (!usable(this.roles.vision) && item.visionModel) this.roles.vision = id
+            const engine = ttsEngineOf(item.baseUrl, item.ttsModel)
+            if (engine && (!this.roles.tts || !ttsUsable(this.roles.tts))) {
+              this.roles.tts = id
+            }
+          } else if (scope === 'llm') {
+            if (!this.roles.text) this.roles.text = id
+            if (!this.roles.vision && item.visionModel) this.roles.vision = id
+          } else if (scope === 'text') {
+            if (!this.roles.text) this.roles.text = id
+          } else if (scope === 'vision') {
+            if (!this.roles.vision) this.roles.vision = id
+          } else if (scope === 'tts') {
+            const engine = ttsEngineOf(item.baseUrl, item.ttsModel)
+            if (engine && !this.roles.tts) this.roles.tts = id
           }
         }
         this.save()
@@ -726,46 +768,120 @@ export const useProviderStore = defineStore('providers', {
 
     /**
      * 「测试连接」：后端用已存的 Key **真发一次**最小请求（花几十个 token）。
-     *
-     * 这里经历过两版假的：最早 Key 够长就显示「连接正常 · 398 ms」；后来改成只查格式、
-     * 如实标 `unverified`。现在 Key 在后端，终于能真测了。后端不在时仍然只查必填项。
+     * `scope` 隔离测试范围（`llm` 仅测文本+视觉、`text` 仅测文本、`vision` 仅测视觉、`tts` 仅测语音合成）。
      */
-    async testProvider(id: string) {
+    async testProvider(id: string, scope: ProviderTestScope = 'all'): Promise<ScopedTestOutcome> {
       const item = this.items.find((p) => p.id === id)
-      if (!item) return
+      if (!item) return { ok: false, tone: 'bad', text: '服务商不存在' }
       this.testing = id
-      item.latencyMs = undefined
-      item.lastError = undefined
-      item.testParts = undefined
+      this.testingScope = scope
+      if (scope === 'all') {
+        item.latencyMs = undefined
+        item.lastError = undefined
+        item.testParts = undefined
+      }
       try {
         if (!item.keySet) {
           item.status = 'failed'
           item.lastError = '尚未配置 API Key'
-        } else if (!item.baseUrl) {
+          return { ok: false, tone: 'bad', text: '尚未配置 API Key' }
+        }
+        if (!item.baseUrl) {
           item.status = 'failed'
           item.lastError = 'Base URL 为空'
-        } else if (!(await this.push())) {
-          item.status = 'unverified'
-          item.lastError = `无法测试连接：${this.syncError}`
-        } else {
-          const result = await api.testProvider(id)
-          item.status = result.ok ? 'ok' : 'failed'
-          item.latencyMs = Math.round(result.seconds * 1000)
-          item.lastError = result.ok ? undefined : result.error
-          // 文本、视觉与语音合成各测一次，界面分开显示：比如纯文本模型不支持读图或只开了语音权限
-          const view = (part: ProviderTestPart | null | undefined) =>
-            part ? { ok: part.ok, ms: Math.round(part.seconds * 1000), reason: part.reason || part.error } : undefined
-          item.testParts =
-            result.text || result.vision || result.tts
-              ? { text: view(result.text), vision: view(result.vision), tts: view(result.tts) }
-              : undefined
+          return { ok: false, tone: 'bad', text: 'Base URL 为空' }
         }
+        if (!(await this.push())) {
+          item.status = 'unverified'
+          const msg = `无法测试连接：${this.syncError}`
+          item.lastError = msg
+          return { ok: false, tone: 'warn', text: msg }
+        }
+        const result = await api.testProvider(id, scope)
+        const latencyMs = Math.round(result.seconds * 1000)
+        item.status = result.ok ? 'ok' : 'failed'
+        item.latencyMs = latencyMs
+        item.lastError = result.ok ? undefined : result.error
+
+        const view = (part: ProviderTestPart | null | undefined) =>
+          part ? { ok: part.ok, ms: Math.round(part.seconds * 1000), reason: part.reason || part.error } : undefined
+        const nextParts: ProviderTestParts = scope === 'all' ? {} : { ...(item.testParts ?? {}) }
+        if (scope === 'all' || scope === 'llm' || scope === 'text') nextParts.text = view(result.text)
+        if (scope === 'all' || scope === 'llm' || scope === 'vision') nextParts.vision = view(result.vision)
+        if (scope === 'all' || scope === 'tts') nextParts.tts = view(result.tts)
+        item.testParts = nextParts.text || nextParts.vision || nextParts.tts ? nextParts : undefined
+
+        if (scope === 'tts') {
+          const speech = view(result.tts)
+          if (speech) {
+            return speech.ok
+              ? { ok: true, tone: 'ok', text: `语音合成正常 · 延迟 ${speech.ms} ms`, latencyMs: speech.ms }
+              : { ok: false, tone: 'bad', text: `语音合成不可用：${speech.reason}`, latencyMs: speech.ms }
+          }
+          return result.ok
+            ? { ok: true, tone: 'ok', text: `语音合成正常 · 延迟 ${latencyMs} ms`, latencyMs }
+            : { ok: false, tone: 'bad', text: result.error || '语音合成测试未通过', latencyMs }
+        }
+
+        if (scope === 'text') {
+          const t = view(result.text)
+          if (t) {
+            return t.ok
+              ? { ok: true, tone: 'ok', text: `文本模型正常 · 延迟 ${t.ms} ms`, latencyMs: t.ms }
+              : { ok: false, tone: 'bad', text: `文本模型不可用：${t.reason}`, latencyMs: t.ms }
+          }
+          return result.ok
+            ? { ok: true, tone: 'ok', text: `文本模型正常 · 延迟 ${latencyMs} ms`, latencyMs }
+            : { ok: false, tone: 'bad', text: result.error || '文本模型测试未通过', latencyMs }
+        }
+
+        if (scope === 'vision') {
+          const v = view(result.vision)
+          if (v) {
+            return v.ok
+              ? { ok: true, tone: 'ok', text: `视觉模型正常 · 延迟 ${v.ms} ms`, latencyMs: v.ms }
+              : { ok: false, tone: 'bad', text: `视觉模型不可用：${v.reason}`, latencyMs: v.ms }
+          }
+          return result.ok
+            ? { ok: true, tone: 'ok', text: `视觉模型正常 · 延迟 ${latencyMs} ms`, latencyMs }
+            : { ok: false, tone: 'bad', text: result.error || '视觉模型测试未通过', latencyMs }
+        }
+
+        if (scope === 'llm') {
+          const llmParts: ProviderTestParts = { text: view(result.text), vision: view(result.vision) }
+          const summary = testSummary({ testParts: llmParts })
+          if (result.ok) {
+            return {
+              ok: true,
+              tone: 'ok',
+              text: summary
+                ? `${summary} · 延迟 ${latencyMs} ms`
+                : `文本模型正常 · 延迟 ${latencyMs} ms`,
+              latencyMs,
+            }
+          }
+          return { ok: false, tone: 'bad', text: summary ?? (result.error || '测试未通过'), latencyMs }
+        }
+
+        const summary = testSummary(item)
+        if (result.ok) {
+          return {
+            ok: true,
+            tone: 'ok',
+            text: summary ? `${summary} · 延迟 ${latencyMs} ms` : `连接正常 · 延迟 ${latencyMs} ms`,
+            latencyMs,
+          }
+        }
+        return { ok: false, tone: 'bad', text: summary ?? (result.error || '测试未通过'), latencyMs }
       } catch (error) {
+        const msg = messageOf(error)
         item.status = 'failed'
-        item.lastError = messageOf(error)
+        item.lastError = msg
+        return { ok: false, tone: 'bad', text: msg }
       } finally {
         item.testedAt = localStamp()
         this.testing = ''
+        this.testingScope = ''
         this.persistLocal()
       }
     },

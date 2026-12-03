@@ -246,7 +246,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--tts", action="store_true",
                     help="把讲稿逐页合成成音频（联网；默认千问语音合成，要阿里云百炼的 Key）")
     ap.add_argument("--voice", default="",
-                    help=f"音色。不传就用「设置 → 模型服务 → 模型分配 → 语音合成」那家的默认音色"
+                    help=f"音色。不传就用「设置 → 模型服务 → 语音合成」那家的默认音色"
                          f"（阿里云百炼是千问「墨讲师」{DEFAULT_VOICE}，DeepSeek 是 stella）；"
                          f"qwen: 开头的是千问音色（见 lectio/tts_qwen.py 的 VOICES），stella / tide 是 DeepSeek 的女声 / 男声，"
                          f"这两种计费、不能调语速，音色和分配的那家要对得上；"

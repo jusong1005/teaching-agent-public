@@ -9,7 +9,8 @@ import { ElMessage } from 'element-plus'
 
 import AppIcon from '@/components/AppIcon.vue'
 import VoicePreviewButton from '@/components/VoicePreviewButton.vue'
-import type { ClonedVoice } from '@/api/client'
+import { ApiError, api, type ClonedVoice } from '@/api/client'
+import { isDesktop, onFilesDropped } from '@/lib/desktop'
 import { useProviderStore } from '@/stores/providers'
 
 const props = withDefaults(
@@ -32,6 +33,7 @@ const router = useRouter()
 const providers = useProviderStore()
 
 const ACCEPT_EXT = '.wav,.mp3,.m4a,.aac,.ogg,.opus,.flac,.webm,.mp4,.mov'
+const AUDIO_EXT_RE = /\.(wav|mp3|m4a|aac|ogg|opus|flac|webm|mp4|mov)$/i
 const MAX_RECORD_SEC = 55
 const SAMPLE_SCRIPTS = [
   '各位同学大家好，欢迎来到今天的课程。接下来我们结合课件内容，循序渐进地梳理这一节的核心概念与典型案例，帮助大家真正做到融会贯通。',
@@ -57,9 +59,67 @@ const recordedMime = ref('')
 // 上传状态
 const fileInput = ref<HTMLInputElement | null>(null)
 const dragOver = ref(false)
+const loadingLocalFile = ref(false)
 const pickedFile = ref<File | null>(null)
 const pickedDuration = ref<number | null>(null)
 const uploadError = ref('')
+
+let stopDesktopDrop: (() => void) | null = null
+let desktopDropGen = 0
+
+function releaseDesktopDrop() {
+  desktopDropGen += 1
+  if (stopDesktopDrop) {
+    stopDesktopDrop()
+    stopDesktopDrop = null
+  }
+  dragOver.value = false
+}
+
+async function attachDesktopDrop() {
+  if (!isDesktop) return
+  releaseDesktopDrop()
+  const gen = desktopDropGen
+  const stop = await onFilesDropped({
+    hover: (over) => {
+      if (canClone.value && !created.value && !submitting.value) {
+        dragOver.value = over
+      }
+    },
+    drop: (paths) => {
+      void handleDesktopDrop(paths)
+    },
+  })
+  if (gen !== desktopDropGen) {
+    stop()
+    return
+  }
+  stopDesktopDrop = stop
+}
+
+async function handleDesktopDrop(paths: string[]) {
+  dragOver.value = false
+  if (!canClone.value || created.value || submitting.value || !paths.length) return
+  if (mode.value !== 'upload') {
+    mode.value = 'upload'
+  }
+  const targetPath = paths.find((p) => AUDIO_EXT_RE.test(p))
+  if (!targetPath) {
+    uploadError.value = '仅支持 WAV / MP3 / M4A / AAC / OGG / FLAC / WebM / MP4 音频文件'
+    return
+  }
+  uploadError.value = ''
+  submitError.value = ''
+  loadingLocalFile.value = true
+  try {
+    const file = await api.readLocalVoiceSample(targetPath)
+    applyPickedFile(file)
+  } catch (error) {
+    uploadError.value = error instanceof ApiError ? error.message : `读取音频失败：${String(error)}`
+  } finally {
+    loadingLocalFile.value = false
+  }
+}
 
 // 共用试听与提交状态
 const previewUrl = ref('')
@@ -181,12 +241,16 @@ function resetState() {
 watch(
   () => props.modelValue,
   (open) => {
-    if (open) resetState()
-    else {
+    if (open) {
+      resetState()
+      void attachDesktopDrop()
+    } else {
+      releaseDesktopDrop()
       releaseMic()
       revokePreview()
     }
   },
+  { immediate: true },
 )
 
 watch(mode, () => {
@@ -328,6 +392,10 @@ function applyPickedFile(file: File | null | undefined) {
   pickedDuration.value = null
   revokePreview()
   if (!file) return
+  if (!AUDIO_EXT_RE.test(file.name)) {
+    uploadError.value = '仅支持 WAV / MP3 / M4A / AAC / OGG / FLAC / WebM / MP4 音频文件'
+    return
+  }
   if (file.size > 20 * 1024 * 1024) {
     uploadError.value = '音频文件超过 20 MB，请截取 10～20 秒左右的清晰人声片段'
     return
@@ -389,10 +457,11 @@ function close() {
 
 function goSettings() {
   close()
-  void router.push('/settings')
+  void router.push('/settings?item=tts')
 }
 
 onBeforeUnmount(() => {
+  releaseDesktopDrop()
   releaseMic()
   revokePreview()
 })
@@ -414,7 +483,7 @@ onBeforeUnmount(() => {
         <div class="vc-guard-txt">
           <b>需要先启用阿里云百炼语音合成</b>
           <p>
-            专属声音复刻依托阿里云百炼千问语音 3.1（<code>qwen-audio-3.1-tts-flash</code>）。请先在「设置 → 模型服务 → 模型分配」将语音合成设为阿里云百炼并填写 API Key。
+            专属声音复刻依托阿里云百炼千问语音 3.1（<code>qwen-audio-3.1-tts-flash</code>）。请先在「设置 → 模型服务 → 语音合成」中选择阿里云百炼并填写 API Key。
           </p>
         </div>
         <el-button size="small" type="primary" plain @click="goSettings">前往设置</el-button>
@@ -537,12 +606,14 @@ onBeforeUnmount(() => {
               :accept="ACCEPT_EXT"
               @change="onFileChange"
             />
-            <button type="button" class="drop-btn" :disabled="submitting" @click="chooseFile">
+            <button type="button" class="drop-btn" :disabled="submitting || loadingLocalFile" @click="chooseFile">
               <span class="drop-ico">
-                <AppIcon :name="pickedFile ? 'music' : 'upload'" :size="20" />
+                <AppIcon :name="loadingLocalFile ? 'loader' : pickedFile ? 'music' : 'upload'" :size="20" :class="{ spin: loadingLocalFile }" />
               </span>
               <span class="drop-main">
-                <span class="drop-title">{{ pickedFile ? pickedFile.name : '点击选择或拖拽音频文件到此处' }}</span>
+                <span class="drop-title">
+                  {{ loadingLocalFile ? '正在读取本地音频…' : pickedFile ? pickedFile.name : '点击选择或拖拽音频文件到此处' }}
+                </span>
                 <span class="drop-sub">
                   {{
                     pickedFile

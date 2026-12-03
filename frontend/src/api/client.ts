@@ -300,18 +300,22 @@ export interface ProviderTestPart {
   reason: string
 }
 
+/** 连通测试范围：分模块测试避免文本与语音互相干扰 */
+export type ProviderTestScope = 'all' | 'llm' | 'text' | 'vision' | 'tts'
+
 export interface ProviderTestResult {
-  /** 按这家实际分配的用途算：只分配给语音合成的，文本模型不通也算通 */
+  /** 按所测范围（或服务商分工）算出的总结果 */
   ok: boolean
   model: string
   seconds: number
   error: string
   text?: ProviderTestPart | null
-  /** 填了视觉模型时用 16×16 探针图真实探测 */
+  /** 填了视觉模型时用 64×64 探针图真实探测 */
   vision?: ProviderTestPart | null
   /** 只有能做语音合成的服务商（阿里云百炼、DeepSeek、已配语音模型的兼容服务商）才测 */
   tts?: ProviderTestPart | null
   roles?: string[]
+  scope?: ProviderTestScope
 }
 
 export interface ReviewFlag {
@@ -1265,6 +1269,12 @@ export const api = {
       `/api/voices/clones${sync ? '?sync=1' : ''}`,
       sync ? 25000 : 10000,
     ),
+  /** 读取桌面端拖入的本机音频样本，返回 File 供复刻弹窗回放、检测时长与提交 */
+  readLocalVoiceSample: async (path: string): Promise<File> => {
+    const blob = await postBlob('/api/voices/clones/local-sample', { path }, 30000)
+    const filename = path.split(/[\\/]/).pop() || 'voice-sample.wav'
+    return new File([blob], filename, { type: blob.type || 'application/octet-stream' })
+  },
   /** 上传麦克风录音或本地音频样本创建专属复刻音色 */
   createClonedVoice: (file: Blob | File, filename: string, name: string, setDefault = true) => {
     const form = new FormData()
@@ -1305,9 +1315,9 @@ export const api = {
   /** 存 Key（空串 = 清掉）。后端加密入库，响应里没有 Key */
   setProviderKey: (id: string, apiKey: string) =>
     post<ProviderSettings>(`/api/settings/providers/${encodeURIComponent(id)}/key`, { apiKey }),
-  /** 用已存的 Key 真发一次最小请求 */
-  testProvider: (id: string) =>
-    post<ProviderTestResult>(`/api/settings/providers/${encodeURIComponent(id)}/test`, {}, 45000),
+  /** 用已存的 Key 真发一次最小请求；传入 scope 可按模块隔离测试 */
+  testProvider: (id: string, scope: ProviderTestScope = 'all') =>
+    post<ProviderTestResult>(`/api/settings/providers/${encodeURIComponent(id)}/test`, { scope }, 45000),
   /** 用已存的 Key 向服务商 GET /models 拉取该 Key 下全部可用模型 */
   providerModels: (id: string) =>
     get<{ ok: boolean; models: string[]; count: number; error: string }>(

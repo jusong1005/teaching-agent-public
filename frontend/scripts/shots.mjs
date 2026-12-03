@@ -109,14 +109,14 @@ async function main() {
       }
     }
 
-    // 设置里要点一下才出来的三张：快捷键、模型分配、添加服务商对话框。
+    // 设置里要点一下才出来的三张：快捷键、语音合成、添加服务商对话框。
     // 对话框只打开不点确定，不会往状态库里写服务商
     if (!args.only || args.only.includes('settings')) {
       await client.evaluate(`localStorage.setItem('ta.theme', 'light')`)
       const clicks = [
         ['settings-keys', '.rail-item', '快捷键'],
-        ['provider-roles', '.list-item', '模型分配'],
-        ['provider-add', 'button', '添加服务商'],
+        ['provider-roles', '.list-item', '语音合成'],
+        ['provider-add', 'button', '添加其他服务商'],
       ]
       for (const [shot, selector, text] of clicks) {
         await client.goto('#/settings', { reload: true })

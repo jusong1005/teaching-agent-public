@@ -454,7 +454,7 @@ def _require_aliyun_tts_endpoint() -> dict[str, Any]:
     ep = providers.tts_endpoint()
     if ep.get("engine") != "qwen" or not ep.get("key") or not ep.get("url"):
         raise ValueError(
-            "声音复刻目前基于阿里云百炼（千问语音 3.1），请先在「设置 → 模型服务 → 模型分配」将语音合成设为阿里云百炼并填写 API Key"
+            "声音复刻目前基于阿里云百炼（千问语音 3.1），请先在「设置 → 模型服务 → 语音合成」中选择阿里云百炼并填写 API Key"
         )
     return ep
 

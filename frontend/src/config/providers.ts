@@ -117,13 +117,6 @@ export function visionModelWarning(model?: string | null): string {
 
 export const providerPresets: ProviderPreset[] = [
   {
-    id: 'dashscope',
-    name: '阿里云百炼（DashScope）',
-    baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
-    textModels: ['qwen-plus', 'qwen-max', 'qwen-turbo'],
-    visionModels: ['qwen-vl-max', 'qwen-vl-plus'],
-  },
-  {
     id: 'deepseek',
     name: 'DeepSeek',
     baseUrl: 'https://api.deepseek.com/v1',
@@ -132,6 +125,13 @@ export const providerPresets: ProviderPreset[] = [
     // 服务端默认开着推理：实测生成讲义时九成以上的输出 token 是推理，关掉以后快 9~17 倍，
     // 讲义里抄进节号的毛病也没了（backend/README「换服务商」）。后端 `providers.default_thinking` 按同样的规则补默认值
     thinking: 'off',
+  },
+  {
+    id: 'dashscope',
+    name: '阿里云百炼（DashScope）',
+    baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+    textModels: ['qwen-plus', 'qwen-max', 'qwen-turbo'],
+    visionModels: ['qwen-vl-max', 'qwen-vl-plus'],
   },
   {
     id: 'moonshot',

@@ -10,7 +10,7 @@
  *  课程：默认放进当前课程；压缩包默认按包名新建一门课程（老师打一个包通常就是一门课）。
  *  这里列出拆出来的章，选一章可以马上生成，其余的之后在左栏里点。
  */
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 
 /** 能导入的文件：PPT / PDF 课件、幻灯片图片（多选），或装着课件/图片的压缩包 */
 const ACCEPT = '.ppt,.pptx,.pdf,.png,.jpg,.jpeg,.webp,.bmp,.zip,.7z,.rar,.tar,.gz,.tgz,.bz2,.tbz2,.xz,.txz'
@@ -20,6 +20,7 @@ import { ElMessage } from 'element-plus'
 
 import AppIcon from '@/components/AppIcon.vue'
 import { ApiError, api, type ImportResult, type SectionLevel } from '@/api/client'
+import { isDesktop, onFilesDropped } from '@/lib/desktop'
 import { chapterNumberOf, sectionLevelLabel } from '@/lib/format'
 import { ensureRenderer } from '@/lib/renderer'
 import { useLiveStore } from '@/stores/live'
@@ -134,10 +135,89 @@ function renderRest() {
   }
 }
 
+let stopDesktopDrop: (() => void) | null = null
+let desktopDropGen = 0
+
+function releaseDesktopDrop() {
+  desktopDropGen += 1
+  if (stopDesktopDrop) {
+    stopDesktopDrop()
+    stopDesktopDrop = null
+  }
+  dragOver.value = false
+}
+
+async function attachDesktopDrop() {
+  if (!isDesktop) return
+  releaseDesktopDrop()
+  const gen = desktopDropGen
+  const stop = await onFilesDropped({
+    hover: (over) => {
+      if (!uploading.value && !result.value) dragOver.value = over
+    },
+    drop: (paths) => {
+      void handleDesktopDrop(paths)
+    },
+  })
+  if (gen !== desktopDropGen) {
+    stop()
+    return
+  }
+  stopDesktopDrop = stop
+}
+
+async function handleDesktopDrop(paths: string[]) {
+  dragOver.value = false
+  if (uploading.value || result.value || !paths.length) return
+  const files = paths.filter((p) => ACCEPT_RE.test(p))
+  const images = paths.filter((p) => IMAGE_RE.test(p))
+  if (!files.length && !images.length) {
+    error.value = '仅支持 .ppt、.pptx、.pdf、幻灯片图片（.png / .jpg / .webp），或课件压缩包'
+    return
+  }
+  if (files.length && images.length) {
+    error.value = '请只拖入幻灯片图片，或只拖入单个 PPT / PDF / 压缩包，不要混合拖入'
+    return
+  }
+  const firstPath = files[0] ?? images[0]
+  const firstName = firstPath.split(/[\\/]/).pop() || ''
+  if (files.length && ARCHIVE_RE.test(firstName) && !props.course && dest.value === NO_COURSE) {
+    dest.value = NEW_COURSE
+    newCourse.value = firstName.replace(ARCHIVE_RE, '').slice(0, 60)
+  }
+  if (dest.value === NEW_COURSE && !newCourse.value.trim()) {
+    error.value = '请先输入新课程名，再拖入课件'
+    return
+  }
+  const to =
+    dest.value === NEW_COURSE ? { newCourse: newCourse.value.trim() } : dest.value !== NO_COURSE ? { courseId: dest.value } : {}
+  uploading.value = true
+  error.value = ''
+  try {
+    const data = images.length
+      ? await api.importLocalImages(images, imageChapterName.value.trim(), to)
+      : await api.importLocal(files[0], to)
+    result.value = data
+    chapterPath.value = data.files?.[0]?.path ?? data.path
+    const allPaths = (data.files ?? [data]).map((f) => f.path).filter(Boolean)
+    for (const p of allPaths) queuedPaths.add(p)
+    void live.renderImported(allPaths)
+    ElMessage.success(data.files ? `已导入 ${data.name}，拆出 ${data.files.length} 份课件` : `已导入 ${data.name}`)
+    emit('imported', data)
+  } catch (err) {
+    error.value = err instanceof ApiError ? err.message : String(err)
+  } finally {
+    uploading.value = false
+  }
+}
+
 watch(
   () => props.modelValue,
   (open) => {
-    if (!open) renderRest()
+    if (!open) {
+      releaseDesktopDrop()
+      renderRest()
+    }
     if (open) {
       startedPaths.clear()
       queuedPaths.clear()
@@ -149,9 +229,15 @@ watch(
       error.value = ''
       dest.value = props.course && live.catalog.courses.some((c) => c.id === props.course) ? props.course : NO_COURSE
       newCourse.value = ''
+      void attachDesktopDrop()
     }
   },
+  { immediate: true },
 )
+
+onBeforeUnmount(() => {
+  releaseDesktopDrop()
+})
 
 function choose() {
   fileInput.value?.click()

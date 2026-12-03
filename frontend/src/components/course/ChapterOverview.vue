@@ -651,7 +651,7 @@ function jobChip(status: string) {
 
 async function startJob(kind: JobKind) {
   if ((kind.id === 'media' || kind.id === 'tts' || kind.id === 'full') && providers.ttsProblem) {
-    ElMessage.warning(`${providers.ttsProblem}，请在「设置 → 模型服务 → 模型分配」中配置`)
+    ElMessage.warning(`${providers.ttsProblem}，请在「设置 → 模型服务 → 语音合成」中配置`)
     return
   }
   if (kind.id === 'video' && course.value?.hasAudio) {

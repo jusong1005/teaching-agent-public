@@ -339,6 +339,54 @@ class TestProviders(StateTestCase):
         self.assertIn("不支持读图", result["vision"]["reason"])
         self.assertIn("视觉模型：该模型不支持读图", result["error"])
 
+    def test_vision_probe_png_meets_vlm_min_size(self):
+        """视觉探针 PNG 边长至少 64×64（高于千问 VL 28×28 的最小尺寸限制），避免误报 HTTP 400。"""
+        import struct
+        png = providers._VISION_PROBE_PNG
+        self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+        w, h = struct.unpack(">II", png[16:24])
+        self.assertGreaterEqual(w, 64)
+        self.assertGreaterEqual(h, 64)
+
+    def test_scoped_tests_isolate_llm_and_tts(self):
+        """`scope='llm'` 只测文本+视觉绝不调语音；`scope='tts'` 只测语音绝不调文本/视觉。"""
+        ali_vl = {**self.ALI, "visionModel": "qwen-vl-max"}
+        providers.sync([DEEPSEEK, ali_vl], {"text": "ds", "vision": "ds", "tts": "ali"})
+        providers.set_key("ali", SECRET)
+
+        chat = mock.Mock(return_value="收到")
+        img = mock.Mock(return_value="收到")
+        post = mock.Mock(return_value=(b"RIFF....", 4))
+        with mock.patch.object(providers.LLMClient, "chat_text", chat), \
+             mock.patch.object(providers.LLMClient, "chat_with_image", img), \
+             mock.patch("lectio.tts_qwen._post", post):
+            tts_res = providers.test("ali", scope="tts")
+        self.assertTrue(tts_res["ok"], tts_res)
+        self.assertIsNone(tts_res["text"])
+        self.assertIsNone(tts_res["vision"])
+        self.assertTrue(tts_res["tts"]["ok"])
+        self.assertEqual(chat.call_count, 0)
+        self.assertEqual(img.call_count, 0)
+        self.assertEqual(post.call_count, 1)
+
+        chat.reset_mock()
+        img.reset_mock()
+        post.reset_mock()
+        with mock.patch.object(providers.LLMClient, "chat_text", chat), \
+             mock.patch.object(providers.LLMClient, "chat_with_image", img), \
+             mock.patch("lectio.tts_qwen._post", post):
+            llm_res = providers.test("ali", scope="llm")
+        self.assertTrue(llm_res["ok"], llm_res)
+        self.assertTrue(llm_res["text"]["ok"])
+        self.assertTrue(llm_res["vision"]["ok"])
+        self.assertIsNone(llm_res["tts"])
+        self.assertEqual(chat.call_count, 1)
+        self.assertEqual(img.call_count, 1)
+        self.assertEqual(post.call_count, 0)
+
+        with self.assertRaises(ValueError):
+            providers.test("ali", scope="invalid")
+
     def test_stage4_skips_page_whose_stage1_failed(self):
         """阶段①读图失败且无讲义的页，阶段④直接跳过，绝不拿 3 字标题原文生成假讲稿。"""
         from lectio.config import RunConfig

@@ -308,7 +308,7 @@ class TestEndpoint(unittest.TestCase):
         self.assertEqual((got["engine"], got["key"], got["url"]), ("deepseek", "sk-ds", DEEPSEEK_TTS_URL))
         problem = providers.tts_problem(got, "qwen")             # 千问音色配 DeepSeek：报错，不偷偷换
         self.assertIn("千问语音合成", problem)
-        self.assertIn("模型分配", problem)
+        self.assertIn("语音合成", problem)
 
     def test_assigned_without_key_is_not_replaced(self):
         self.patch({"b": {"name": "阿里云百炼", "baseUrl": WORKSPACE, "key": ""},
@@ -369,7 +369,7 @@ class TestCliPicksQwen(unittest.TestCase):
         with mock.patch.object(providers, "tts_endpoint", lambda: endpoint("", key="", url="", assigned=False)):
             synth, problem = self.cli._tts_synth(self.args, None, "run", "课")
         self.assertIsNone(synth)
-        self.assertIn("模型分配", problem)
+        self.assertIn("语音合成", problem)
 
     def test_voice_must_match_assignment(self):
         with mock.patch.object(providers, "tts_endpoint", lambda: endpoint("deepseek", name="DeepSeek")):
@@ -418,7 +418,7 @@ class TestServerPreview(unittest.TestCase):
                                lambda: endpoint("", key="", url="", assigned=False)):
             response = self.client.post("/api/tts/preview", json={"text": "你好"})
         self.assertEqual(response.status_code, 400)
-        self.assertIn("模型分配", response.get_json()["message"])
+        self.assertIn("语音合成", response.get_json()["message"])
 
         with mock.patch.object(server.providers_mod, "tts_endpoint", lambda: endpoint("deepseek", name="DeepSeek")):
             response = self.client.post("/api/tts/preview", json={"text": "你好", "voice": "qwen:Maia"})

@@ -2,19 +2,20 @@
 /** 设置页：三栏（分组导航 → 列表 → 详情），学 Cherry Studio。
  *  要点：Provider / Key / 能力 这种枯燥内容，也要做成可搜索、可就地校验的流程。 */
 import { computed, onMounted, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import { ElLoading, ElMessage, ElMessageBox } from 'element-plus'
 
-import type { ClonedVoice, ScriptStylePreset, TaskThinkingMode } from '@/api/client'
+import type { ClonedVoice, ScriptStylePreset } from '@/api/client'
 
-import AddProviderDialog from '@/components/AddProviderDialog.vue'
 import AppIcon from '@/components/AppIcon.vue'
 import MetaLine from '@/components/MetaLine.vue'
-import ProviderForm from '@/components/ProviderForm.vue'
 import StatusDot from '@/components/StatusDot.vue'
+import TextVisionPanel from '@/components/TextVisionPanel.vue'
+import TtsConfigPanel from '@/components/TtsConfigPanel.vue'
 import VoiceCloneDialog from '@/components/VoiceCloneDialog.vue'
 import VoicePreviewButton from '@/components/VoicePreviewButton.vue'
 import { API_BASE } from '@/api/client'
-import { EDGE_PROVIDER_ID, normalizeVoiceInput, voiceDisplayName } from '@/lib/voices'
+import { normalizeVoiceInput, voiceDisplayName } from '@/lib/voices'
 import { SCRIPT_STYLE_OPTIONS, scriptStyleLabel } from '@/lib/scriptStyle'
 import {
   changeDataDir,
@@ -35,6 +36,7 @@ import { useProviderStore } from '@/stores/providers'
 import { useUiStore, type Density, type ThemeMode } from '@/stores/ui'
 import { useUpdaterStore } from '@/stores/updater'
 
+const route = useRoute()
 const ui = useUiStore()
 const updater = useUpdaterStore()
 const appVersion = __APP_VERSION__
@@ -130,36 +132,55 @@ interface Category {
   items: SettingItem[]
 }
 
-/* 服务商列表来自 store：用户自己加的服务商会立刻出现在这里 */
-const providerItems = computed<SettingItem[]>(() => [
-  ...providers.items.map((p) => ({
-    id: p.id,
-    name: p.name,
-    hint: `${providers.maskedKey(p.id)} · ${p.textModel || '未选择模型'}`,
-    status: (p.status === 'ok' ? 'done' : p.status === 'failed' ? 'failed' : 'pending') as SettingItem['status'],
-    tag: !p.enabled ? '已停用' : Object.values(providers.roles).includes(p.id) ? '使用中' : undefined,
-  })),
-  {
-    id: 'roles',
-    name: '模型分配',
-    hint: `文本 ${providers.textProvider?.textModel || '未选择'} · 视觉 ${providers.visionProvider?.visionModel || '未选择'} · 语音 ${providers.ttsReady && providers.ttsActiveModel ? providers.ttsActiveModel : '未配置'}`,
-    status: providers.hasVision && providers.ttsReady ? 'done' : 'failed',
-  },
-  {
-    id: 'script-style',
-    name: '讲稿风格',
-    hint: `${scriptStyleLabel(providers.scriptStyle.preset)}${providers.scriptStyle.customPrompt ? ' · 已配统一提示词' : ''}`,
-    status: 'done',
-  },
-  {
-    id: 'voice-clone',
-    name: '我的声音',
-    hint: providers.clonedVoices.length
-      ? `已复刻 ${providers.clonedVoices.length} 个专属音色`
-      : '录制或上传 10~20 秒人声，用自己的声音合成微课',
-    status: providers.clonedVoices.length ? 'done' : 'pending',
-  },
-])
+/* 模型服务按功能解耦为 4 个独立模块：文本与视觉、语音合成、我的声音、讲稿风格 */
+const providerItems = computed<SettingItem[]>(() => {
+  const tp = providers.textProvider
+  const vp = providers.visionProvider
+  const splitVision = Boolean(tp && vp && vp.id !== tp.id)
+  const textHint = tp
+    ? tp.keySet
+      ? splitVision
+        ? `文本 ${tp.name} · 视觉 ${vp?.name ?? '未选'}`
+        : `${tp.name} · ${tp.textModel || '未选模型'}`
+      : `${tp.name} · 未配置 Key`
+    : '未配置文本模型'
+  const textStatus: SettingItem['status'] = tp?.keySet ? (providers.hasVision ? 'done' : 'pending') : 'failed'
+
+  const ttsHint = providers.ttsReady
+    ? providers.ttsActiveSummary || providers.ttsActiveName
+    : providers.ttsProvider
+      ? `${providers.ttsProvider.name} · 未配置 Key`
+      : '未配置语音合成'
+
+  return [
+    {
+      id: 'text-vision',
+      name: '文本与视觉',
+      hint: textHint,
+      status: textStatus,
+    },
+    {
+      id: 'tts',
+      name: '语音合成',
+      hint: ttsHint,
+      status: providers.ttsReady ? 'done' : 'failed',
+    },
+    {
+      id: 'voice-clone',
+      name: '我的声音',
+      hint: providers.clonedVoices.length
+        ? `已复刻 ${providers.clonedVoices.length} 个专属音色`
+        : '录制或上传 10~20 秒人声，用自己的声音合成微课',
+      status: providers.clonedVoices.length ? 'done' : 'pending',
+    },
+    {
+      id: 'script-style',
+      name: '讲稿风格',
+      hint: `${scriptStyleLabel(providers.scriptStyle.preset)}${providers.scriptStyle.customPrompt ? ' · 已配统一提示词' : ''}`,
+      status: 'done',
+    },
+  ]
+})
 
 const categories = computed<Category[]>(() => [
   {
@@ -187,10 +208,27 @@ const categories = computed<Category[]>(() => [
 ])
 
 const activeCategory = ref('provider')
-const activeItem = ref(providers.items[0]?.id ?? 'roles')
-const addOpen = ref(false)
+const activeItem = ref('text-vision')
 const cloneOpen = ref(false)
 const deletingVoiceId = ref('')
+
+/** 支持通过 `/settings?item=tts` 等直达指定配置项（兼容旧的 `item=roles` → `tts`） */
+watch(
+  () => route.query.item,
+  (raw) => {
+    const q = typeof raw === 'string' ? raw : ''
+    if (!q) return
+    const mapped = q === 'roles' ? 'tts' : q
+    for (const cat of categories.value) {
+      if (cat.items.some((it) => it.id === mapped)) {
+        activeCategory.value = cat.id
+        activeItem.value = mapped
+        return
+      }
+    }
+  },
+  { immediate: true },
+)
 
 const currentCategory = computed(() => categories.value.find((c) => c.id === activeCategory.value))
 const currentItem = computed(() => currentCategory.value?.items.find((i) => i.id === activeItem.value))
@@ -203,14 +241,6 @@ const grouped = computed(() => {
   })
   return [...map.entries()]
 })
-
-const enabledProviders = computed(() => providers.items.filter((p) => p.enabled))
-
-function onProviderCreated(id: string) {
-  activeCategory.value = 'provider'
-  activeItem.value = id
-  ElMessage.success('已添加，请配置 API Key')
-}
 
 function selectCategory(id: string) {
   activeCategory.value = id
@@ -245,21 +275,6 @@ function chooseDensity(key: Density) {
 function toggleRail(value: string | number | boolean) {
   ui.setShowRail(Boolean(value))
 }
-
-async function setTaskThinking(task: 'exercise', value: unknown) {
-  const ok = await providers.setTaskThinking(task, value as TaskThinkingMode)
-  if (ok) ElMessage.success('习题推理已更新')
-  else ElMessage.error('保存失败')
-}
-
-const ROLE_SAVED = { text: '文本任务服务商已更新', vision: '视觉任务服务商已更新', tts: '语音合成服务商已更新' }
-
-function setRole(role: keyof typeof ROLE_SAVED, value: unknown) {
-  providers.setRole(role, String(value))
-  ElMessage.success(ROLE_SAVED[role])
-}
-
-const ttsVoiceOptions = computed(() => providers.currentTtsVoices)
 
 async function setDefaultVoice(value: unknown) {
   const voiceId = normalizeVoiceInput(providers.ttsEngine, String(value || ''))
@@ -334,7 +349,7 @@ async function deleteClonedVoice(v: ClonedVoice) {
 watch(
   [activeCategory, activeItem, () => providers.ttsEngine, () => providers.ttsReady],
   ([cat, item, eng, ready]) => {
-    if (cat === 'provider' && (item === 'voice-clone' || item === 'roles') && eng === 'qwen' && ready && !providers.clonedVoicesSynced) {
+    if (cat === 'provider' && (item === 'voice-clone' || item === 'tts') && eng === 'qwen' && ready && !providers.clonedVoicesSynced) {
       void syncClonedVoices(true)
     }
   },
@@ -417,12 +432,7 @@ const editorShortcuts = [
     </aside>
 
     <!-- ② 列表 -->
-    <aside v-if="activeCategory === 'provider' || (currentCategory?.items.length ?? 0) > 1" class="list">
-      <div v-if="activeCategory === 'provider'" class="list-add">
-        <el-button size="small" type="primary" plain style="width: 100%" @click="addOpen = true">
-          <AppIcon name="plus" :size="13" /> 添加服务商
-        </el-button>
-      </div>
+    <aside v-if="(currentCategory?.items.length ?? 0) > 1" class="list">
       <div class="list-scroll">
         <button
           v-for="it in currentCategory?.items ?? []"
@@ -453,11 +463,14 @@ const editorShortcuts = [
 
       <div class="page-body detail">
         <div class="detail-inner body">
-          <!-- 服务商与密钥：用户自己接服务商、填自己的 Key -->
+          <!-- 模型服务：文本与视觉、语音合成彻底分离 -->
           <template v-if="activeCategory === 'provider'">
-            <ProviderForm
-              v-if="activeItem !== 'roles' && activeItem !== 'script-style' && activeItem !== 'voice-clone'"
-              :id="activeItem"
+            <TextVisionPanel v-if="activeItem === 'text-vision'" :show-exercise-thinking="true" />
+
+            <TtsConfigPanel
+              v-else-if="activeItem === 'tts'"
+              :show-clone-shortcut="true"
+              @open-clone="cloneOpen = true"
             />
 
             <!-- 我的声音：专属声音复刻管理 -->
@@ -491,9 +504,9 @@ const editorShortcuts = [
                 <div v-if="providers.ttsEngine !== 'qwen' || !providers.ttsReady" class="vc-notice">
                   <AppIcon name="info" :size="15" />
                   <span>
-                    声音复刻当前依托阿里云百炼（<code>qwen-audio-3.1-tts-flash</code>）。请先在左侧「模型分配」中将语音合成设为阿里云百炼并配置有效 API Key。
+                    声音复刻当前依托阿里云百炼（<code>qwen-audio-3.1-tts-flash</code>）。请先在左侧「语音合成」中选用阿里云百炼并配置有效 API Key。
                   </span>
-                  <el-button size="small" plain @click="activeItem = 'roles'">前往模型分配</el-button>
+                  <el-button size="small" plain @click="activeItem = 'tts'">前往语音合成</el-button>
                 </div>
 
                 <div v-else-if="!providers.clonedVoices.length" class="vc-empty">
@@ -597,141 +610,6 @@ const editorShortcuts = [
                     </div>
                   </div>
                 </div>
-              </div>
-            </template>
-
-            <!-- 模型分工：文本任务与读图任务可以落在不同服务商上 -->
-            <template v-else>
-              <div class="setting-card card">
-                <div class="section-intro row-intro">
-                  <b>任务模型分配</b>
-                  <span>为讲稿生成、图片识别与语音合成指定各自使用的服务商</span>
-                </div>
-                <div class="form-row">
-                  <label>文本任务</label>
-                  <div class="ctrl">
-                    <el-select
-                      class="role-select"
-                      :model-value="providers.roles.text"
-                      placeholder="选择服务商"
-                      @change="setRole('text', $event)"
-                    >
-                      <el-option
-                        v-for="p in enabledProviders"
-                        :key="p.id"
-                        :label="`${p.name} · ${p.textModel || '未选择模型'}`"
-                        :value="p.id"
-                      />
-                    </el-select>
-                  </div>
-                </div>
-                <div class="form-row">
-                  <label>视觉任务</label>
-                  <div class="ctrl">
-                    <el-select
-                      class="role-select"
-                      :model-value="providers.roles.vision"
-                      placeholder="选择服务商"
-                      @change="setRole('vision', $event)"
-                    >
-                      <el-option
-                        v-for="p in enabledProviders"
-                        :key="p.id"
-                        :label="`${p.name} · ${p.visionModel || '无视觉模型'}`"
-                        :value="p.id"
-                      />
-                    </el-select>
-                  </div>
-                </div>
-                <div class="form-row">
-                  <label>语音合成</label>
-                  <div class="ctrl wrap tts-role-ctrl">
-                    <div class="tts-role-top">
-                      <el-select
-                        class="tts-select"
-                        :model-value="providers.roles.tts || undefined"
-                        placeholder="选择语音合成服务商或免费 edge-tts"
-                        @change="setRole('tts', $event)"
-                      >
-                        <el-option v-for="p in providers.ttsCandidates" :key="p.id" :label="providers.ttsLabel(p)" :value="p.id" />
-                        <el-option :value="EDGE_PROVIDER_ID" label="微软免费语音（edge-tts · 免 Key 免费）" />
-                      </el-select>
-                      <span
-                        v-if="providers.ttsReady && providers.ttsActiveName"
-                        class="chip chip--ok tts-active-chip"
-                        :title="`当前生效语音服务：${providers.ttsActiveSummary}`"
-                      >
-                        当前生效：{{ providers.ttsActiveName }}
-                      </span>
-                      <code v-if="providers.ttsActiveModel" class="tts-model-id" title="当前生效的语音合成模型">
-                        {{ providers.ttsActiveModel }}
-                      </code>
-                    </div>
-                    <p class="muted tts-role-note">
-                      支持使用<b>模型服务商 API</b>（阿里云百炼、DeepSeek、智谱、OpenAI、硅基流动及兼容 <code>/audio/speech</code> 的自定义网关），或直接选用免 Key 的免费 <b>edge-tts</b>。自定义网关在对应服务商填写「语音模型」后即可在此处选用。
-                    </p>
-                  </div>
-                </div>
-
-                <div v-if="ttsVoiceOptions.length" class="form-row">
-                  <label>默认音色</label>
-                  <div class="ctrl wrap">
-                    <el-select
-                      class="voice-select"
-                      :model-value="providers.defaultVoice"
-                      size="small"
-                      :filterable="providers.ttsEngine === 'openai'"
-                      :allow-create="providers.ttsEngine === 'openai'"
-                      default-first-option
-                      @change="setDefaultVoice"
-                    >
-                      <el-option v-for="v in ttsVoiceOptions" :key="v.id" :value="v.id" :label="v.name">
-                        <span class="voice-opt">
-                          <span>{{ v.name }}</span>
-                          <span v-if="v.cloned" class="voice-opt-clone">我的声音</span>
-                        </span>
-                      </el-option>
-                    </el-select>
-                    <VoicePreviewButton :voice="providers.defaultVoice" />
-                    <el-button
-                      v-if="providers.ttsEngine === 'qwen' && providers.ttsReady"
-                      size="small"
-                      plain
-                      @click="cloneOpen = true"
-                    >
-                      <AppIcon name="mic" :size="13" /> 复刻我的声音
-                    </el-button>
-                    <span class="muted">
-                      {{ providers.ttsEngine === 'openai' ? '可选择预设音色，或直接输入该服务商支持的自定义音色名' : '新建或未单独指定音色的章节默认使用此音色' }}
-                    </span>
-                  </div>
-                </div>
-
-                <div class="form-row">
-                  <label>习题推理</label>
-                  <div class="ctrl wrap">
-                    <el-radio-group
-                      class="thinking-group"
-                      :model-value="providers.taskThinking.exercise"
-                      size="small"
-                      @update:model-value="setTaskThinking('exercise', $event)"
-                    >
-                      <el-radio-button value="inherit">跟随服务商</el-radio-button>
-                      <el-radio-button value="off">关闭</el-radio-button>
-                      <el-radio-button value="auto">服务端默认</el-radio-button>
-                      <el-radio-button value="on">开启</el-radio-button>
-                    </el-radio-group>
-                  </div>
-                </div>
-              </div>
-
-              <div v-if="!providers.hasVision" class="warn-line">
-                <AppIcon name="triangle-alert" :size="14" />
-                <span>视觉任务服务商未配置视觉模型或 API Key，图像识别页无法生成</span>
-              </div>
-              <div v-if="providers.ttsProblem" class="warn-line">
-                <AppIcon name="triangle-alert" :size="14" />
-                <span>{{ providers.ttsProblem }}，无法生成音频</span>
               </div>
             </template>
           </template>
@@ -953,7 +831,6 @@ const editorShortcuts = [
       </div>
     </div>
 
-    <AddProviderDialog v-model:open="addOpen" @created="onProviderCreated" />
     <VoiceCloneDialog v-model="cloneOpen" @created="onVoiceCloned" />
   </div>
 </template>

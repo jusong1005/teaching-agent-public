@@ -468,7 +468,7 @@ def tts_endpoint() -> dict[str, Any]:
 
 def tts_problem(endpoint: dict[str, Any], voice_engine: str) -> str:
     """要用 `voice_engine`（`qwen` / `deepseek` / `openai` / `edge`）的音色合成，`tts_endpoint()` 给的这家行不行。行返回空串，不行返回给老师看的原因。"""
-    where = "「设置 → 模型服务 → 模型分配」"
+    where = "「设置 → 模型服务 → 语音合成」"
     ep_engine = str(endpoint.get("engine") or "")
     if not ep_engine:
         if endpoint.get("assigned"):
@@ -482,13 +482,13 @@ def tts_problem(endpoint: dict[str, Any], voice_engine: str) -> str:
                     f"换一个 edge-tts 音色，或在{where}里改配对应服务商")
         return ""
     if not endpoint.get("key"):
-        return f"语音合成分配的是「{endpoint.get('name')}」，它还没填 Key：在「设置 → 模型服务」里给它填上"
+        return f"语音合成分配的是「{endpoint.get('name')}」，它还没填 Key：在{where}里给它填上"
     if ep_engine == "openai" and not str(endpoint.get("model") or "").strip():
-        return f"语音合成分配的是「{endpoint.get('name')}」，尚未填写语音模型名称：在「设置 → 模型服务」里填上后重试"
+        return f"语音合成分配的是「{endpoint.get('name')}」，尚未填写语音模型名称：在{where}里填上后重试"
     if voice_engine and voice_engine != ep_engine:
         voice_name = TTS_ENGINE_NAMES.get(voice_engine, voice_engine)
         return (f"选的音色属于{voice_name}，语音合成分配的是「{endpoint.get('name')}」"
-                f"（{TTS_ENGINE_NAMES[ep_engine]}）：换一个它的音色，或者在{where}里改分配")
+                f"（{TTS_ENGINE_NAMES[ep_engine]}）：换一个它的音色，或者在{where}里切换服务商")
     return ""
 
 
@@ -496,8 +496,8 @@ def tts_problem(endpoint: dict[str, Any], voice_engine: str) -> str:
 TTS_PROBE_TEXT = "收到"
 
 
-def _make_probe_png(size: int = 16) -> bytes:
-    """构造极小的纯白 RGB PNG（16×16 满足千问 VL 等接口对最小边长 ≥ 10px 的限制），用于真实探测视觉模型。"""
+def _make_probe_png(size: int = 64) -> bytes:
+    """构造极小的纯白 RGB PNG（64×64 满足千问 VL 等接口对最小边长 ≥ 28px 的限制），用于真实探测视觉模型。"""
     def chunk(tag: bytes, payload: bytes) -> bytes:
         body = tag + payload
         return struct.pack(">I", len(payload)) + body + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
@@ -507,20 +507,29 @@ def _make_probe_png(size: int = 16) -> bytes:
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
 
 
-_VISION_PROBE_PNG = _make_probe_png(16)
+_VISION_PROBE_PNG = _make_probe_png(64)
+
+_TEST_SCOPES = ("all", "llm", "text", "vision", "tts")
 
 
-def test(provider_id: str, timeout: int = 30) -> dict[str, Any]:
-    """用已存的 Key 对这家服务商**真发一次**最小请求：文本模型一次、填了视觉模型再传 16×16 探针图一次、
-    能做语音合成的再合成两个字。
+def test(provider_id: str, timeout: int = 30, scope: str = "all") -> dict[str, Any]:
+    """用已存的 Key 对这家服务商**真发一次**最小请求。
 
-    返回 `{ok, model, seconds, error, text, vision, tts, roles}`。`text`、`vision`、`tts` 是各自的结果
+    `scope` 控制测试范围：
+    - `"all"`（默认）：按原有行为测文本 + 视觉 + 语音（如支持），`ok` 依据当前 `roles` 判定；
+    - `"llm"`：仅测文本模型 + 视觉模型（如有填写），绝不测语音合成；
+    - `"text"`：仅测文本模型；
+    - `"vision"`：仅测视觉模型；
+    - `"tts"`：仅测语音合成，绝不测文本/视觉模型。
+
+    返回 `{ok, model, seconds, error, text, vision, tts, roles, scope}`。`text`、`vision`、`tts` 是各自的结果
     `{ok, seconds, error, reason}`（`reason` 是给界面用的短原因），没测的那一路是 `None`。
     不抛网络异常：通不通都是一个要显示给老师的结果。
-
-    `ok` 按这家实际分配的用途算（`roles`）：分配给讲稿生成的看文本模型，分配给读图的看视觉模型
-    （未单独填视觉模型时退回看文本模型），分配给语音合成的看语音合成；哪样都没分配的有一路通就算通。
     """
+    scope = (scope or "all").strip().lower()
+    if scope not in _TEST_SCOPES:
+        raise ValueError(f"不支持的测试范围：{scope}")
+
     data = _load()
     item = data["providers"].get(provider_id)
     if item is None:
@@ -533,16 +542,102 @@ def test(provider_id: str, timeout: int = 30) -> dict[str, Any]:
     tts_model = str(item.get("ttsModel") or "").strip()
     engine = tts_engine_of(base, tts_model)
     roles = [role for role in ("text", "vision", "tts") if data["roles"].get(role) == provider_id]
-    need_text = "text" in roles or ("vision" in roles and not vision_model)
-    need_vision = "vision" in roles and bool(vision_model)
-    need_tts = "tts" in roles and bool(engine)
 
     def failed(error: str) -> dict[str, Any]:
         return {"ok": False, "model": model, "seconds": 0, "error": error,
-                "text": None, "vision": None, "tts": None, "roles": roles}
+                "text": None, "vision": None, "tts": None, "roles": roles, "scope": scope}
 
     if not key:
         return failed("还没有填 Key")
+
+    if scope == "tts":
+        if not base:
+            return failed("地址还没填")
+        if not engine:
+            return failed("该服务商不支持语音合成，请先填写兼容 /audio/speech 的语音模型")
+        speech = _test_tts(engine, key, base, timeout, model=tts_model)
+        ok = bool(speech["ok"])
+        return {
+            "ok": ok,
+            "model": tts_model or engine,
+            "seconds": speech["seconds"],
+            "error": "" if ok else speech["error"],
+            "text": None,
+            "vision": None,
+            "tts": speech,
+            "roles": roles,
+            "scope": scope,
+        }
+
+    if scope == "text":
+        if not base or not model:
+            return failed("地址或模型名还没填")
+        text = _test_text(item, key, model, timeout)
+        ok = bool(text["ok"])
+        return {
+            "ok": ok,
+            "model": model,
+            "seconds": text["seconds"],
+            "error": "" if ok else text["error"],
+            "text": text,
+            "vision": None,
+            "tts": None,
+            "roles": roles,
+            "scope": scope,
+        }
+
+    if scope == "vision":
+        if not base:
+            return failed("地址还没填")
+        if not vision_model:
+            return failed("视觉模型名还没填")
+        vision = _test_vision(item, key, vision_model, timeout)
+        ok = bool(vision["ok"])
+        return {
+            "ok": ok,
+            "model": vision_model,
+            "seconds": vision["seconds"],
+            "error": "" if ok else vision["error"],
+            "text": None,
+            "vision": vision,
+            "tts": None,
+            "roles": roles,
+            "scope": scope,
+        }
+
+    if scope == "llm":
+        if not base or not model:
+            return failed("地址或模型名还没填")
+        text = _test_text(item, key, model, timeout) if model else None
+        vision = _test_vision(item, key, vision_model, timeout) if vision_model else None
+        need_text = bool(text)
+        need_vision = bool(vision)
+        ok = (not need_text or bool(text and text["ok"])) and (not need_vision or bool(vision and vision["ok"]))
+        named = (("文本模型", text, need_text), ("视觉模型", vision, need_vision))
+        bad = [(name, part) for name, part, need in named if part and not part["ok"] and need]
+        tested_count = sum(1 for part in (text, vision) if part is not None)
+        if ok or not bad:
+            error = ""
+        elif tested_count <= 1:
+            error = bad[0][1]["error"]
+        else:
+            error = "；".join(f"{name}：{part['error']}" for name, part in bad)
+        lead = next((part for part in (text, vision) if part and part["ok"]), None) or text or vision
+        return {
+            "ok": ok,
+            "model": model,
+            "seconds": lead["seconds"] if lead else 0,
+            "error": error,
+            "text": text,
+            "vision": vision,
+            "tts": None,
+            "roles": roles,
+            "scope": scope,
+        }
+
+    need_text = "text" in roles or ("vision" in roles and not vision_model)
+    need_vision = "vision" in roles and bool(vision_model)
+    need_tts = "tts" in roles and bool(engine)
     if not base or not (model or engine) or ((need_text or need_vision) and not model):
         return failed("地址或模型名还没填")
 
@@ -574,7 +669,7 @@ def test(provider_id: str, timeout: int = 30) -> dict[str, Any]:
         error = "；".join(f"{name}：{part['error']}" for name, part in bad)
     lead = next((part for part in (text, vision, speech) if part and part["ok"]), None) or text or vision or speech
     return {"ok": ok, "model": model, "seconds": lead["seconds"] if lead else 0, "error": error,
-            "text": text, "vision": vision, "tts": speech, "roles": roles}
+            "text": text, "vision": vision, "tts": speech, "roles": roles, "scope": scope}
 
 
 def _part(ok: bool, t0: float, message: str = "") -> dict[str, Any]:

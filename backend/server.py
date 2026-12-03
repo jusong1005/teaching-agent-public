@@ -2506,14 +2506,17 @@ def settings_provider_key(provider_id: str):
 def settings_provider_test(provider_id: str):
     """用已存的 Key **真发一次**最小请求，告诉界面这家到底通不通。
 
-    以前界面上的「测试」只检查 Key 的格式，格式对但 Key 无效、模型名写错、地址填错，
-    都要等到生成任务失败才知道。这一次调用会花极少量 token（几十个）；
-    能做语音合成的服务商（阿里云百炼、DeepSeek）还会合成两个字，结果里 `text`、`tts` 各一份。
+    支持可选请求体 `{ "scope": "all" | "llm" | "text" | "vision" | "tts" }`，
+    使「文本与视觉」和「语音合成」模块只测试各自负责的链路，互不干扰。
     """
+    body = request.get_json(silent=True) or {}
+    scope = str(body.get("scope") or "all").strip().lower()
     try:
-        result = providers_mod.test(provider_id)
+        result = providers_mod.test(provider_id, scope=scope)
     except KeyError:
         abort(404, description=f"没有这家服务商：{provider_id}")
+    except ValueError as exc:
+        abort(400, description=str(exc))
     return jsonify(result)
 
 
@@ -2854,6 +2857,52 @@ def voices_clones_list():
         abort(400, description=str(exc))
     except Exception as exc:
         abort(502, description=_short(str(exc), 180) or "同步云端音色失败")
+
+
+_VOICE_SAMPLE_MIMES = {
+    ".wav": "audio/wav",
+    ".mp3": "audio/mpeg",
+    ".m4a": "audio/mp4",
+    ".aac": "audio/aac",
+    ".ogg": "audio/ogg",
+    ".opus": "audio/ogg",
+    ".flac": "audio/flac",
+    ".webm": "audio/webm",
+    ".mp4": "video/mp4",
+    ".mov": "video/quicktime",
+}
+
+
+@app.post("/api/voices/clones/local-sample")
+def voices_clones_local_sample():
+    """按本机绝对路径读取音频样本（桌面壳在「复刻我的声音」弹窗内拖入本地音频时使用）。
+
+    仅接受回环白名单来源请求，严格限制音频扩展名白名单与单文件 20 MB 上限。
+    """
+    from lectio import voice_clone
+
+    body = request.get_json(silent=True) or {}
+    raw = str(body.get("path") or "").strip() if isinstance(body, dict) else ""
+    source = Path(raw)
+    if not raw or not source.is_absolute():
+        abort(400, description="需要音频文件的完整路径")
+    if not source.is_file():
+        abort(404, description=f"找不到音频文件：{source.name or raw}")
+    ext = source.suffix.lower()
+    if ext not in voice_clone._ALLOWED_EXTS:
+        abort(400, description="不支持的音频格式，请使用 WAV / MP3 / M4A / AAC / OGG / FLAC / WebM / MP4 音频文件")
+    size_bytes = source.stat().st_size
+    if size_bytes <= 0:
+        abort(400, description="音频文件为空，请重新选择")
+    if size_bytes > voice_clone.MAX_UPLOAD_BYTES:
+        mb = voice_clone.MAX_UPLOAD_BYTES // (1024 * 1024)
+        abort(413, description=f"音频文件过大（超过 {mb} MB），请截取 10～20 秒左右的清晰人声片段")
+    try:
+        raw_bytes = source.read_bytes()
+    except OSError as exc:
+        abort(409, description=f"读取音频失败，文件可能正被占用：{_short(str(exc), 100)}")
+    mime = _VOICE_SAMPLE_MIMES.get(ext, "application/octet-stream")
+    return Response(raw_bytes, mimetype=mime)
 
 
 @app.post("/api/voices/clones")

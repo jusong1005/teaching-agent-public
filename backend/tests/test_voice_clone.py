@@ -247,6 +247,33 @@ class TestVoiceCloneLifecycle(unittest.TestCase):
             self.assertEqual(r4.status_code, 200)
             self.assertEqual(r4.get_json()["voices"], [])
 
+    def test_local_sample_endpoint_reads_audio_and_rejects_bad_files(self):
+        client = server.app.test_client()
+        wav_bytes = make_wav(3.2, rate=24000, amplitude=8000)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            audio = Path(tmp) / "teacher_sample.wav"
+            audio.write_bytes(wav_bytes)
+            ppt = Path(tmp) / "slides.pptx"
+            ppt.write_bytes(b"PK\x03\x04fake")
+
+            # 合法音频路径：返回音频字节与对应 MIME
+            ok = client.post("/api/voices/clones/local-sample", json={"path": str(audio)})
+            self.assertEqual(ok.status_code, 200)
+            self.assertEqual(ok.mimetype, "audio/wav")
+            self.assertEqual(ok.data, wav_bytes)
+
+            # 非音频扩展名：明确拦截
+            bad_ext = client.post("/api/voices/clones/local-sample", json={"path": str(ppt)})
+            self.assertEqual(bad_ext.status_code, 400)
+            self.assertIn("不支持的音频格式", bad_ext.get_json()["message"])
+
+            # 相对路径与不存在路径：拒绝
+            rel = client.post("/api/voices/clones/local-sample", json={"path": "relative.wav"})
+            self.assertEqual(rel.status_code, 400)
+            missing = client.post("/api/voices/clones/local-sample", json={"path": str(Path(tmp) / "missing.mp3")})
+            self.assertEqual(missing.status_code, 404)
+
 
 if __name__ == "__main__":
     unittest.main()

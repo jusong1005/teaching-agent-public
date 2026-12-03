@@ -77,21 +77,71 @@ export async function guardClose(ask: () => Promise<boolean>): Promise<() => voi
   })
 }
 
-/** 把文件拖进窗口：回调拿到的是**完整路径**（浏览器里拿不到，所以只有桌面端有这个功能） */
-export async function onFilesDropped(
-  handlers: { drop: (paths: string[]) => void; hover?: (over: boolean) => void },
-): Promise<() => void> {
-  if (!isDesktop) return () => {}
-  const { getCurrentWebview } = await import('@tauri-apps/api/webview')
-  return getCurrentWebview().onDragDropEvent((event) => {
-    const payload = event.payload
-    if (payload.type === 'enter' || payload.type === 'over') handlers.hover?.(true)
-    else if (payload.type === 'leave') handlers.hover?.(false)
-    else if (payload.type === 'drop') {
-      handlers.hover?.(false)
-      handlers.drop(payload.paths)
+export interface FileDropHandlers {
+  drop: (paths: string[]) => void
+  hover?: (over: boolean) => void
+}
+
+/**
+ * 桌面端原生文件拖放监听栈（后进先出）：
+ * Tauri 启用原生拖放时会拦截整个窗口的 drop 事件，网页内的 `@drop` 不会触发。
+ * 改为栈式分发后，弹窗（如「复刻我的声音」）打开时推入栈顶即可独占拖拽事件，
+ * 避免底层的全局课件导入监听误拦音频等非课件文件；弹窗关闭后自动交回底层。
+ */
+const dropStack: FileDropHandlers[] = []
+let detachNativeDrop: (() => void) | null = null
+let attachingNativeDrop: Promise<void> | null = null
+
+async function ensureNativeDropListener() {
+  if (detachNativeDrop || attachingNativeDrop) {
+    await attachingNativeDrop
+    return
+  }
+  attachingNativeDrop = (async () => {
+    const { getCurrentWebview } = await import('@tauri-apps/api/webview')
+    const unlisten = await getCurrentWebview().onDragDropEvent((event) => {
+      const top = dropStack[dropStack.length - 1]
+      if (!top) return
+      const payload = event.payload
+      if (payload.type === 'enter' || payload.type === 'over') top.hover?.(true)
+      else if (payload.type === 'leave') top.hover?.(false)
+      else if (payload.type === 'drop') {
+        top.hover?.(false)
+        top.drop(payload.paths)
+      }
+    })
+    if (dropStack.length === 0) {
+      unlisten()
+    } else {
+      detachNativeDrop = unlisten
     }
-  })
+  })()
+  try {
+    await attachingNativeDrop
+  } finally {
+    attachingNativeDrop = null
+  }
+}
+
+/** 把文件拖进窗口：回调拿到的是**完整路径**（浏览器里拿不到，所以只有桌面端有这个功能） */
+export async function onFilesDropped(handlers: FileDropHandlers): Promise<() => void> {
+  if (!isDesktop) return () => {}
+  // 新接管者压栈前，先清掉下层可能停留的悬停遮罩
+  dropStack[dropStack.length - 1]?.hover?.(false)
+  dropStack.push(handlers)
+  await ensureNativeDropListener()
+  let removed = false
+  return () => {
+    if (removed) return
+    removed = true
+    handlers.hover?.(false)
+    const idx = dropStack.lastIndexOf(handlers)
+    if (idx !== -1) dropStack.splice(idx, 1)
+    if (dropStack.length === 0 && detachNativeDrop) {
+      detachNativeDrop()
+      detachNativeDrop = null
+    }
+  }
 }
 
 /** 在资源管理器里打开并选中这个文件夹 / 文件 */

@@ -14,7 +14,7 @@
 </p>
 
 <p>
-  <code>v0.3.2</code> &nbsp;·&nbsp;
+  <code>v0.3.3</code> &nbsp;·&nbsp;
   <code>Windows 10/11 &amp; macOS 11+</code> &nbsp;·&nbsp;
   <code>内置 Python &amp; FFmpeg · 开箱即用</code> &nbsp;·&nbsp;
   <code>本地优先 · 密钥加密</code> &nbsp;·&nbsp;
@@ -38,7 +38,7 @@
 
 <img src="frontend/screenshots/slides-pane.png" alt="Lectio 工作台全景" width="100%" />
 
-<sub><em>Lectio v0.3.2 课件与微课工作台实拍：左侧按章节与知识点导航，中间播放带字幕的微课视频，右侧同步对照讲义、讲稿与课件原文</em></sub>
+<sub><em>Lectio v0.3.3 课件与微课工作台实拍：左侧按章节与知识点导航，中间播放带字幕的微课视频，右侧同步对照讲义、讲稿与课件原文</em></sub>
 
 </div>
 
@@ -154,7 +154,7 @@ flowchart LR
     <td width="33.3%" align="center" valign="top">
       <code>STEP 01</code><br />
       <strong>安装并启动</strong><br /><br />
-      <sub>双击 <code>Lectio_0.3.2_x64-setup.exe</code> 安装到非系统盘，免装 Python 与 FFmpeg</sub>
+      <sub>双击 <code>Lectio_0.3.3_x64-setup.exe</code> 安装到非系统盘，免装 Python 与 FFmpeg</sub>
     </td>
     <td width="33.3%" align="center" valign="top">
       <code>STEP 02</code><br />
@@ -173,9 +173,9 @@ flowchart LR
 
 前往 [GitHub Releases](https://github.com/jusong1005/teaching-agent-public/releases/latest) 按电脑类型下载对应安装包（3 个版本均已内置 Python 运行时与 FFmpeg，免配环境）：
 
-- **Windows（64 位）**：下载 `Lectio_0.3.2_x64-setup.exe` 双击按简体中文向导安装（当前用户模式，无需管理员权限）。建议选在空间充裕的非系统盘（如 `D:\Lectio`），默认数据目录 `workspace\` 会随安装目录落盘，避免视频占满 C 盘。
-- **macOS（Apple Silicon M1/M2/M3/M4 芯片）**：推荐下载 `Lectio_0.3.2_aarch64.pkg`（双击按系统安装向导直接装入「应用程序」），或下载 `Lectio_0.3.2_aarch64.dmg`（打开后将左侧 `Lectio` 拖入右侧 `Applications`）。
-- **macOS（2020 年及更早 Intel 芯片）**：推荐下载 `Lectio_0.3.2_x64.pkg`（支持 macOS 11 Big Sur 及以上，双击按向导直接安装），或下载 `Lectio_0.3.2_x64.dmg` 拖入「应用程序」。
+- **Windows（64 位）**：下载 `Lectio_0.3.3_x64-setup.exe` 双击按简体中文向导安装（当前用户模式，无需管理员权限）。建议选在空间充裕的非系统盘（如 `D:\Lectio`），默认数据目录 `workspace\` 会随安装目录落盘，避免视频占满 C 盘。
+- **macOS（Apple Silicon M1/M2/M3/M4 芯片）**：推荐下载 `Lectio_0.3.3_aarch64.pkg`（双击按系统安装向导直接装入「应用程序」），或下载 `Lectio_0.3.3_aarch64.dmg`（打开后将左侧 `Lectio` 拖入右侧 `Applications`）。
+- **macOS（2020 年及更早 Intel 芯片）**：推荐下载 `Lectio_0.3.3_x64.pkg`（支持 macOS 11 Big Sur 及以上，双击按向导直接安装），或下载 `Lectio_0.3.3_x64.dmg` 拖入「应用程序」。
 
 > [!IMPORTANT]
 > **首次打开的系统安全放行提示**（当前安装包暂未附加商业签名证书）：
@@ -593,7 +593,11 @@ workspace/
 
 ### 版本记录
 
-- **`v0.3.2`**（当前版本）
+- **`v0.3.3`**（当前版本）
+  - **模型配置全面拆分**：初始引导与「设置 → 模型服务」均拆分为完全独立的「文本与视觉」（默认推荐 **DeepSeek**）和「语音合成」（默认推荐 **阿里云百炼千问 3.1**，并列免 Key 微软免费语音 `edge-tts`），选中即生效，支持同服务商密钥自动复用、按模块独立测试与单独指定视觉服务商；
+  - **修复视觉探测误报**：将视觉探针 PNG 调整为 64×64（满足千问 VL 最小边长要求），解决 `qwen-vl-max` 连通测试误报「视觉模型名不对」的问题，同时修复保存 Key 与配置同步时的跨角色覆盖；
+  - **修复桌面端弹窗拖放冲突与 macOS 麦克风权限**：「复刻我的声音」与「导入课件」弹窗打开时自动接管原生拖拽，解决拖入音频样本被误判为课件导入的问题；补充 macOS `Info.plist` 麦克风权限声明以支持现场录音。
+- **`v0.3.2`**
   - 新增 **macOS 双架构原生桌面端**（Apple Silicon M1–M4 + Intel x64，`.pkg` 直接安装向导与 `.dmg` 映像）：原生红绿灯标题栏与 macOS 快捷键适配、独立 Python SSL 根证书自动注入与 ad-hoc 深度签名；
   - 全面切换为 **免 Office / 免 LibreOffice 的「PPT → PDF → 图片」全平台统一通道**：内置纯 Python 高保真 `PPTX/PPT → PDF` 转换器（还原母版、线性渐变文字与玻璃卡片、环形弧/多边形矢量图、表格与内嵌图片），彻底移除渲染引擎弹窗拦截；
   - 新增**应用内自动更新**（`tauri-plugin-updater`）：启动后静默探新版本，支持顶栏新版本胶囊与「设置 → 关于 → 检查更新」后台边备课边下载、Ed25519 签名校验、运行中任务防误断提醒及一键重启升级；
@@ -615,7 +619,7 @@ workspace/
 
 如遇文档未涵盖的问题或有功能建议，欢迎联系项目维护团队或指导老师；反馈时请附上：
 
-1. **软件版本号**（在「设置 → 关于」查看，如 `v0.3.2`）；
+1. **软件版本号**（在「设置 → 关于」查看，如 `v0.3.3`）；
 2. **问题现象与报错截图**；
 3. 若涉及任务失败，请附带 `<数据目录>\.work\jobs\<任务ID>.log` 末尾日志。
 

@@ -1,6 +1,6 @@
-import { computed, ref } from 'vue'
+import { computed, h, ref } from 'vue'
 import { defineStore } from 'pinia'
-import { ElMessage } from 'element-plus'
+import { ElButton, ElMessage, ElNotification } from 'element-plus'
 
 import {
   RELEASES_URL,
@@ -21,27 +21,41 @@ export type UpdateStatus =
   | 'error'
 
 const SKIP_KEY = 'ta.skippedUpdateVersion'
+const LAST_VERSION_KEY = 'ta.lastRunningVersion'
 
-function readSkipped(): string {
+function readStorage(key: string): string {
   try {
-    return localStorage.getItem(SKIP_KEY) || ''
+    return localStorage.getItem(key) || ''
   } catch {
     return ''
   }
 }
 
-function writeSkipped(ver: string) {
+function writeStorage(key: string, val: string) {
   try {
-    if (ver) localStorage.setItem(SKIP_KEY, ver)
-    else localStorage.removeItem(SKIP_KEY)
+    if (val) localStorage.setItem(key, val)
+    else localStorage.removeItem(key)
   } catch {
     /* localStorage 不可写时不影响主流程 */
   }
 }
 
+/** 简单语义化版本比较（`0.3.3` > `0.3.2` 返回正数） */
+function compareSemver(a: string, b: string): number {
+  const pa = a.replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0)
+  const pb = b.replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0)
+  const len = Math.max(pa.length, pb.length)
+  for (let i = 0; i < len; i++) {
+    const diff = (pa[i] ?? 0) - (pb[i] ?? 0)
+    if (diff !== 0) return diff
+  }
+  return 0
+}
+
 export const useUpdaterStore = defineStore('updater', () => {
   const status = ref<UpdateStatus>('idle')
   const dialogOpen = ref(false)
+  const bannerDismissed = ref(false)
   const version = ref('')
   const currentVersion = ref(__APP_VERSION__)
   const pubDate = ref('')
@@ -49,7 +63,7 @@ export const useUpdaterStore = defineStore('updater', () => {
   const downloadedBytes = ref(0)
   const totalBytes = ref<number | null>(null)
   const error = ref('')
-  const skippedVersion = ref(readSkipped())
+  const skippedVersion = ref(readStorage(SKIP_KEY))
 
   let activeHandle: AppUpdateHandle | null = null
 
@@ -57,7 +71,7 @@ export const useUpdaterStore = defineStore('updater', () => {
     ['available', 'downloading', 'ready', 'installing'].includes(status.value) && Boolean(version.value),
   )
 
-  /** 顶栏提醒胶囊：有更新且未被用户跳过（若已在下载或待安装则始终显示） */
+  /** 顶栏提醒胶囊与角标：有更新且未被用户跳过（若已在下载或待安装则始终显示） */
   const showBadge = computed(() => {
     if (!isDesktop || !hasUpdate.value) return false
     if (status.value === 'downloading' || status.value === 'ready' || status.value === 'installing') {
@@ -66,10 +80,22 @@ export const useUpdaterStore = defineStore('updater', () => {
     return version.value !== skippedVersion.value
   })
 
+  /** 顶部全局醒目更新横幅：有未跳过更新且本次启动未手动收起时显示 */
+  const showBanner = computed(() => showBadge.value && !bannerDismissed.value)
+
   const percent = computed(() => {
     if (status.value === 'ready' || status.value === 'installing') return 100
     if (!totalBytes.value || totalBytes.value <= 0) return 0
     return Math.min(99, Math.round((downloadedBytes.value / totalBytes.value) * 100))
+  })
+
+  /** 供顶部细横幅展示的单行摘要 */
+  const shortNote = computed(() => {
+    const first = notes.value
+      .split(/\r?\n/)
+      .map((l) => l.replace(/^[-*•\s]+/, '').trim())
+      .find(Boolean)
+    return first ? (first.length > 48 ? `${first.slice(0, 48)}…` : first) : '覆盖升级仅更新程序本体，课程与配置完整保留'
   })
 
   async function replaceHandle(next: AppUpdateHandle | null) {
@@ -81,8 +107,20 @@ export const useUpdaterStore = defineStore('updater', () => {
   }
 
   /**
+   * 检测是否为刚升级后的首次启动：若上次运行版本号低于当前版本号，返回 `{ from, to }` 供界面弹出升级成功确认。
+   */
+  function consumeJustUpdated(): { from: string; to: string } | null {
+    const prev = readStorage(LAST_VERSION_KEY)
+    writeStorage(LAST_VERSION_KEY, __APP_VERSION__)
+    if (prev && compareSemver(__APP_VERSION__, prev) > 0) {
+      return { from: prev, to: __APP_VERSION__ }
+    }
+    return null
+  }
+
+  /**
    * 检查更新。
-   * - `silent: true`（启动后自动检查）：网络异常静默忽略，绝不弹窗打扰备课；
+   * - `silent: true`（启动后自动检查与定时巡检）：网络异常静默忽略，发现新版本时自动点亮顶部横幅、顶栏按钮与红点角标；
    * - `silent: false`（设置页手动点击）：给出明确反馈，若发现新版自动打开更新详情弹窗。
    */
   async function checkUpdate(opts: { silent?: boolean } = {}) {
@@ -99,6 +137,7 @@ export const useUpdaterStore = defineStore('updater', () => {
       return
     }
 
+    const prevFoundVersion = version.value
     status.value = 'checking'
     error.value = ''
     try {
@@ -122,12 +161,18 @@ export const useUpdaterStore = defineStore('updater', () => {
       totalBytes.value = null
       status.value = 'available'
 
+      // 发现更高新版本时重新展开顶部横幅
+      if (found.version !== prevFoundVersion) {
+        bannerDismissed.value = false
+      }
+
       if (!opts.silent) {
         // 手动点「检查更新」时，若此前跳过过该版本则主动解除跳过并展示弹窗
         if (skippedVersion.value === found.version) {
           skippedVersion.value = ''
-          writeSkipped('')
+          writeStorage(SKIP_KEY, '')
         }
+        bannerDismissed.value = false
         dialogOpen.value = true
       }
     } catch (err) {
@@ -143,6 +188,7 @@ export const useUpdaterStore = defineStore('updater', () => {
   async function startDownload() {
     if (!activeHandle || status.value === 'downloading' || status.value === 'installing') return
     status.value = 'downloading'
+    bannerDismissed.value = false
     error.value = ''
     downloadedBytes.value = 0
     totalBytes.value = null
@@ -152,6 +198,31 @@ export const useUpdaterStore = defineStore('updater', () => {
         totalBytes.value = p.totalBytes
       })
       status.value = 'ready'
+      bannerDismissed.value = false
+      if (!dialogOpen.value) {
+        const ver = version.value
+        ElNotification({
+          type: 'success',
+          title: `Lectio v${ver} 已下载就绪`,
+          duration: 0,
+          message: h('div', { style: 'display:flex;flex-direction:column;gap:8px;' }, [
+            h('span', '安装包已通过签名校验，重启后约 3～5 秒完成覆盖升级。'),
+            h('div', { style: 'display:flex;gap:8px;' }, [
+              h(
+                ElButton,
+                {
+                  size: 'small',
+                  type: 'primary',
+                  onClick: () => {
+                    dialogOpen.value = true
+                  },
+                },
+                () => '立即重启安装',
+              ),
+            ]),
+          ]),
+        })
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       error.value = msg
@@ -174,10 +245,15 @@ export const useUpdaterStore = defineStore('updater', () => {
     }
   }
 
+  function dismissBanner() {
+    bannerDismissed.value = true
+  }
+
   function skipCurrentVersion() {
     if (!version.value) return
     skippedVersion.value = version.value
-    writeSkipped(version.value)
+    writeStorage(SKIP_KEY, version.value)
+    bannerDismissed.value = true
     dialogOpen.value = false
     ElMessage.info(`已跳过 v${version.value} 提醒，仍可随时在「设置 → 关于」中检查更新`)
   }
@@ -189,20 +265,25 @@ export const useUpdaterStore = defineStore('updater', () => {
   return {
     status,
     dialogOpen,
+    bannerDismissed,
     version,
     currentVersion,
     pubDate,
     notes,
+    shortNote,
     downloadedBytes,
     totalBytes,
     error,
     skippedVersion,
     hasUpdate,
     showBadge,
+    showBanner,
     percent,
+    consumeJustUpdated,
     checkUpdate,
     startDownload,
     startInstall,
+    dismissBanner,
     skipCurrentVersion,
     openReleasesPage,
   }

@@ -22,17 +22,19 @@ import ReadingsDialog from '@/components/ReadingsDialog.vue'
 import VoiceCloneDialog from '@/components/VoiceCloneDialog.vue'
 import VoicePreviewButton from '@/components/VoicePreviewButton.vue'
 import { rememberPage } from '@/components/course/SlidesPane.vue'
-import { ApiError, api, fileUrl, type ClonedVoice, type SectionLevel, type StartJobPayload } from '@/api/client'
+import { ApiError, api, fileUrl, type ClonedVoice, type RewriteTarget, type SectionLevel, type StartJobPayload } from '@/api/client'
 import { chapterNumberOf, formatCount, formatDuration, sectionLevelLabel, stripSectionPrefix } from '@/lib/format'
 import { knowledgeLabel, pointsOfPage, sectionOfPage } from '@/lib/knowledge'
 import { parseNoteBlocks } from '@/lib/notes'
 import { ensureRenderer } from '@/lib/renderer'
 import { createWheelPager, stopScrollableCardWheel as onCardWheel } from '@/lib/wheel'
+import { useAssistantStore } from '@/stores/assistant'
 import { useLiveStore } from '@/stores/live'
 import { useProviderStore } from '@/stores/providers'
 import { normalizeVoiceInput, pickVoice, voiceDisplayName, voiceEngine } from '@/lib/voices'
 
 const live = useLiveStore()
+const assistant = useAssistantStore()
 const providerStore = useProviderStore()
 const route = useRoute()
 const router = useRouter()
@@ -89,6 +91,143 @@ function goWorkspace(targetTab: WorkspaceTab) {
   }
   void router.push({ path: '/courses', query: { tab: targetTab } })
 }
+
+function askCurrentPageWithAi(mode: 'ask' | 'rewrite' = 'ask') {
+  if (!courseId.value || !pageNo.value) {
+    assistant.toggle()
+    return
+  }
+  const topic = currentRow.value?.topic?.trim() || ''
+  const target: RewriteTarget = tab.value === 'speech' ? 'script' : 'notes'
+  assistant.openWithMention(
+    {
+      id: `page:${courseId.value}:${pageNo.value}`,
+      kind: 'page',
+      label: topic ? `第 ${pageNo.value} 页 · ${topic.slice(0, 22)}` : `第 ${pageNo.value} 页`,
+      sub: pptName.value,
+      chapterId: courseId.value,
+      chapterTitle: pptName.value,
+      page: pageNo.value,
+      topic,
+    },
+    { mode, ...(mode === 'rewrite' ? { target } : {}) },
+  )
+}
+
+/* ------------------------------------------------------------ 划词局部 AI 精修（讲义 / 讲稿通用） */
+
+const inlineSel = ref<{ target: RewriteTarget; start: number; end: number; text: string } | null>(null)
+const inlineInstruction = ref('')
+const inlineBusy = ref(false)
+const inlinePreview = ref('')
+const inlineCostCny = ref(0)
+
+const INLINE_QUICK_ACTIONS: ReadonlyArray<{ label: string; prompt: string }> = [
+  { label: '扩写详细', prompt: '把这段内容讲得更透彻细致一些，补充必要的因果解释' },
+  { label: '精简压缩', prompt: '精简这段文字，删去重复与冗余铺垫，压缩约 30% 字数' },
+  { label: '更口语化', prompt: '改写为自然顺口的课堂口语表达，适合直接朗读' },
+  { label: '补个例子', prompt: '在保持原意的基础上自然补充一个直观贴切的生活或工程例子' },
+]
+
+function clearInlineEdit() {
+  inlineSel.value = null
+  inlineInstruction.value = ''
+  inlinePreview.value = ''
+  inlineCostCny.value = 0
+}
+
+function captureInlineSelection(target: RewriteTarget, event: Event) {
+  if (inlineBusy.value) return
+  const el = event.target as HTMLTextAreaElement | null
+  if (!el) return
+  const start = el.selectionStart ?? 0
+  const end = el.selectionEnd ?? 0
+  if (end <= start) {
+    // 已有预览结果时不因轻点丢失预览；否则收起浮条
+    if (!inlinePreview.value) inlineSel.value = null
+    return
+  }
+  const raw = el.value.slice(start, end)
+  if (raw.trim().length < 4) {
+    if (!inlinePreview.value) inlineSel.value = null
+    return
+  }
+  if (
+    inlineSel.value &&
+    inlineSel.value.target === target &&
+    inlineSel.value.start === start &&
+    inlineSel.value.end === end &&
+    inlineSel.value.text === raw
+  ) {
+    return
+  }
+  inlineSel.value = { target, start, end, text: raw }
+  inlinePreview.value = ''
+  inlineCostCny.value = 0
+}
+
+async function runInlineEdit(customPrompt?: string) {
+  const sel = inlineSel.value
+  if (!sel || inlineBusy.value) return
+  if (!providerStore.hasOwnKey) {
+    ElMessage.warning('尚未配置文本模型 API Key，请先到设置页填写')
+    void router.push('/settings')
+    return
+  }
+  const inst = (customPrompt ?? inlineInstruction.value).trim()
+  if (!inst) {
+    ElMessage.warning('请点选快捷按钮或输入具体修改要求')
+    return
+  }
+  inlineInstruction.value = inst
+  inlineBusy.value = true
+  try {
+    const fullText = sel.target === 'script' ? live.scriptDraft : live.notesDraft
+    const res = await api.assistantInlineEdit({
+      chapterId: courseId.value,
+      page: pageNo.value,
+      target: sel.target,
+      selectedText: sel.text,
+      fullText,
+      instruction: inst,
+      ...assistant.modelOverrideParams,
+    })
+    inlinePreview.value = res.replacement
+    inlineCostCny.value = res.costCny
+  } catch (error) {
+    const msg = error instanceof ApiError ? error.message : error instanceof Error ? error.message : String(error)
+    ElMessage.error(`局部精修失败：${msg}`)
+  } finally {
+    inlineBusy.value = false
+  }
+}
+
+function acceptInlineReplacement() {
+  const sel = inlineSel.value
+  const rep = inlinePreview.value
+  if (!sel || !rep.trim()) return
+  if (sel.target === 'script') {
+    const src = live.scriptDraft
+    if (src.slice(sel.start, sel.end) === sel.text) {
+      live.scriptDraft = src.slice(0, sel.start) + rep + src.slice(sel.end)
+    } else {
+      live.scriptDraft = src.replace(sel.text, rep)
+    }
+    live.scriptDirty = true
+  } else {
+    const src = live.notesDraft
+    if (src.slice(sel.start, sel.end) === sel.text) {
+      live.notesDraft = src.slice(0, sel.start) + rep + src.slice(sel.end)
+    } else {
+      live.notesDraft = src.replace(sel.text, rep)
+    }
+    live.notesDirty = true
+  }
+  clearInlineEdit()
+  ElMessage.success('已替换选中内容，确认无误后点击「保存」即可落盘')
+}
+
+watch([courseId, pageNo], () => clearInlineEdit())
 
 /** 左栏待复核页数与「只看待复核」筛选 */
 const reviewPageCount = computed(() => pages.value.filter((r) => (r.review?.length ?? 0) > 0).length)
@@ -1046,6 +1185,9 @@ async function stop() {
         <span class="chip chip--accent">编辑讲义</span>
       </div>
       <div class="ws-head-actions">
+        <el-button size="small" :type="assistant.open ? 'primary' : 'default'" :plain="!assistant.open" @click="askCurrentPageWithAi">
+          <AppIcon name="sparkles" :size="13" /> @ 问 AI
+        </el-button>
         <el-button size="small" @click="goWorkspace('slides')">
           <AppIcon name="arrow-left" :size="13" /> 返回课件
         </el-button>
@@ -1513,6 +1655,16 @@ async function stop() {
             <button type="button" role="tab" :aria-selected="tab === 'raw'" class="ed-tab" :class="{ on: tab === 'raw' }" @click="tab = 'raw'">课件原文</button>
           </div>
           <span class="spacer" />
+          <button
+            v-if="(tab === 'notes' && !notesPreview) || (tab === 'speech' && (page?.speechFile || page?.script))"
+            type="button"
+            class="ed-ai-btn"
+            title="在 AI 助手中整页改写当前页（预览对比后一键写回）"
+            @click="askCurrentPageWithAi('rewrite')"
+          >
+            <AppIcon name="wand" :size="12" />
+            <span>AI 改写本页</span>
+          </button>
           <div v-if="tab === 'notes'" class="ed-mode" role="group" aria-label="讲义视图">
             <button type="button" :class="{ on: !notesPreview }" :aria-pressed="!notesPreview" @click="notesPreview = false">编辑</button>
             <button type="button" :class="{ on: notesPreview }" :aria-pressed="notesPreview" @click="notesPreview = true">预览</button>
@@ -1527,13 +1679,63 @@ async function stop() {
               <el-button v-if="r.id" size="small" text :loading="markingReview === r.id" @click="resolveReview(r.id)">标记已复核</el-button>
             </li>
           </ul>
+          <!-- 划词局部 AI 精修条（讲义） -->
+          <div v-if="!notesPreview && inlineSel?.target === 'notes'" class="inline-ai-bar">
+            <div class="iab-head">
+              <span class="iab-title">
+                <AppIcon name="sparkles" :size="12" />
+                局部 AI 精修 · 已选 {{ inlineSel.text.trim().length }} 字
+              </span>
+              <div class="iab-chips">
+                <button
+                  v-for="act in INLINE_QUICK_ACTIONS"
+                  :key="act.label"
+                  type="button"
+                  class="iab-chip"
+                  :disabled="inlineBusy"
+                  @click="runInlineEdit(act.prompt)"
+                >
+                  {{ act.label }}
+                </button>
+              </div>
+              <button type="button" class="iab-close" title="收起" @click="clearInlineEdit">
+                <AppIcon name="x" :size="13" />
+              </button>
+            </div>
+            <div class="iab-input-row">
+              <input
+                v-model="inlineInstruction"
+                type="text"
+                class="iab-input"
+                placeholder="输入自定义指令，如「改成引导式过渡」「补公式含义」…"
+                :disabled="inlineBusy"
+                @keydown.enter.prevent="runInlineEdit()"
+              />
+              <el-button size="small" type="primary" :loading="inlineBusy" @click="runInlineEdit()">精修</el-button>
+            </div>
+            <div v-if="inlinePreview" class="iab-preview">
+              <div class="iab-prev-lbl">
+                <span>AI 替换预览（可直接微调）</span>
+                <span v-if="inlineCostCny > 0" class="muted num">¥{{ inlineCostCny.toFixed(4) }}</span>
+              </div>
+              <textarea v-model="inlinePreview" class="iab-prev-area" rows="4" />
+              <div class="iab-prev-ops">
+                <el-button size="small" @click="inlinePreview = ''">取消</el-button>
+                <el-button size="small" :loading="inlineBusy" @click="runInlineEdit()">重新生成</el-button>
+                <el-button size="small" type="primary" @click="acceptInlineReplacement">采纳替换</el-button>
+              </div>
+            </div>
+          </div>
           <textarea
             v-if="!notesPreview"
             v-model="live.notesDraft"
             class="editor-area"
             spellcheck="false"
-            placeholder="# 小节标题&#10;- 要点&#10;> AI 补充：…"
+            placeholder="# 小节标题&#10;- 要点&#10;> AI 补充：…（划选任意文字可呼出局部 AI 精修）"
             @input="live.notesDirty = true"
+            @mouseup="captureInlineSelection('notes', $event)"
+            @keyup="captureInlineSelection('notes', $event)"
+            @select="captureInlineSelection('notes', $event)"
           />
           <div v-else class="preview">
             <template v-for="(b, i) in blocks" :key="i">
@@ -1603,11 +1805,62 @@ async function stop() {
         <template v-else-if="tab === 'speech'">
           <pre v-if="!page?.speechFile && !page?.script" class="readonly">本页暂无讲稿</pre>
           <template v-else>
+            <!-- 划词局部 AI 精修条（口播讲稿） -->
+            <div v-if="inlineSel?.target === 'script'" class="inline-ai-bar">
+              <div class="iab-head">
+                <span class="iab-title">
+                  <AppIcon name="sparkles" :size="12" />
+                  局部 AI 精修 · 已选 {{ inlineSel.text.trim().length }} 字
+                </span>
+                <div class="iab-chips">
+                  <button
+                    v-for="act in INLINE_QUICK_ACTIONS"
+                    :key="act.label"
+                    type="button"
+                    class="iab-chip"
+                    :disabled="inlineBusy"
+                    @click="runInlineEdit(act.prompt)"
+                  >
+                    {{ act.label }}
+                  </button>
+                </div>
+                <button type="button" class="iab-close" title="收起" @click="clearInlineEdit">
+                  <AppIcon name="x" :size="13" />
+                </button>
+              </div>
+              <div class="iab-input-row">
+                <input
+                  v-model="inlineInstruction"
+                  type="text"
+                  class="iab-input"
+                  placeholder="输入自定义改稿要求，如「去掉学术腔」「补课堂提问」…"
+                  :disabled="inlineBusy"
+                  @keydown.enter.prevent="runInlineEdit()"
+                />
+                <el-button size="small" type="primary" :loading="inlineBusy" @click="runInlineEdit()">精修</el-button>
+              </div>
+              <div v-if="inlinePreview" class="iab-preview">
+                <div class="iab-prev-lbl">
+                  <span>口播讲稿替换预览（可直接微调）</span>
+                  <span v-if="inlineCostCny > 0" class="muted num">¥{{ inlineCostCny.toFixed(4) }}</span>
+                </div>
+                <textarea v-model="inlinePreview" class="iab-prev-area" rows="4" />
+                <div class="iab-prev-ops">
+                  <el-button size="small" @click="inlinePreview = ''">取消</el-button>
+                  <el-button size="small" :loading="inlineBusy" @click="runInlineEdit()">重新生成</el-button>
+                  <el-button size="small" type="primary" @click="acceptInlineReplacement">采纳替换</el-button>
+                </div>
+              </div>
+            </div>
             <textarea
               v-model="live.scriptDraft"
               class="editor-area"
               spellcheck="false"
+              placeholder="本页口播讲稿（划选任意句子可呼出局部 AI 精修）"
               @input="live.scriptDirty = true"
+              @mouseup="captureInlineSelection('script', $event)"
+              @keyup="captureInlineSelection('script', $event)"
+              @select="captureInlineSelection('script', $event)"
             />
             <details v-if="page?.speechText" class="history">
               <summary>
@@ -3260,5 +3513,153 @@ async function stop() {
   background: var(--accent-weak);
   color: var(--accent);
   font-weight: 600;
+}
+
+.ed-ai-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--border));
+  border-radius: var(--r-pill);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.ed-ai-btn:hover {
+  background: var(--accent);
+  color: #fff;
+}
+
+.inline-ai-bar {
+  flex: 0 0 auto;
+  margin: 8px 12px 0;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border));
+  border-radius: var(--r-card);
+  background: color-mix(in srgb, var(--accent-soft) 55%, var(--bg-surface));
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.iab-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.iab-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.iab-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-left: 2px;
+}
+
+.iab-chip {
+  padding: 2px 7px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-pill);
+  background: var(--bg-surface);
+  color: var(--text-1);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.iab-chip:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.iab-close {
+  margin-left: auto;
+  width: 22px;
+  height: 22px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-2);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+
+.iab-close:hover {
+  background: var(--bg-hover);
+  color: var(--text-1);
+}
+
+.iab-input-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.iab-input {
+  flex: 1;
+  min-width: 0;
+  padding: 5px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--bg-surface);
+  color: var(--text-1);
+  font: inherit;
+  font-size: 12px;
+}
+
+.iab-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.iab-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--border);
+}
+
+.iab-prev-lbl {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-2);
+}
+
+.iab-prev-area {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 7px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--bg-surface);
+  color: var(--text-1);
+  font: inherit;
+  font-size: 12.5px;
+  line-height: 1.6;
+  resize: vertical;
+}
+
+.iab-prev-ops {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
 }
 </style>

@@ -34,6 +34,20 @@ META_WORDS = ("讲义", "PPT", "幻灯片", "文字层")
 #: 课堂套话
 GREETINGS = ("大家好", "同学们好", "这节课", "下节课再见")
 
+#: 防御性打补丁与空泛升华套话（除非原文自带，否则触发精简重写）
+DEFENSIVE_PHRASES = (
+    "这里有一点要特别说清楚",
+    "这里有一点容易弄混",
+    "并不是凭空冒出",
+    "不是凭空冒出",
+    "把这一点想明白",
+    "放一块儿看就很清楚",
+    "放在一起看就很清楚",
+)
+
+#: 同义复述垫词：单页出现 2 次及以上（且原文未出现）时触发精简
+REPHRASE_FILLERS = ("说白了", "换句话说", "也就是说", "说到底")
+
 #: 衔接阶段只写过渡句（开头、结尾各最多一句），一句超过这么多字就不要它。
 #: 提示词里写的是 40 字，这里放宽一点，免得为几个字丢掉一句好的过渡。
 TRANSITION_MAX_CHARS = 60
@@ -221,6 +235,13 @@ def check_script(text: str, max_pauses: int = 2, source: str = "") -> list[str]:
         issues.append(f"停顿标记有 {pauses} 个，最多 {max_pauses} 个")
     if re.search(r"^\s*(#{1,6}\s|[-*+]\s)", text, flags=re.MULTILINE):
         issues.append("出现了 Markdown 符号，讲稿是念出来的，不要标题和列表")
+    def_hit = [w for w in _found(text, DEFENSIVE_PHRASES) if w not in source]
+    if def_hit:
+        issues.append(f"出现了防御性打补丁或空泛总结套话：{'、'.join(def_hit)}。请删除铺垫，正面直述")
+    filler_hits = [w for w in REPHRASE_FILLERS if w not in source and text.count(w) > 0]
+    filler_total = sum(text.count(w) for w in filler_hits)
+    if filler_total >= 2:
+        issues.append(f"单页反复使用同义复述垫词（{'、'.join(filler_hits)}，共 {filler_total} 次）。一句话讲清即止，不要换措辞重说")
     return issues
 
 

@@ -697,6 +697,47 @@ class TestSettingsApi(ts.ServerTestCase):
         self.assertEqual(self.post("/api/settings/script-style", {"preset": "unknown"})[0], 400)
         self.assertEqual(self.post("/api/settings/script-style", {"preset": "natural", "customPrompt": "字" * 1600})[0], 400)
 
+    def test_exercise_style_defaults_and_overrides(self):
+        from lectio import prompts, providers
+        code, view = self.get_json("/api/settings/providers")
+        self.assertEqual(code, 200)
+        self.assertEqual(view["exerciseStyle"], {"preset": "standard", "customPrompt": ""})
+        self.assertEqual(providers.exercise_style_block(), "")
+
+        code, view = self.post(
+            "/api/settings/exercise-style",
+            {"preset": "practical", "customPrompt": "出得更接地气，尽量结合职场实际案例。"},
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(
+            view["exerciseStyle"],
+            {"preset": "practical", "customPrompt": "出得更接地气，尽量结合职场实际案例。"},
+        )
+        block = providers.exercise_style_block()
+        self.assertIn("日常应用", block)
+        self.assertIn("职场实际案例", block)
+
+        # 单次出题临时覆盖
+        override_block = providers.exercise_style_block(preset="graduate", custom_prompt="侧重公式推导")
+        self.assertIn("研究生", override_block)
+        self.assertIn("侧重公式推导", override_block)
+        self.assertNotIn("职场实际案例", override_block)
+
+        user_prompt = prompts.build_exercise_user_prompt("题量块\n", "", "讲义正文", custom_prompt=override_block)
+        self.assertIn("教师自定义命题要求", user_prompt)
+        self.assertLess(user_prompt.index("教师自定义命题要求"), user_prompt.index("返回 JSON 对象格式"))
+
+        # 保存服务商列表不会把出题风格冲掉
+        self.post("/api/settings/providers", {"providers": [DEEPSEEK], "roles": {"text": "ds", "vision": "ds"}})
+        self.assertEqual(self.get_json("/api/settings/providers")[1]["exerciseStyle"]["preset"], "practical")
+
+        # 非法预设或超长文本返回 400
+        self.assertEqual(self.post("/api/settings/exercise-style", {"preset": "unknown"})[0], 400)
+        self.assertEqual(
+            self.post("/api/settings/exercise-style", {"preset": "standard", "customPrompt": "字" * 1600})[0],
+            400,
+        )
+
     def test_setup_done_defaults_false_and_persists_per_workspace(self):
         code, view = self.get_json("/api/settings/providers")
         self.assertEqual(code, 200)

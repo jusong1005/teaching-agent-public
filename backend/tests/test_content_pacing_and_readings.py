@@ -40,7 +40,7 @@ class TestContentCap(unittest.TestCase):
         """第1章的坑：只有 1 页的小节按 10 分钟分到一千多字，讲义只有两三百字。"""
         slides = [_slide(1, "1.1", 300)] + [_slide(i, "1.2", 300) for i in range(2, 6)]
         report = pacing.audit(slides, 10.0, 244.0, 2, chapter_minutes=90.0)
-        self.assertEqual(report.pages[0].budget, 450)                 # 300 × 1.5
+        self.assertEqual(report.pages[0].budget, int(round(300 * pacing.CONTENT_RATIO)))
         self.assertTrue(report.content_limited)
         self.assertLess(report.content_minutes, 90)
 
@@ -79,7 +79,7 @@ class TestContentCap(unittest.TestCase):
         """内容只够 20 分钟的章，讲稿 19 分钟不算讲不够。"""
         slides = [_slide(i, "1.1", 300) for i in range(1, 4)]
         for s in slides:
-            s.script = "讲" * 430
+            s.script = "讲" * 340
         report = pacing.audit(slides, 10.0, 244.0, 2, chapter_minutes=90.0)
         self.assertTrue(report.content_limited)
         self.assertFalse(report.chapter_short)

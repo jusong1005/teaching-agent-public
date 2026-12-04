@@ -68,6 +68,20 @@ CREATE TABLE IF NOT EXISTS settings (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS assistant_messages (
+    id          TEXT PRIMARY KEY,
+    scope       TEXT NOT NULL,
+    role        TEXT NOT NULL,
+    mode        TEXT NOT NULL DEFAULT 'ask',
+    content     TEXT NOT NULL DEFAULT '',
+    mentions    TEXT NOT NULL DEFAULT '[]',
+    sources     TEXT NOT NULL DEFAULT '[]',
+    drafts      TEXT NOT NULL DEFAULT '[]',
+    cost_cny    REAL NOT NULL DEFAULT 0,
+    created_at  REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS assistant_messages_scope ON assistant_messages(scope, created_at);
 """
 
 
@@ -230,3 +244,147 @@ def load_jobs(limit: int = 100) -> list[dict[str, Any]]:
                 item[key] = fallback
         out.append(item)
     return out
+
+
+# ---------------------------------------------------------------- AI 备课助手会话
+
+def _decode_assistant_row(row: sqlite3.Row) -> dict[str, Any]:
+    item = dict(row)
+    for key in ("mentions", "sources", "drafts"):
+        try:
+            parsed = json.loads(item.get(key) or "[]")
+            item[key] = parsed if isinstance(parsed, list) else []
+        except (TypeError, ValueError):
+            item[key] = []
+    return {
+        "id": str(item.get("id") or ""),
+        "scope": str(item.get("scope") or ""),
+        "role": str(item.get("role") or "user"),
+        "mode": str(item.get("mode") or "ask"),
+        "content": str(item.get("content") or ""),
+        "mentions": item["mentions"],
+        "sources": item["sources"],
+        "drafts": item["drafts"],
+        "costCny": round(float(item.get("cost_cny") or 0.0), 4),
+        "createdAt": float(item.get("created_at") or 0.0),
+    }
+
+
+def list_assistant_messages(scope: str, limit: int = 60) -> list[dict[str, Any]]:
+    """按课程作用域读取最近 N 条 AI 备课助手消息（按时间升序返回）。"""
+    conn = connect(create=False)
+    if conn is None:
+        return []
+    lim = max(1, min(200, int(limit or 60)))
+    with closing(conn):
+        rows = conn.execute(
+            "SELECT * FROM assistant_messages WHERE scope = ? "
+            "ORDER BY created_at DESC LIMIT ?",
+            (str(scope or ""), lim),
+        ).fetchall()
+    return [_decode_assistant_row(r) for r in reversed(rows)]
+
+
+def add_assistant_message(
+    scope: str,
+    role: str,
+    content: str,
+    *,
+    mode: str = "ask",
+    mentions: list[dict[str, Any]] | None = None,
+    sources: list[dict[str, Any]] | None = None,
+    drafts: list[dict[str, Any]] | None = None,
+    cost_cny: float = 0.0,
+    msg_id: str = "",
+) -> dict[str, Any]:
+    """写入一条 AI 备课助手消息并返回序列化后的结构。"""
+    import uuid
+
+    mid = (msg_id or "").strip() or uuid.uuid4().hex[:12]
+    now = time.time()
+    m_list = mentions if isinstance(mentions, list) else []
+    s_list = sources if isinstance(sources, list) else []
+    d_list = drafts if isinstance(drafts, list) else []
+    conn = connect()
+    with closing(conn), conn:
+        conn.execute(
+            "INSERT INTO assistant_messages("
+            "id, scope, role, mode, content, mentions, sources, drafts, cost_cny, created_at"
+            ") VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (
+                mid,
+                str(scope or ""),
+                str(role or "user"),
+                str(mode or "ask"),
+                str(content or ""),
+                json.dumps(m_list, ensure_ascii=False),
+                json.dumps(s_list, ensure_ascii=False),
+                json.dumps(d_list, ensure_ascii=False),
+                float(cost_cny or 0.0),
+                now,
+            ),
+        )
+    return {
+        "id": mid,
+        "scope": str(scope or ""),
+        "role": str(role or "user"),
+        "mode": str(mode or "ask"),
+        "content": str(content or ""),
+        "mentions": m_list,
+        "sources": s_list,
+        "drafts": d_list,
+        "costCny": round(float(cost_cny or 0.0), 4),
+        "createdAt": now,
+    }
+
+
+def mark_assistant_drafts_imported(msg_id: str, imported_draft_ids: list[str]) -> dict[str, Any] | None:
+    """将指定消息中已入库的草稿题标为 `imported = True`，避免重复入库。"""
+    return _mark_assistant_drafts_flag(msg_id, imported_draft_ids, "imported")
+
+
+def mark_assistant_drafts_applied(msg_id: str, applied_draft_ids: list[str]) -> dict[str, Any] | None:
+    """将指定消息中已应用落盘的讲稿/讲义改写项标为 `applied = True`。"""
+    return _mark_assistant_drafts_flag(msg_id, applied_draft_ids, "applied")
+
+
+def _mark_assistant_drafts_flag(
+    msg_id: str,
+    draft_ids: list[str],
+    flag_key: str,
+) -> dict[str, Any] | None:
+    mid = str(msg_id or "").strip()
+    if not mid or not draft_ids:
+        return None
+    wanted = {str(x).strip() for x in draft_ids if str(x).strip()}
+    if not wanted:
+        return None
+    conn = connect(create=False)
+    if conn is None:
+        return None
+    with closing(conn), conn:
+        row = conn.execute("SELECT * FROM assistant_messages WHERE id = ?", (mid,)).fetchone()
+        if row is None:
+            return None
+        decoded = _decode_assistant_row(row)
+        changed = False
+        for d in decoded["drafts"]:
+            if isinstance(d, dict) and str(d.get("draftId") or "") in wanted and not d.get(flag_key):
+                d[flag_key] = True
+                changed = True
+        if changed:
+            conn.execute(
+                "UPDATE assistant_messages SET drafts = ? WHERE id = ?",
+                (json.dumps(decoded["drafts"], ensure_ascii=False), mid),
+            )
+    return decoded
+
+
+def clear_assistant_messages(scope: str) -> int:
+    """清空指定课程作用域的 AI 备课助手记录。"""
+    conn = connect(create=False)
+    if conn is None:
+        return 0
+    with closing(conn), conn:
+        cur = conn.execute("DELETE FROM assistant_messages WHERE scope = ?", (str(scope or ""),))
+        return int(cur.rowcount or 0)

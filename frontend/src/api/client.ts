@@ -258,6 +258,12 @@ export interface ScriptStyle {
   customPrompt: string
 }
 
+export type ExerciseStylePreset = 'standard' | 'practical' | 'graduate' | 'diagnostic'
+export interface ExerciseStyle {
+  preset: ExerciseStylePreset
+  customPrompt: string
+}
+
 export interface ClonedVoice {
   /** 完整音色 ID，如 `qwen:qwen-audio-3.1-tts-flash-xxx-...` */
   id: string
@@ -284,6 +290,8 @@ export interface ProviderSettings {
   clonedVoices?: ClonedVoice[]
   /** 统一讲稿风格与自定义口播提示词；老后端没有这一项 */
   scriptStyle?: ScriptStyle
+  /** 默认出题风格与自定义命题要求；老后端没有这一项 */
+  exerciseStyle?: ExerciseStyle
   /** 当前数据目录是否已完成或跳过初始设置；老后端没有这一项 */
   setupDone?: boolean
   /** `dpapi` = Key 用 Windows 账户加密存在本机；`unavailable` = 这台机器存不了 */
@@ -470,6 +478,12 @@ export interface KnowledgePoint {
   title: string
   pages: number[]
   brief?: string
+  tags?: string[]
+  classify?: string
+  goal?: string
+  ideology?: string
+  prerequisites?: string[]
+  related?: string[]
 }
 
 /** 节（1.1 这一级）：这一节的全部页 + 下面的知识点 */
@@ -990,6 +1004,166 @@ export interface ExerciseGenerateResult extends ExerciseSet {
   costCny: number
 }
 
+export type MentionKind = 'point' | 'page' | 'chapter' | 'question'
+
+export interface MentionItem {
+  id: string
+  kind: MentionKind
+  label: string
+  sub?: string
+  chapterId: string
+  chapterTitle?: string
+  section?: string
+  title?: string
+  brief?: string
+  tags?: string[]
+  pages?: number[]
+  questionCount?: number
+  page?: number
+  topic?: string
+  qid?: string
+  qtype?: string
+}
+
+export interface MentionCatalog {
+  courseName: string
+  activeChapterId: string
+  points: MentionItem[]
+  pages: MentionItem[]
+  chapters: MentionItem[]
+  questions: MentionItem[]
+}
+
+export interface AssistantSource {
+  kind: MentionKind | string
+  label: string
+  chapterId: string
+  pages: number[]
+}
+
+export interface AssistantDraftQuestion extends Question {
+  draftId: string
+  chapterId: string
+  chapterTitle?: string
+  difficulty?: string
+  imported?: boolean
+}
+
+export type RewriteTarget = 'script' | 'notes'
+
+export interface AssistantScriptDraft {
+  draftId: string
+  chapterId: string
+  chapterTitle: string
+  page: number
+  target: RewriteTarget
+  topic: string
+  before: string
+  after: string
+  beforeChars: number
+  afterChars: number
+  applied?: boolean
+}
+
+export type AssistantMode = 'ask' | 'rewrite' | 'exercise'
+
+export interface AssistantMessage {
+  id: string
+  scope: string
+  role: 'user' | 'assistant'
+  mode: AssistantMode
+  content: string
+  mentions: MentionItem[]
+  sources: AssistantSource[]
+  drafts: Array<AssistantDraftQuestion | AssistantScriptDraft>
+  costCny: number
+  createdAt: number
+}
+
+export interface AssistantRewriteResult {
+  userMessage: AssistantMessage
+  assistantMessage: AssistantMessage
+  items: AssistantScriptDraft[]
+  target: RewriteTarget
+  truncated: boolean
+  sources: AssistantSource[]
+  model: string
+  costCny: number
+}
+
+export interface AssistantRewriteApplyResult {
+  ok: boolean
+  applied: Array<{
+    draftId: string
+    chapterId: string
+    page: number
+    target: RewriteTarget
+    backup: string | null
+    chars: number
+    seconds?: number
+    audioStale?: boolean
+    scriptSync?: Record<string, unknown>
+  }>
+  appliedCount: number
+  appliedDraftIds: string[]
+  skipped: Array<{ draftId: string; chapterId: string; page: number; reason: string }>
+  errors: Array<{ draftId: string; chapterId: string; page: number; error: string }>
+}
+
+export interface AssistantInlineEditResult {
+  replacement: string
+  model: string
+  costCny: number
+}
+
+export interface KnowledgeAiEditResult {
+  nodeKind: 'point' | 'section'
+  sectionIndex: number
+  pointIndex: number | null
+  sectionLabel: string
+  beforeSectionTitle: string
+  afterSectionTitle: string
+  action: 'update' | 'split' | 'expand' | 'replace_points'
+  summary: string
+  beforePoints: KnowledgePoint[]
+  afterPoints: KnowledgePoint[]
+  nextSections: KnowledgeSection[]
+  model: string
+  costCny: number
+}
+
+export interface PromptTemplate {
+  id: string
+  name: string
+  category: string
+  mode: AssistantMode
+  target: '' | RewriteTarget
+  stylePreset: '' | ExerciseStylePreset
+  prompt: string
+  builtin: boolean
+  updatedAt?: string
+}
+
+export interface AssistantExerciseResult {
+  userMessage: AssistantMessage
+  assistantMessage: AssistantMessage
+  questions: AssistantDraftQuestion[]
+  notes: string[]
+  counts: Record<QuestionType, number>
+  targetChapterId: string
+  targetChapterTitle: string
+  sources: AssistantSource[]
+  costCny: number
+}
+
+export interface ImportDraftResult extends ExerciseSet {
+  added: number
+  addedIds: string[]
+  skippedDuplicates: number
+  importedDraftIds: string[]
+  rejected: string[]
+}
+
 export interface ExerciseLinkResult extends ExerciseSet {
   linked: number
   notes: string[]
@@ -1010,6 +1184,23 @@ export const api = {
   /** 让模型按节从讲义里抽知识点（计费，一章几分钱），覆盖原来的知识点 */
   generateKnowledge: (id: string) =>
     post<KnowledgeGenerateResult>(`/api/courses/${encodeURIComponent(id)}/knowledge/generate`, {}, 300000),
+  /** 知识图谱单个知识点/节节点的 AI 修改、拆分或拓展（返回预览，不直接落盘） */
+  aiEditKnowledgeNode: (
+    id: string,
+    payload: {
+      nodeKind: 'point' | 'section'
+      sectionIndex: number
+      pointIndex?: number | null
+      instruction: string
+      providerId?: string
+      model?: string
+    },
+  ) =>
+    post<KnowledgeAiEditResult>(
+      `/api/courses/${encodeURIComponent(id)}/knowledge/ai-edit`,
+      payload,
+      180000,
+    ),
   /* ---------------------------------------------------------- 教学配套（讨论话题 + 章节导学） */
   companion: (id: string) => get<ChapterCompanion>(`/api/courses/${encodeURIComponent(id)}/companion`),
   saveCompanion: (id: string, payload: { topics?: CompanionTopic[]; guide?: CompanionGuide }) =>
@@ -1164,6 +1355,8 @@ export const api = {
       pageTo?: number
       points?: string[]
       pointQuotas?: PointExerciseQuota[]
+      stylePreset?: ExerciseStylePreset
+      customPrompt?: string
     },
   ) => post<ExerciseGenerateResult>(`/api/courses/${encodeURIComponent(id)}/exercises/generate`, payload, 300000),
   updateQuestion: (id: string, qid: string, patch: Record<string, unknown>) =>
@@ -1310,6 +1503,145 @@ export const api = {
   setDefaultVoice: (voice: string) => post<ProviderSettings>('/api/settings/default-voice', { voice }),
   /** 设置统一讲稿风格与自定义口播提示词 */
   setScriptStyle: (values: ScriptStyle) => post<ProviderSettings>('/api/settings/script-style', values),
+  /** 设置默认出题风格与自定义命题要求 */
+  setExerciseStyle: (values: ExerciseStyle) => post<ProviderSettings>('/api/settings/exercise-style', values),
+  /* ---------------------------------------------------------- AI 备课共创助手 */
+  assistantMentions: (groupId?: string, chapterId?: string) => {
+    const qs = new URLSearchParams()
+    if (groupId) qs.set('group', groupId)
+    if (chapterId) qs.set('chapter', chapterId)
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return get<MentionCatalog>(`/api/assistant/mentions${suffix}`)
+  },
+  assistantHistory: (scope: string) =>
+    get<{ scope: string; messages: AssistantMessage[] }>(`/api/assistant/history?scope=${encodeURIComponent(scope)}`),
+  assistantClearHistory: (scope: string) =>
+    post<{ ok: boolean; scope: string; deleted: number }>('/api/assistant/history/clear', { scope }),
+  assistantGenerateExercises: (payload: {
+    scope: string
+    groupId?: string
+    chapterId?: string
+    prompt: string
+    mentions?: MentionItem[]
+    stylePreset?: ExerciseStylePreset
+    customPrompt?: string
+    counts?: Partial<Record<QuestionType, number>>
+    providerId?: string
+    model?: string
+  }) => post<AssistantExerciseResult>('/api/assistant/exercises', payload, 300000),
+  importDraftExercises: (chapterId: string, questions: AssistantDraftQuestion[], messageId?: string) =>
+    post<ImportDraftResult>(
+      `/api/courses/${encodeURIComponent(chapterId)}/exercises/import-draft`,
+      { questions, messageId },
+      60000,
+    ),
+  assistantRewrite: (payload: {
+    scope: string
+    groupId?: string
+    chapterId?: string
+    activePage?: number
+    target: RewriteTarget
+    prompt: string
+    mentions?: MentionItem[]
+    providerId?: string
+    model?: string
+  }) => post<AssistantRewriteResult>('/api/assistant/rewrite', payload, 240000),
+  assistantApplyRewrite: (payload: {
+    items: Array<{ draftId: string; chapterId: string; page: number; target: RewriteTarget; text: string }>
+    messageId?: string
+    syncScript?: boolean
+  }) => post<AssistantRewriteApplyResult>('/api/assistant/rewrite/apply', payload, 180000),
+  assistantInlineEdit: (payload: {
+    chapterId?: string
+    page?: number
+    target: RewriteTarget
+    selectedText: string
+    fullText?: string
+    instruction: string
+    providerId?: string
+    model?: string
+  }) => post<AssistantInlineEditResult>('/api/assistant/inline-edit', payload, 120000),
+  assistantTemplates: () => get<{ templates: PromptTemplate[] }>('/api/assistant/templates'),
+  saveAssistantTemplate: (payload: Partial<PromptTemplate> & { name: string; prompt: string }) =>
+    post<{ template: PromptTemplate; templates: PromptTemplate[] }>('/api/assistant/templates', payload),
+  deleteAssistantTemplate: (id: string) =>
+    post<{ deleted: boolean; templates: PromptTemplate[] }>(
+      `/api/assistant/templates/${encodeURIComponent(id)}/delete`,
+      {},
+    ),
+  importAssistantTemplates: (templates: unknown[]) =>
+    post<{ imported: number; skipped: number; templates: PromptTemplate[] }>('/api/assistant/templates/import', {
+      templates,
+    }),
+  /** SSE 流式对话（fetch + ReadableStream，无第三方依赖） */
+  assistantChatStream: async (
+    payload: {
+      scope: string
+      groupId?: string
+      chapterId?: string
+      prompt: string
+      mentions?: MentionItem[]
+      providerId?: string
+      model?: string
+    },
+    handlers: {
+      onMeta?: (data: { userMessage: AssistantMessage; sources: AssistantSource[]; model: string }) => void
+      onDelta?: (text: string) => void
+      onDone?: (data: { message: AssistantMessage; costCny: number }) => void
+      onError?: (message: string) => void
+      signal?: AbortSignal
+    },
+  ): Promise<void> => {
+    const res = await fetch(`${API_BASE}/api/assistant/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+      body: JSON.stringify(payload),
+      signal: handlers.signal,
+    })
+    if (!res.ok) {
+      let msg = res.statusText || '请求失败'
+      try {
+        const err = (await res.json()) as { message?: string; description?: string }
+        msg = err.message || err.description || msg
+      } catch {
+        /* ignore */
+      }
+      throw new ApiError(msg, res.status)
+    }
+    const reader = res.body?.getReader()
+    if (!reader) throw new ApiError('浏览器不支持流式响应', 0)
+    const decoder = new TextDecoder('utf-8')
+    let buffer = ''
+    let eventName = 'message'
+    const dispatch = (evt: string, rawData: string) => {
+      if (!rawData) return
+      try {
+        const parsed = JSON.parse(rawData)
+        if (evt === 'meta') handlers.onMeta?.(parsed)
+        else if (evt === 'delta') handlers.onDelta?.(String(parsed.text ?? ''))
+        else if (evt === 'done') handlers.onDone?.(parsed)
+        else if (evt === 'error') handlers.onError?.(String(parsed.error ?? '生成失败'))
+      } catch {
+        /* ignore malformed chunk */
+      }
+    }
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      const frames = buffer.split(/\r?\n\r?\n/)
+      buffer = frames.pop() ?? ''
+      for (const frame of frames) {
+        eventName = 'message'
+        const dataLines: string[] = []
+        for (const line of frame.split(/\r?\n/)) {
+          if (line.startsWith('event:')) eventName = line.slice(6).trim()
+          else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim())
+        }
+        dispatch(eventName, dataLines.join('\n'))
+      }
+    }
+  },
   /** 记录当前数据目录已完成或跳过初始设置 */
   setSetupDone: (done = true) => post<ProviderSettings>('/api/settings/setup-done', { done }),
   /** 存 Key（空串 = 清掉）。后端加密入库，响应里没有 Key */

@@ -1203,10 +1203,14 @@ def with_graph_points(questions: Sequence[dict[str, Any]], catalog: Sequence[dic
 
 def _generate_kind(client: LLMClient, model: str, context: str, kind: str, count: int,
                    valid_pages: set[int], avoid: Sequence[str],
-                   knowledge: str = "") -> tuple[list[dict[str, Any]], str, str]:
+                   knowledge: str = "", custom_prompt: str = "") -> tuple[list[dict[str, Any]], str, str]:
     """出一个题型。`knowledge` 是 `knowledge_block()` 的结果。返回（题, 小结, 出错说明）。"""
-    user = prompts.PROMPT_EXERCISE_USER.format(blocks=build_blocks(kind, count, avoid),
-                                               knowledge=knowledge, notes=context)
+    user = prompts.build_exercise_user_prompt(
+        blocks=build_blocks(kind, count, avoid),
+        knowledge=knowledge,
+        notes=context,
+        custom_prompt=custom_prompt,
+    )
     messages = [{"role": "system", "content": prompts.PROMPT_EXERCISE_SYSTEM},
                 {"role": "user", "content": user}]
     last = ""
@@ -1265,6 +1269,10 @@ def _generate_kind(client: LLMClient, model: str, context: str, kind: str, count
             existing_hint = ""
             if collected:
                 existing_hint = "\n以下题目已采用，请勿重复：\n" + "\n".join(f"- {q['question']}" for q in collected)
+            custom_reminder = (
+                f"\n并继续严格遵循教师自定义命题要求：{custom_prompt.strip()}"
+                if (custom_prompt or "").strip() else ""
+            )
             messages = messages[:2] + [
                 {"role": "assistant", "content": (reply or "")[:3000] or "{}"},
                 {
@@ -1272,7 +1280,7 @@ def _generate_kind(client: LLMClient, model: str, context: str, kind: str, count
                     "content": (
                         f"上一轮有题目未通过质检（原因：{reasons}）。"
                         f"请补充生成 {need} 道新的{TYPE_LABELS[kind]}，务必改用概念辨析、误区诊断、易混对比、场景应用或边界特例等不同角度，"
-                        f"禁止重复同一开头模板，确保题干自包含且先在 reasoning 验算无误后再输出正式解析。仅输出 JSON。{existing_hint}"
+                        f"禁止重复同一开头模板，确保题干自包含且先在 reasoning 验算无误后再输出正式解析。仅输出 JSON。{custom_reminder}{existing_hint}"
                     ),
                 },
             ]
@@ -1292,7 +1300,8 @@ def _generate_kind(client: LLMClient, model: str, context: str, kind: str, count
 
 
 def generate(client: LLMClient, model: str, pages: Sequence[Any], counts: dict[str, int],
-             existing: Sequence[dict[str, Any]] = (), knowledge: dict[str, Any] | None = None) -> dict[str, Any]:
+             existing: Sequence[dict[str, Any]] = (), knowledge: dict[str, Any] | None = None,
+             custom_prompt: str = "") -> dict[str, Any]:
     """按各题型题量出题。返回 `{"questions": [...], "summary": str, "notes": [...]}`。
 
     各题型并行调用；和 `existing` 以及彼此之间按精确与近似题干去重。
@@ -1322,6 +1331,7 @@ def generate(client: LLMClient, model: str, pages: Sequence[Any], counts: dict[s
                 valid_pages,
                 _select_avoid_stems(existing, kind=k),
                 block,
+                custom_prompt,
             ): k
             for k, n in wanted
         }
@@ -1388,13 +1398,15 @@ def _generate_quota_batch(
     valid_pages: set[int],
     avoid: Sequence[str],
     knowledge_str: str = "",
+    custom_prompt: str = "",
 ) -> tuple[list[dict[str, Any]], str, str]:
     """按单个题型批次调用模型精准命题。返回（合格题列表, 小结, 出错或丢弃说明）。"""
     batch_total = sum(int(n) for _, n in batch_items)
-    user = prompts.PROMPT_EXERCISE_USER.format(
+    user = prompts.build_exercise_user_prompt(
         blocks=build_quota_blocks(kind, batch_items, avoid),
         knowledge=knowledge_str,
         notes=context,
+        custom_prompt=custom_prompt,
     )
     messages = [
         {"role": "system", "content": prompts.PROMPT_EXERCISE_SYSTEM},
@@ -1457,6 +1469,10 @@ def _generate_quota_batch(
             if collected:
                 existing_hint = "\n以下题目已采用，请勿重复：\n" + "\n".join(f"- {q['question']}" for q in collected)
             kp_hint = "、".join(f"「{kp['title']}」" for kp, _ in batch_items)
+            custom_reminder = (
+                f"\n并继续严格遵循教师自定义命题要求：{custom_prompt.strip()}"
+                if (custom_prompt or "").strip() else ""
+            )
             messages = messages[:2] + [
                 {"role": "assistant", "content": (reply or "")[:3000] or "{}"},
                 {
@@ -1465,7 +1481,7 @@ def _generate_quota_batch(
                         f"上一轮有题目未通过质检（原因：{reasons}）。"
                         f"请围绕本批目标知识点（{kp_hint}）再补充生成 {need} 道新的{TYPE_LABELS[kind]}，"
                         f"务必改用概念辨析、误区诊断、易混对比、场景应用或边界特例等不同角度，禁止重复同一开头模板，"
-                        f"确保题干自包含且先在 reasoning 验算无误后再输出正式解析。仅输出 JSON。{existing_hint}"
+                        f"确保题干自包含且先在 reasoning 验算无误后再输出正式解析。仅输出 JSON。{custom_reminder}{existing_hint}"
                     ),
                 },
             ]
@@ -1612,6 +1628,7 @@ def generate_by_point_quotas(
     quotas: Sequence[dict[str, Any]],
     existing: Sequence[dict[str, Any]] = (),
     knowledge: dict[str, Any] | None = None,
+    custom_prompt: str = "",
 ) -> dict[str, Any]:
     """按每个知识点的指定题型配额精确出题。
 
@@ -1744,6 +1761,7 @@ def generate_by_point_quotas(
                 valid_pages,
                 batch_avoid,
                 k_block,
+                custom_prompt,
             )
             future_map[fut] = (kind, b_idx)
 

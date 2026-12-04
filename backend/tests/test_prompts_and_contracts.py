@@ -196,6 +196,19 @@ class TestContracts(unittest.TestCase):
         self.assertTrue(contracts.check_script("# 标题\n正文"))
         self.assertTrue(contracts.check_script("- 要点一\n- 要点二"))
 
+    def test_script_defensive_and_rephrase_bloat(self):
+        # 防御性打补丁与空泛升华套话会被拦下
+        bad = "这里有一点要特别说清楚：大模型不是凭空冒出来的。把这一点想明白才能把握全局。"
+        issues = contracts.check_script(bad, source="大模型属于连接主义流派。")
+        self.assertTrue(any("防御性" in m for m in issues))
+        # 单页频繁「说白了/换句话说」同义打补丁会被拦下
+        bloat = "说白了就是按位权展开。换句话说就是每一位乘权重再相加。"
+        issues2 = contracts.check_script(bloat, source="任意进制数按位权展开。")
+        self.assertTrue(any("同义复述" in m for m in issues2))
+        # 正面直述的精简讲稿应零告警通过
+        clean = "大模型延续的是连接主义的神经网络路线，也是这一流派在认知智能阶段的最新成果。"
+        self.assertEqual(contracts.check_script(clean, source="大模型属于连接主义。"), [])
+
     def test_feedback_goes_after_and_quotes_the_violation(self):
         tail = contracts.feedback(["出现了「前一页」"], "前一页讲了定义。")
         self.assertTrue(tail.startswith("\n\n"))

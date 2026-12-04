@@ -54,6 +54,7 @@ withDefaults(
 <style scoped>
 .page--shell {
   flex-direction: column;
+  container-type: inline-size;
 }
 
 .page-content {
@@ -126,7 +127,7 @@ withDefaults(
   white-space: nowrap;
 }
 
-@media (max-width: 1120px) {
+@container (max-width: 1040px) {
   .page-head.has-center {
     display: flex;
     flex-wrap: wrap;

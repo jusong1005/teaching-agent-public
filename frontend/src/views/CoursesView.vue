@@ -30,9 +30,11 @@ import { API_BASE, ApiError, api, type ExamInventory, type ExamItem, type Import
 import { isDesktop } from '@/lib/desktop'
 import { ensureRenderer } from '@/lib/renderer'
 import { UNASSIGNED, useLiveStore, type ChapterItem } from '@/stores/live'
+import { useAssistantStore } from '@/stores/assistant'
 import { useProviderStore } from '@/stores/providers'
 
 const live = useLiveStore()
+const assistant = useAssistantStore()
 const providers = useProviderStore()
 const route = useRoute()
 const router = useRouter()
@@ -436,6 +438,16 @@ const pageSub = computed(() => {
         @click="openGenerate"
       >
         <AppIcon name="wand" :size="13" /> 生成
+      </el-button>
+      <el-button
+        v-if="live.online && hasAnything"
+        size="small"
+        :type="assistant.open ? 'primary' : 'default'"
+        :plain="!assistant.open"
+        title="打开或收起 AI 备课助手（支持 @知识点 自由提问与拔高出题，快捷键 Ctrl+J）"
+        @click="assistant.toggle()"
+      >
+        <AppIcon name="sparkles" :size="13" /> AI 助手
       </el-button>
     </template>
 

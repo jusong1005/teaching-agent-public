@@ -279,9 +279,9 @@ class TestKnowledgePacing(unittest.TestCase):
         self.assertLessEqual(by_sec[pacing.UNLABELED_SECTION].target_minutes, pacing.UNLABELED_MINUTES)
         for name in ("5.1 视频概述与扫描", "5.1 视频参数", "5.2 屏幕录制"):
             self.assertLessEqual(by_sec[name].target_minutes, 4.0 + 1e-6)
-        # 第 6 页讲义 200 字，按 1.5 倍封顶 = 300 字预算
+        # 第 6 页讲义 200 字，按 CONTENT_RATIO 封顶
         page_budgets = {p.page: p.budget for p in report.pages}
-        self.assertEqual(page_budgets[6], 300)
+        self.assertEqual(page_budgets[6], int(round(200 * pacing.CONTENT_RATIO)))
         self.assertTrue(all(s.char_budget > 0 for s in slides))
         md = pacing.render_markdown(report, "第5章")
         self.assertIn("按知识点分组", md)

@@ -10,10 +10,12 @@ import { rememberedPage } from '@/components/course/SlidesPane.vue'
 import { createGroup, deleteChapter, deleteGroup, moveChapterToGroup, renameGroup } from '@/lib/courseGroups'
 import { divider, type MenuEntry } from '@/lib/menu'
 import { useLiveStore, type ChapterItem, type CourseGroup } from '@/stores/live'
+import { useUpdaterStore } from '@/stores/updater'
 
 const route = useRoute()
 const router = useRouter()
 const live = useLiveStore()
+const updater = useUpdaterStore()
 
 const TAB_KEY = 'ta.courseTab'
 type ModuleId = 'overview' | 'slides' | 'editor' | 'exercises' | 'exams' | 'graph'
@@ -523,11 +525,12 @@ const running = computed(() => live.runningJobs.length)
           type="button"
           class="strip-btn"
           :class="{ on: route.name === 'settings' }"
-          title="设置"
+          :title="updater.showBadge ? `设置 · 发现新版本 v${updater.version}` : '设置'"
           aria-label="设置"
           @click="open('/settings')"
         >
           <AppIcon name="settings" :size="16" />
+          <span v-if="updater.showBadge" class="strip-upd-dot" aria-hidden="true" />
         </button>
       </div>
     </div>
@@ -773,6 +776,17 @@ const running = computed(() => live.runningJobs.length)
   font-weight: 700;
   line-height: 13px;
   text-align: center;
+}
+
+.strip-upd-dot {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #e11d48;
+  box-shadow: 0 0 0 2px var(--bg-elevated);
 }
 
 .rail-backdrop {

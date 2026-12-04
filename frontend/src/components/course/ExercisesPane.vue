@@ -44,18 +44,22 @@ import {
   ApiError,
   api,
   type ExerciseSet,
+  type ExerciseStylePreset,
   type GraphPoint,
   type Knowledge,
   type PointExerciseQuota,
   type Question,
   type QuestionType,
 } from '@/api/client'
+import { EXERCISE_PROMPT_CHIPS, EXERCISE_STYLE_OPTIONS, exerciseStyleLabel } from '@/lib/exerciseStyle'
 import { pageRanges, shortCourseName, stripSectionPrefix } from '@/lib/format'
 import { knowledgeLabel } from '@/lib/knowledge'
+import { useAssistantStore } from '@/stores/assistant'
 import { useLiveStore } from '@/stores/live'
 import { useProviderStore } from '@/stores/providers'
 
 const live = useLiveStore()
+const assistant = useAssistantStore()
 const router = useRouter()
 const providers = useProviderStore()
 
@@ -143,6 +147,48 @@ interface QuotaCounts {
   short: number
 }
 
+const PREVIEW_OPEN_KEY = 'ta.exercisesPreviewOpen'
+function loadPreviewOpen(): boolean {
+  try {
+    return localStorage.getItem(PREVIEW_OPEN_KEY) !== 'false'
+  } catch {
+    return true
+  }
+}
+const previewOpen = ref(loadPreviewOpen())
+let autoHiddenByAssistant = false
+
+function setPreviewOpen(next: boolean, persist = true) {
+  previewOpen.value = next
+  autoHiddenByAssistant = false
+  if (persist) {
+    try {
+      localStorage.setItem(PREVIEW_OPEN_KEY, String(next))
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+function togglePreview() {
+  setPreviewOpen(!previewOpen.value, true)
+}
+
+// 窄屏下展开右侧 AI 助手时自动临时收起中间课件预览，避免三栏挤压；关闭助手时自动恢复
+watch(
+  () => assistant.open,
+  (open) => {
+    if (open && previewOpen.value && typeof window !== 'undefined' && window.innerWidth < 1520) {
+      previewOpen.value = false
+      autoHiddenByAssistant = true
+    } else if (!open && autoHiddenByAssistant) {
+      previewOpen.value = true
+      autoHiddenByAssistant = false
+    }
+  },
+  { immediate: true },
+)
+
 const sets = ref<Record<string, ExerciseSet>>({})
 const loading = ref(false)
 const validating = ref(false)
@@ -153,6 +199,62 @@ const kpBarExpanded = ref(false)
 const form = reactive({ single: 10, multiple: 5, judge: 5, blank: 0, short: 0, pageFrom: 1, pageTo: 1 })
 const genOpen = ref(false)
 const genMode = ref<GenMode>('chapter')
+const stylePreset = ref<ExerciseStylePreset>(providers.exerciseStyle.preset)
+const customPrompt = ref(providers.exerciseStyle.customPrompt)
+const savingDefaultStyle = ref(false)
+const styleModifiedFromDefault = computed(
+  () =>
+    stylePreset.value !== providers.exerciseStyle.preset ||
+    customPrompt.value.trim() !== providers.exerciseStyle.customPrompt.trim(),
+)
+const activeStyleOption = computed(
+  () => EXERCISE_STYLE_OPTIONS.find((o) => o.value === stylePreset.value) ?? EXERCISE_STYLE_OPTIONS[0],
+)
+watch(
+  () => providers.exerciseStyle,
+  (val) => {
+    stylePreset.value = val.preset
+    customPrompt.value = val.customPrompt
+  },
+  { deep: true },
+)
+function appendPromptChip(chip: string) {
+  const cur = customPrompt.value.trim()
+  if (cur.includes(chip)) return
+  customPrompt.value = cur ? `${cur}\n${chip}` : chip
+}
+async function saveStyleAsDefault() {
+  savingDefaultStyle.value = true
+  const ok = await providers.setExerciseStyle(stylePreset.value, customPrompt.value)
+  savingDefaultStyle.value = false
+  if (ok) ElMessage.success('已保存为默认出题要求')
+  else ElMessage.error('保存失败')
+}
+
+function openAiFreeExercise() {
+  assistant.setMode('exercise')
+  assistant.exercisePresetOverride = stylePreset.value !== 'standard' ? stylePreset.value : ''
+  // 若当前已按知识点筛选，顺手把筛选中的知识点挂成 @ 胶囊
+  if (single.value && pointFilter.value.length) {
+    for (const title of pointFilter.value.slice(0, 4)) {
+      const pt = chapterPointOptions.value.find((o) => o.title === title)
+      if (pt) {
+        assistant.addMention({
+          id: `point:${scope.value}:${pt.title}`,
+          kind: 'point',
+          label: pt.title,
+          sub: `${shortCourseName(scope.value)} · ${pt.section}`,
+          chapterId: scope.value,
+          chapterTitle: shortCourseName(scope.value),
+          section: pt.section,
+          title: pt.title,
+          pages: [...pt.pages],
+        })
+      }
+    }
+  }
+  assistant.setOpen(true)
+}
 const chapterKnowledge = ref<Knowledge | null>(null)
 const defaultQuota = reactive<QuotaCounts>({ single: 1, multiple: 0, judge: 1, blank: 0, short: 0 })
 const selectedPointKeys = ref<string[]>([])
@@ -273,13 +375,20 @@ function formatTypeBrief(counts: QuotaCounts, sep = ' / '): string {
   if (counts.short) parts.push(`${counts.short} 简答`)
   return parts.length ? parts.join(sep) : '0 道'
 }
+const styleTag = computed(() => {
+  const parts: string[] = []
+  if (stylePreset.value !== 'standard') parts.push(exerciseStyleLabel(stylePreset.value))
+  if (customPrompt.value.trim()) parts.push('自定义要求')
+  return parts.join(' + ')
+})
 const genSummary = computed(() => {
-  if (genMode.value === 'quota' && chapterPointOptions.value.length) {
-    return selectedQuotaRows.value.length
-      ? `已选 ${selectedQuotaRows.value.length} 个知识点 · 合计 ${quotaTotal.value} 道题（${formatTypeBrief(quotaSums.value)}）`
-      : `默认每点 ${formatTypeBrief(defaultQuota)}`
-  }
-  return `${formatTypeBrief(form, ' · ')} · ${genPageSummary.value}`
+  const base =
+    genMode.value === 'quota' && chapterPointOptions.value.length
+      ? selectedQuotaRows.value.length
+        ? `已选 ${selectedQuotaRows.value.length} 个知识点 · 合计 ${quotaTotal.value} 道题（${formatTypeBrief(quotaSums.value)}）`
+        : `默认每点 ${formatTypeBrief(defaultQuota)}`
+      : `${formatTypeBrief(form, ' · ')} · ${genPageSummary.value}`
+  return styleTag.value ? `${base} · ${styleTag.value}` : base
 })
 
 function selectGenMode(mode: GenMode) {
@@ -367,6 +476,7 @@ function chipTooltip(pt: ChapterPointOption): string {
 
 function previewQuotaPoint(pt: ChapterPointOption) {
   if (!single.value || !pt.pages.length) return
+  if (!previewOpen.value) setPreviewOpen(true, false)
   selected.value = {
     qid: selected.value?.chapterId === scope.value ? selected.value.qid : '',
     chapterId: scope.value,
@@ -633,7 +743,11 @@ async function generate() {
   if (!single.value || live.exerciseGenerating.includes(id)) return
   live.exerciseGenerating = [...live.exerciseGenerating, id]
   try {
-    const result = await api.generateExercises(id, { ...form })
+    const result = await api.generateExercises(id, {
+      ...form,
+      stylePreset: stylePreset.value,
+      customPrompt: customPrompt.value.trim(),
+    })
     sets.value = { ...sets.value, [id]: result }
     if (result.added) {
       const addedIds = result.addedIds?.length
@@ -687,6 +801,8 @@ async function generateByQuotas() {
       blank: quotaSums.value.blank,
       short: quotaSums.value.short,
       pointQuotas,
+      stylePreset: stylePreset.value,
+      customPrompt: customPrompt.value.trim(),
     })
     sets.value = { ...sets.value, [id]: result }
     if (result.added) {
@@ -1028,7 +1144,7 @@ void load()
 <template>
   <EmptyState v-if="!chapters.length" icon="list-tree" title="本课程暂无已生成的课件" />
 
-  <div v-else class="ex">
+  <div v-else class="ex" :class="{ 'no-preview': !previewOpen }">
     <div class="ex-list">
       <div class="toolbar">
         <div class="toolbar-left">
@@ -1089,6 +1205,17 @@ void load()
           </span>
         </div>
         <div class="toolbar-ops">
+          <button
+            type="button"
+            class="preview-toggle-btn"
+            :class="previewOpen ? 'is-open' : 'is-closed'"
+            :title="previewOpen ? '点击隐藏右侧课件与讲义预览，腾出更多刷题空间' : '点击展开右侧课件与讲义预览'"
+            @click="togglePreview"
+          >
+            <span v-if="previewOpen" class="pt-dot" aria-hidden="true" />
+            <AppIcon name="presentation" :size="13" />
+            <span>{{ previewOpen ? '隐藏预览' : '显示课件预览' }}</span>
+          </button>
           <el-button size="small" :loading="loading" @click="refresh"><AppIcon name="refresh" :size="13" /> 刷新</el-button>
           <el-button
             size="small"
@@ -1255,6 +1382,15 @@ void load()
                 </button>
               </div>
               <div class="gen-bar-actions">
+                <button
+                  type="button"
+                  class="gen-toggle gen-toggle--ai"
+                  title="打开右侧 AI 备课助手，输入 @知识点 自由描述出题要求（如面向研究生出更难的题）"
+                  @click="openAiFreeExercise"
+                >
+                  <AppIcon name="sparkles" :size="13" />
+                  <span>@ AI 自由出题</span>
+                </button>
                 <button
                   type="button"
                   class="gen-toggle"
@@ -1581,6 +1717,67 @@ void load()
                     </el-button>
                   </div>
                 </div>
+
+                <!-- 命题风格与教师自定义要求（整章/按知识点两种模式共用） -->
+                <div class="gen-style-box">
+                  <div class="gen-style-head">
+                    <span class="gen-style-title">命题风格与要求</span>
+                    <div class="gen-style-presets" role="radiogroup" aria-label="命题风格">
+                      <button
+                        v-for="opt in EXERCISE_STYLE_OPTIONS"
+                        :key="opt.value"
+                        type="button"
+                        class="gen-style-pill"
+                        :class="{ on: stylePreset === opt.value }"
+                        :title="opt.desc"
+                        @click="stylePreset = opt.value"
+                      >
+                        {{ opt.label }}
+                      </button>
+                    </div>
+                    <div class="gen-style-tail">
+                      <el-button
+                        v-if="styleModifiedFromDefault"
+                        size="small"
+                        text
+                        type="primary"
+                        :loading="savingDefaultStyle"
+                        @click="saveStyleAsDefault"
+                      >
+                        设为默认
+                      </el-button>
+                      <el-button
+                        v-if="customPrompt.trim()"
+                        size="small"
+                        text
+                        @click="customPrompt = ''"
+                      >
+                        清空
+                      </el-button>
+                    </div>
+                  </div>
+                  <p class="gen-style-desc muted">{{ activeStyleOption.desc }}</p>
+                  <div class="gen-style-chips">
+                    <button
+                      v-for="chip in EXERCISE_PROMPT_CHIPS"
+                      :key="chip"
+                      type="button"
+                      class="gen-prompt-chip"
+                      @click="appendPromptChip(chip)"
+                    >
+                      + {{ chip }}
+                    </button>
+                  </div>
+                  <el-input
+                    v-model="customPrompt"
+                    type="textarea"
+                    :rows="2"
+                    :autosize="{ minRows: 2, maxRows: 4 }"
+                    maxlength="1500"
+                    show-word-limit
+                    placeholder="可选：写下你对本批题目的具体要求（将作为提示词注入），例如「出得更接地气、贴近实际应用」「面向研究生加大难度、偏推导和案例分析」…"
+                  />
+                </div>
               </div>
             </Transition>
           </section>
@@ -1720,17 +1917,34 @@ void load()
       </div>
     </div>
 
-    <aside class="ex-side">
+    <button
+      v-if="!previewOpen"
+      type="button"
+      class="preview-edge-tab"
+      title="点击展开右侧课件与讲义预览"
+      @click="setPreviewOpen(true, true)"
+    >
+      <AppIcon name="chevron-left" :size="13" />
+      <AppIcon name="presentation" :size="13" />
+      <span>课件预览</span>
+    </button>
+
+    <aside v-if="previewOpen" class="ex-side">
       <div v-if="selected" class="side-frame">
         <PagePreview
           :chapter-id="selected.chapterId"
           :page="selected.page"
           :pages="pagesOf(selected.chapterId)"
           :highlight="selected.highlight"
+          closable
           @update:page="setPreviewPage"
+          @close="setPreviewOpen(false, true)"
         />
       </div>
       <div v-else class="side-empty">
+        <button type="button" class="side-empty-close" title="隐藏课件预览" aria-label="隐藏课件预览" @click="setPreviewOpen(false, true)">
+          <AppIcon name="x" :size="14" />
+        </button>
         <EmptyState icon="file" title="暂无习题" hint="生成或选择左侧习题后，在此并排预览讲义页码" />
       </div>
     </aside>
@@ -1808,12 +2022,98 @@ void load()
 
 <style scoped>
 .ex {
+  position: relative;
   display: grid;
   grid-template-columns: minmax(0, 1fr) clamp(310px, 34%, 416px);
   gap: var(--sp-4);
   height: 100%;
   min-height: 0;
   padding: var(--sp-4) var(--sp-5);
+}
+
+.ex.no-preview {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.preview-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 11px;
+  border-radius: var(--r-pill);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: transform var(--dur-fast), box-shadow var(--dur-fast), background-color var(--dur-fast), border-color var(--dur-fast);
+}
+
+.preview-toggle-btn.is-closed {
+  border: 1.5px solid var(--accent);
+  background: var(--accent);
+  color: #fff;
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--accent) 32%, transparent);
+}
+
+.preview-toggle-btn.is-closed:hover {
+  filter: brightness(1.07);
+  box-shadow: 0 3px 10px color-mix(in srgb, var(--accent) 42%, transparent);
+}
+
+.preview-toggle-btn.is-open {
+  border: 1.5px solid color-mix(in srgb, var(--accent) 65%, var(--border));
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.preview-toggle-btn.is-open:hover {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 18%, var(--bg-surface));
+}
+
+.pt-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex: 0 0 auto;
+}
+
+.preview-edge-tab {
+  position: absolute;
+  top: 50%;
+  right: 0;
+  transform: translateY(-50%);
+  z-index: 8;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  padding: 10px 6px;
+  border: 1.5px solid color-mix(in srgb, var(--accent) 60%, var(--border));
+  border-right: 0;
+  border-radius: 10px 0 0 10px;
+  background: var(--bg-surface);
+  color: var(--accent);
+  font-size: 11.5px;
+  font-weight: 600;
+  box-shadow: -2px 2px 10px rgba(15, 23, 42, 0.08);
+  cursor: pointer;
+  transition: background-color var(--dur-fast), color var(--dur-fast), padding-right var(--dur-fast);
+}
+
+.preview-edge-tab span {
+  writing-mode: vertical-rl;
+  letter-spacing: 0.1em;
+}
+
+.preview-edge-tab:hover {
+  background: var(--accent);
+  color: #fff;
+  border-color: var(--accent);
+  padding-right: 9px;
 }
 
 .ex-list {
@@ -2199,11 +2499,32 @@ void load()
 }
 
 .side-empty {
+  position: relative;
   height: 100%;
   border: 1px dashed var(--border);
   border-radius: var(--r-card);
   background: var(--bg-surface);
   color: var(--text-3);
+}
+
+.side-empty-close {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: 26px;
+  height: 26px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-3);
+  cursor: pointer;
+}
+
+.side-empty-close:hover {
+  background: var(--bg-hover);
+  color: var(--text-1);
 }
 
 .muted {
@@ -2358,6 +2679,92 @@ void load()
   border-top: 1px solid var(--border);
   background: var(--bg-elevated);
   border-radius: 0 0 var(--r-card) var(--r-card);
+}
+
+.gen-style-box {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.gen-style-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+}
+
+.gen-style-title {
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  color: var(--text-1);
+}
+
+.gen-style-presets {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.gen-style-pill {
+  padding: 3px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-pill);
+  background: var(--bg-surface);
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  cursor: pointer;
+  transition: border-color var(--dur-fast), color var(--dur-fast), background-color var(--dur-fast);
+}
+
+.gen-style-pill:hover {
+  border-color: var(--accent);
+  color: var(--text-1);
+}
+
+.gen-style-pill.on {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.gen-style-tail {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.gen-style-desc {
+  margin: 0;
+  font-size: var(--fs-xs);
+}
+
+.gen-style-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.gen-prompt-chip {
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-pill);
+  background: var(--bg-subtle);
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  cursor: pointer;
+  transition: border-color var(--dur-fast), color var(--dur-fast), background-color var(--dur-fast);
+}
+
+.gen-prompt-chip:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-soft);
 }
 
 .gen-slide-enter-active,
@@ -3254,6 +3661,10 @@ void load()
 
   .ex-side {
     height: 560px;
+  }
+
+  .preview-edge-tab {
+    display: none;
   }
 }
 

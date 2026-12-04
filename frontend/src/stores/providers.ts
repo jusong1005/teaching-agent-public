@@ -4,6 +4,8 @@ import {
   api,
   ApiError,
   type ClonedVoice,
+  type ExerciseStyle,
+  type ExerciseStylePreset,
   type ProviderSettings,
   type ProviderTestPart,
   type ProviderTestScope,
@@ -12,6 +14,7 @@ import {
   type TaskThinking,
   type TaskThinkingMode,
 } from '@/api/client'
+import { normalizeExercisePreset } from '@/lib/exerciseStyle'
 import {
   localStamp,
   providerFromPreset,
@@ -53,6 +56,8 @@ type PersistedShape = {
   clonedVoices?: ClonedVoice[]
   /** 统一讲稿风格与自定义提示词 */
   scriptStyle?: Partial<ScriptStyle>
+  /** 默认出题风格与自定义命题要求 */
+  exerciseStyle?: Partial<ExerciseStyle>
 }
 
 let seq = 1
@@ -101,6 +106,8 @@ export const useProviderStore = defineStore('providers', {
     syncingClones: false,
     /** 统一讲稿风格与自定义提示词（以后端为准） */
     scriptStyle: { preset: 'natural', customPrompt: '' } as ScriptStyle,
+    /** 默认出题风格与自定义命题要求（以后端为准） */
+    exerciseStyle: { preset: 'standard', customPrompt: '' } as ExerciseStyle,
     presets: providerPresets as ProviderPreset[],
     testing: '' as string,
     testingScope: '' as ProviderTestScope | '',
@@ -293,6 +300,12 @@ export const useProviderStore = defineStore('providers', {
               customPrompt: String(parsed.scriptStyle.customPrompt ?? ''),
             }
           }
+          if (parsed.exerciseStyle) {
+            this.exerciseStyle = {
+              preset: normalizeExercisePreset(parsed.exerciseStyle.preset),
+              customPrompt: String(parsed.exerciseStyle.customPrompt ?? ''),
+            }
+          }
         } catch {
           /* 坏掉的本地配置直接忽略 */
         }
@@ -316,6 +329,7 @@ export const useProviderStore = defineStore('providers', {
             this.clonedVoices = []
             setClonedVoiceNames([])
             this.scriptStyle = { preset: 'natural', customPrompt: '' }
+            this.exerciseStyle = { preset: 'standard', customPrompt: '' }
             try {
               localStorage.removeItem(STORE_KEY)
             } catch {
@@ -391,6 +405,12 @@ export const useProviderStore = defineStore('providers', {
         this.scriptStyle = {
           preset: p === 'concise' || p === 'conversational' ? p : 'natural',
           customPrompt: String(saved.scriptStyle.customPrompt ?? ''),
+        }
+      }
+      if (saved.exerciseStyle) {
+        this.exerciseStyle = {
+          preset: normalizeExercisePreset(saved.exerciseStyle.preset),
+          customPrompt: String(saved.exerciseStyle.customPrompt ?? ''),
         }
       }
       const ttsAssignedValid = (pid?: string) =>
@@ -489,6 +509,7 @@ export const useProviderStore = defineStore('providers', {
         defaultVoices: this.defaultVoices,
         clonedVoices: this.clonedVoices,
         scriptStyle: this.scriptStyle,
+        exerciseStyle: this.exerciseStyle,
       }
       localStorage.setItem(STORE_KEY, JSON.stringify(payload))
     },
@@ -688,6 +709,26 @@ export const useProviderStore = defineStore('providers', {
         return true
       } catch {
         this.scriptStyle = prev
+        this.persistLocal()
+        return false
+      }
+    },
+
+    /** 保存默认出题风格与自定义命题要求 */
+    async setExerciseStyle(preset: ExerciseStylePreset, customPrompt: string): Promise<boolean> {
+      const next: ExerciseStyle = { preset, customPrompt: customPrompt.trim() }
+      const prev = { ...this.exerciseStyle }
+      this.exerciseStyle = next
+      this.persistLocal()
+      try {
+        const saved = await api.setExerciseStyle(next)
+        if (saved.exerciseStyle) {
+          this.exerciseStyle = saved.exerciseStyle
+          this.persistLocal()
+        }
+        return true
+      } catch {
+        this.exerciseStyle = prev
         this.persistLocal()
         return false
       }

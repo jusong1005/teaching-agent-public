@@ -62,7 +62,39 @@ SCRIPT_STYLE_PRESETS: dict[str, dict[str, str]] = {
     },
     "conversational": {
         "label": "启发互动",
-        "instruction": "语气更亲切轻松，像面对面给学生讲课；可自然穿插「咱们」「大家想一想」「这里容易弄混的是」等课堂提醒与设问，但严禁编造课件外的例子或事实。",
+        "instruction": "语气更亲切轻松，像面对面给学生讲课；可适度穿插简短设问引发思考，但保持干脆精简，不堆防御性铺垫，严禁编造课件外的例子或事实。",
+    },
+}
+
+#: 出题风格预设：可作为全局默认，也可在单次出题或 AI 备课助手中按需覆盖。
+EXERCISE_STYLE_DEFAULT_PRESET = "standard"
+EXERCISE_STYLE_MAX_CHARS = 1500
+EXERCISE_STYLE_PRESETS: dict[str, dict[str, str]] = {
+    "standard": {
+        "label": "标准均衡",
+        "instruction": "",
+    },
+    "practical": {
+        "label": "接地气 · 偏实用",
+        "instruction": (
+            "命题尽量贴近日常应用、真实业务或工程微场景，表达自然接地气；"
+            "少考死记硬背的纯概念定义，多考具体情境下「怎么选、怎么用、会带来什么实际效果」。"
+        ),
+    },
+    "graduate": {
+        "label": "高阶拔高 · 研究生",
+        "instruction": (
+            "面向研究生或高阶课程提高题目深度与区分度：侧重核心原理机制、公式/算法推导、边界条件分析、"
+            "方案权衡与开放性综合应用；允许在课件知识点基础上做适度的学术深度延伸，"
+            "减少浅层记忆题，适当提高「难」题比例。"
+        ),
+    },
+    "diagnostic": {
+        "label": "易错排坑 · 案例诊断",
+        "instruction": (
+            "聚焦学习与实践中的高频误区、边界特例、异常原因定位与易混概念辨析；"
+            "多构造贴近实操的诊断与排错情境。"
+        ),
     },
 }
 
@@ -265,6 +297,59 @@ def set_script_style(preset: str = SCRIPT_STYLE_DEFAULT_PRESET, custom_prompt: s
     return public_view()
 
 
+def _exercise_style(data: dict[str, Any]) -> dict[str, str]:
+    """读取默认出题风格与教师自定义命题要求。"""
+    saved = data.get("exerciseStyle") if isinstance(data.get("exerciseStyle"), dict) else {}
+    preset = str(saved.get("preset") or EXERCISE_STYLE_DEFAULT_PRESET).strip().lower()
+    if preset not in EXERCISE_STYLE_PRESETS:
+        preset = EXERCISE_STYLE_DEFAULT_PRESET
+    custom = str(saved.get("customPrompt") or "").strip()[:EXERCISE_STYLE_MAX_CHARS]
+    return {"preset": preset, "customPrompt": custom}
+
+
+def exercise_style() -> dict[str, str]:
+    """返回当前保存的默认出题风格配置：`{"preset", "customPrompt"}`。"""
+    return _exercise_style(_load())
+
+
+def exercise_style_block(
+    preset: str | None = None,
+    custom_prompt: str | None = None,
+) -> str:
+    """拼出供出题提示词使用的风格与教师要求；未传参时回退到全局默认配置。"""
+    saved = exercise_style()
+    use_preset = saved["preset"] if preset is None else str(preset or EXERCISE_STYLE_DEFAULT_PRESET).strip().lower()
+    if use_preset not in EXERCISE_STYLE_PRESETS:
+        raise ValueError(f"stylePreset 只能是 {' / '.join(EXERCISE_STYLE_PRESETS)}")
+    use_custom = saved["customPrompt"] if custom_prompt is None else str(custom_prompt or "").strip()
+    if len(use_custom) > EXERCISE_STYLE_MAX_CHARS:
+        raise ValueError(f"自定义命题要求最多 {EXERCISE_STYLE_MAX_CHARS} 字")
+    parts: list[str] = []
+    preset_text = EXERCISE_STYLE_PRESETS.get(use_preset, {}).get("instruction", "").strip()
+    if preset_text:
+        parts.append(preset_text)
+    if use_custom:
+        parts.append(use_custom)
+    return "\n".join(parts)
+
+
+def set_exercise_style(
+    preset: str = EXERCISE_STYLE_DEFAULT_PRESET,
+    custom_prompt: str = "",
+) -> dict[str, Any]:
+    """保存默认出题风格预设与教师自定义命题要求。"""
+    p = str(preset or EXERCISE_STYLE_DEFAULT_PRESET).strip().lower()
+    if p not in EXERCISE_STYLE_PRESETS:
+        raise ValueError(f"preset 只能是 {' / '.join(EXERCISE_STYLE_PRESETS)}")
+    custom = str(custom_prompt or "").strip()
+    if len(custom) > EXERCISE_STYLE_MAX_CHARS:
+        raise ValueError(f"自定义命题要求最多 {EXERCISE_STYLE_MAX_CHARS} 字")
+    data = _load()
+    data["exerciseStyle"] = {"preset": p, "customPrompt": custom}
+    store.set_setting(SETTING_KEY, data)
+    return public_view()
+
+
 def set_setup_done(done: bool = True) -> dict[str, Any]:
     """记录当前数据目录是否已完成或跳过初始设置（随数据目录的 agent.db 走，不受 WebView2 缓存残留影响）。"""
     data = _load()
@@ -293,6 +378,7 @@ def public_view() -> dict[str, Any]:
         "defaultVoices": _default_voices(data),
         "clonedVoices": voice_clone.list_local(),
         "scriptStyle": _script_style(data),
+        "exerciseStyle": _exercise_style(data),
         "setupDone": bool(data.get("setupDone")),
         "secretStore": "dpapi" if secretbox.available() else "unavailable",
         "envKeyPresent": bool(os.environ.get(API_KEY_ENV)),
@@ -920,4 +1006,30 @@ def resolve(
             out.vision_base_url = ""
         if out.source == "default" or api_key is not None:
             out.source = "args"
+    return out
+
+
+def resolve_override(provider_id: str = "", model: str = "") -> Resolved:
+    """按界面临时选中的服务商与模型解析调用配置；留空项回退到默认文本配置。"""
+    pid = str(provider_id or "").strip()
+    mdl = str(model or "").strip()
+    if not pid:
+        out = resolve()
+        if mdl:
+            out.text_model = mdl
+        return out
+    data = _load()
+    item = data["providers"].get(pid)
+    if item is None:
+        raise ValueError("所选服务商不存在，请刷新模型列表后重试")
+    key = _key_of(item)
+    if not key:
+        name = item.get("name") or pid
+        raise ValueError(f"服务商「{name}」尚未配置有效 API Key")
+    out = resolve()
+    out.source = "saved"
+    out.api_key = key
+    out.base_url = item.get("baseUrl") or out.base_url
+    out.text_model = mdl or item.get("textModel") or out.text_model
+    out.thinking = item.get("thinking") or "auto"
     return out

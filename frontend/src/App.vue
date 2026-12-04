@@ -5,9 +5,11 @@ import { ElButton, ElMessage, ElMessageBox, ElNotification } from 'element-plus'
 
 import { ApiError, api } from '@/api/client'
 import { clearSetupSeen, markSetupSeen, setupSeen } from '@/lib/setup'
+import AiAssistantDrawer from '@/components/assistant/AiAssistantDrawer.vue'
 import CommandPalette from '@/components/CommandPalette.vue'
 import IconRail from '@/components/IconRail.vue'
 import TitleBar from '@/components/TitleBar.vue'
+import UpdateBanner from '@/components/UpdateBanner.vue'
 import UpdateDialog from '@/components/UpdateDialog.vue'
 import {
   chooseExportDir,
@@ -24,12 +26,14 @@ import {
   updatingInstall,
   type ExportEvent,
 } from '@/lib/desktop'
+import { useAssistantStore } from '@/stores/assistant'
 import { useLiveStore } from '@/stores/live'
 import { useProviderStore } from '@/stores/providers'
 import { useUiStore } from '@/stores/ui'
 import { useUpdaterStore } from '@/stores/updater'
 
 const ui = useUiStore()
+const assistant = useAssistantStore()
 const providers = useProviderStore()
 const live = useLiveStore()
 const updater = useUpdaterStore()
@@ -49,6 +53,13 @@ function onKey(e: KeyboardEvent) {
   if (e.key.toLowerCase() === 'k' && !e.shiftKey && !e.altKey) {
     e.preventDefault()
     ui.toggleSearch()
+    return
+  }
+
+  // Ctrl+J 打开/收起 AI 备课助手（输入框里也生效）
+  if (e.key.toLowerCase() === 'j' && !e.shiftKey && !e.altKey) {
+    e.preventDefault()
+    assistant.toggle()
     return
   }
 
@@ -227,9 +238,30 @@ onMounted(async () => {
       failed: (error) => ElMessage.error(`设置导出位置失败：${error instanceof Error ? error.message : String(error)}`),
     }),
   )
-  // 启动 5 秒后后台静默探一次新版本（避开首屏拉起 Python 服务高峰；网络不通完全静默）
-  const updateTimer = window.setTimeout(() => void updater.checkUpdate({ silent: true }), 5000)
-  cleanups.push(() => window.clearTimeout(updateTimer))
+  // 刚完成升级首次启动时弹出明确确认，让老师知道软件已经更新到新版
+  const upgraded = updater.consumeJustUpdated()
+  if (upgraded) {
+    ElNotification({
+      type: 'success',
+      title: `Lectio 已更新至 v${upgraded.to}`,
+      duration: 8000,
+      message: h('div', { style: 'display:flex;flex-direction:column;gap:6px;' }, [
+        h('span', `已从 v${upgraded.from} 升级完成，本地课程、课件与 API Key 配置均已完整保留。`),
+        h(
+          ElButton,
+          { size: 'small', type: 'primary', link: true, style: 'align-self:flex-start;padding:0;', onClick: () => updater.openReleasesPage() },
+          () => '查看本版更新说明',
+        ),
+      ]),
+    })
+  }
+  // 启动 3 秒后静默探一次新版本，之后每 4 小时定时巡检一次（长时间挂机也能第一时间提示）
+  const updateTimer = window.setTimeout(() => void updater.checkUpdate({ silent: true }), 3000)
+  const updateInterval = window.setInterval(() => void updater.checkUpdate({ silent: true }), 4 * 60 * 60 * 1000)
+  cleanups.push(() => {
+    window.clearTimeout(updateTimer)
+    window.clearInterval(updateInterval)
+  })
 })
 onBeforeUnmount(() => cleanups.forEach((stop) => stop()))
 
@@ -278,6 +310,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
 <template>
   <div class="app-shell">
     <TitleBar />
+    <UpdateBanner />
     <div class="app-main">
       <IconRail v-if="ui.showRail" />
       <!-- 顶部标签栏 2026-11-17 删了：一级页面只剩课程、任务、设置，都在左侧导航里；
@@ -285,6 +318,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
       <div class="workspace">
         <router-view />
       </div>
+      <AiAssistantDrawer />
     </div>
     <CommandPalette v-model:open="ui.searchOpen" />
     <UpdateDialog />

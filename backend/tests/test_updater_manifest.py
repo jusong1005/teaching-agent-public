@@ -105,6 +105,23 @@ class UpdaterManifestTests(unittest.TestCase):
             self.assertIsNone(out)
             self.assertFalse((nsis_dir / "latest.json").exists())
 
+    def test_extract_readme_notes_reads_version_bullets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            readme = Path(tmp) / "README.md"
+            readme.write_text(
+                "### 版本记录\n\n"
+                "- **`v0.3.3`**（当前版本）\n"
+                "  - **模型配置全面拆分**：文本与语音分开配置；\n"
+                "  - 修复 `qwen-vl-max` 误报。\n"
+                "- **`v0.3.2`**\n"
+                "  - 旧版本说明\n",
+                encoding="utf-8",
+            )
+            notes = self.sign.extract_readme_notes("0.3.3", readme)
+            self.assertIn("• 模型配置全面拆分：文本与语音分开配置", notes)
+            self.assertIn("• 修复 qwen-vl-max 误报", notes)
+            self.assertNotIn("旧版本说明", notes)
+
 
 class MacSecretBoxTests(unittest.TestCase):
     def test_macbox_roundtrip_and_tamper_detection(self):

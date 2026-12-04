@@ -155,16 +155,18 @@ const where = computed(() => {
     <button
       v-if="updater.showBadge"
       type="button"
-      class="chip chip--ok update-chip"
+      class="chip update-chip"
+      :class="{ 'is-ready': updater.status === 'ready' }"
       :title="`发现新版本 v${updater.version}，点击查看更新详情`"
       @click="updater.dialogOpen = true"
     >
+      <span v-if="updater.status === 'available'" class="upd-dot" aria-hidden="true" />
       <AppIcon v-if="updater.status === 'downloading'" name="loader" :size="12" class="spin" />
       <AppIcon v-else-if="updater.status === 'ready'" name="rocket" :size="12" />
       <AppIcon v-else name="download" :size="12" />
       <span v-if="updater.status === 'downloading'">更新 {{ updater.percent }}%</span>
-      <span v-else-if="updater.status === 'ready'">重启更新 v{{ updater.version }}</span>
-      <span v-else>新版本 v{{ updater.version }}</span>
+      <span v-else-if="updater.status === 'ready'">重启安装 v{{ updater.version }}</span>
+      <span v-else>更新 v{{ updater.version }}</span>
     </button>
 
     <button class="tb-btn" :title="`主题：${themeLabel}`" @click="cycleTheme">
@@ -173,10 +175,11 @@ const where = computed(() => {
     <button
       class="tb-btn"
       :class="{ on: route.name === 'settings' }"
-      :title="isMac ? '设置 (⌘,)' : '设置 (Ctrl+,)'"
+      :title="updater.showBadge ? `设置 · 有新版本 v${updater.version}` : isMac ? '设置 (⌘,)' : '设置 (Ctrl+,)'"
       @click="router.push('/settings')"
     >
       <AppIcon name="settings" :size="15" />
+      <span v-if="updater.showBadge" class="tb-upd-dot" aria-hidden="true" />
     </button>
 
     <div v-if="isDesktop && !isMac" class="win-controls">
@@ -353,6 +356,7 @@ const where = computed(() => {
 }
 
 .tb-btn {
+  position: relative;
   width: 28px;
   height: 28px;
   display: grid;
@@ -363,6 +367,50 @@ const where = computed(() => {
   color: var(--text-2);
   cursor: pointer;
   transition: background-color var(--dur-fast), color var(--dur-fast);
+}
+
+.tb-upd-dot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #e11d48;
+  box-shadow: 0 0 0 1.5px var(--bg-topbar);
+}
+
+.update-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--accent-btn-border);
+  background: var(--accent-btn-bg);
+  color: var(--accent-btn-text);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  cursor: pointer;
+  transition: filter var(--dur-fast), transform var(--dur-fast);
+}
+
+.update-chip:hover {
+  filter: brightness(1.08);
+}
+
+.update-chip.is-ready {
+  border-color: var(--ok);
+  background: var(--ok);
+  color: #fff;
+}
+
+.upd-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #fde047;
+  box-shadow: 0 0 0 2px rgba(253, 224, 71, 0.3);
 }
 
 .tb-btn:hover {

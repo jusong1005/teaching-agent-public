@@ -612,16 +612,21 @@ class TestResume(unittest.TestCase):
         这是实测会踩的坑：讲稿是按预算写的，预算变了还复用旧稿，
         时长表就会拿「旧预算的稿子」去对「新预算」，怎么算都不对。
         """
+        class _RichNoteClient(FakeClient):
+            def chat_with_image(self, model, prompt, image_bytes, **kw):
+                self._record(model, "note_vision", prompt)
+                return "看图生成的初稿内容，这里补充完整的关键原理解析与对比要点，确保每页都有足够字数参与控时分配。"
+
         slides = make_slides(4, self.work)
         cache = Cache(self.work, title="章")
-        run_pipeline(slides, FakeClient(), RunConfig(workers=1),
+        run_pipeline(slides, _RichNoteClient(), RunConfig(workers=1),
                      cache=cache, verbose=False)
         self.assertTrue(all(s.script for s in slides))
 
         slides2 = make_slides(4, self.work)
         cache2 = Cache(self.work)
         cache2.load()
-        c2 = FakeClient()
+        c2 = _RichNoteClient()
         # 每页预算还按讲义字数封顶（假讲义很短），单节上限要压到比内容还少才会改变预算
         run_pipeline(slides2, c2, RunConfig(workers=1, section_minutes=0.5),
                      cache=cache2, verbose=False)

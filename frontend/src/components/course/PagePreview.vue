@@ -17,9 +17,13 @@ const props = defineProps<{
   /** 这一章有哪些页（翻页用）；不给就只显示这一页 */
   pages?: number[]
   highlight?: string
+  closable?: boolean
 }>()
 
-const emit = defineEmits<{ 'update:page': [page: number] }>()
+const emit = defineEmits<{
+  'update:page': [page: number]
+  close: []
+}>()
 
 const router = useRouter()
 const live = useLiveStore()
@@ -188,6 +192,9 @@ async function openInSlides() {
         </el-button>
         <el-button size="small" text :disabled="nextPage === null" title="下一页" @click="nextPage !== null && emit('update:page', nextPage)">
           <AppIcon name="chevron-right" :size="14" />
+        </el-button>
+        <el-button v-if="closable" size="small" text title="隐藏课件预览" aria-label="隐藏课件预览" @click="emit('close')">
+          <AppIcon name="x" :size="14" />
         </el-button>
       </div>
     </div>

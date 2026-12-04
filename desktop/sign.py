@@ -25,6 +25,7 @@ import argparse
 from datetime import datetime, timezone
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -119,6 +120,34 @@ def write_config(config_path: Path = CONFIG, default_key_path: Path | None = Non
     return config_path
 
 
+def extract_readme_notes(version: str, readme_path: Path | None = None) -> str:
+    """从 README.md「版本记录」提取指定版本号（如 0.3.3）的真实更新条目，供弹窗直接展示。"""
+    target = readme_path if readme_path is not None else (HERE.parent / "README.md")
+    if not target.is_file():
+        return ""
+    ver = version.lstrip("v").strip()
+    if not ver:
+        return ""
+    header_re = re.compile(rf"^\s*-\s+\*\*`?v?{re.escape(ver)}`?\*\*")
+    lines = target.read_text(encoding="utf-8").splitlines()
+    bullets: list[str] = []
+    collecting = False
+    for line in lines:
+        if not collecting:
+            if header_re.match(line):
+                collecting = True
+            continue
+        if re.match(r"^\s{2,}-\s+", line):
+            text = re.sub(r"^\s{2,}-\s+", "", line).strip()
+            text = re.sub(r"\*\*(.+?)\*\*", r"\1", text).replace("`", "")
+            text = text.rstrip("；;。")
+            if text:
+                bullets.append(f"• {text}")
+        elif line.strip():
+            break
+    return "\n".join(bullets)
+
+
 def build_latest_manifest(
     *,
     version: str,
@@ -171,12 +200,13 @@ def write_manifest(
         raise SystemExit(f"签名文件为空：{sig_path}")
 
     repo = _env("LECTIO_PUBLIC_REPO") or DEFAULT_PUBLIC_REPO
+    resolved_notes = notes.strip() or extract_readme_notes(version)
     manifest = build_latest_manifest(
         version=version,
         signature=sig_text,
         exe_name=exe_name,
         repo=repo,
-        notes=notes,
+        notes=resolved_notes,
     )
     target = out_path or (nsis_dir / "latest.json")
     target.parent.mkdir(parents=True, exist_ok=True)

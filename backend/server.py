@@ -78,7 +78,7 @@ from jobs import _load_sources as _job_sources  # noqa: E402
 # ---------------------------------------------------------------- 常量
 
 #: 与 pyproject.toml 的 version 保持一致（桌面壳用它判断要不要提示"后端要重启"）
-__version__ = "0.3.3"
+__version__ = "0.3.4"
 SERVICE = "lectio"
 DEFAULT_PORT = 8765
 STARTED_AT = time.time()
@@ -3780,6 +3780,22 @@ def settings_script_style():
         abort(400, description=str(exc))
 
 
+@app.post("/api/settings/exercise-style")
+def settings_exercise_style():
+    """默认出题风格与自定义命题要求：`{"preset": "standard|practical|graduate|diagnostic", "customPrompt": "..."}`。"""
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body, dict):
+        abort(400, description="参数格式不对")
+    preset = body.get("preset", providers_mod.EXERCISE_STYLE_DEFAULT_PRESET)
+    custom = body.get("customPrompt", "")
+    if not isinstance(preset, str) or not isinstance(custom, str):
+        abort(400, description="preset 与 customPrompt 要是字符串")
+    try:
+        return jsonify(providers_mod.set_exercise_style(preset, custom))
+    except ValueError as exc:
+        abort(400, description=str(exc))
+
+
 @app.post("/api/settings/setup-done")
 def settings_setup_done():
     """记录当前数据目录已完成或跳过初始设置：`{"done": true}`。"""
@@ -3792,17 +3808,33 @@ def settings_setup_done():
     return jsonify(providers_mod.set_setup_done(done))
 
 
-def _task_client(course: str, budget: float, prefix: str):
-    """出题（prefix=exercise）用的客户端，思考档位单独设置。"""
+def _task_client(course: str, budget: float, prefix: str, provider_id: str = "", model: str = ""):
+    """出题（prefix=exercise）或 AI 助手用的客户端，支持临时切换服务商/模型。"""
     from lectio.llm import LLMClient
 
-    resolved = providers_mod.resolve()
+    if (provider_id or "").strip() or (model or "").strip():
+        resolved = providers_mod.resolve_override(provider_id, model)
+    else:
+        resolved = providers_mod.resolve()
     if not resolved.api_key:
         return None, None
     run_id = f"{prefix}-" + time.strftime("%Y%m%d-%H%M%S")
     thinking = providers_mod.task_thinking(prefix, resolved.thinking)
     client = LLMClient(resolved.api_key, resolved.base_url, thinking=thinking, budget_cny=budget,
                        recorder=lambda call: store.record_call(call, run_id=run_id, course=course))
+    return client, resolved
+
+
+def _resolve_assistant_client(course: str, budget: float, prefix: str, body: dict[str, Any]):
+    """从请求体解析可选的 `providerId` / `model`，返回 `(client, resolved)`，异常时统一转 HTTP 400/409。"""
+    pid = str(body.get("providerId") or "").strip() if isinstance(body, dict) else ""
+    mdl = str(body.get("model") or "").strip() if isinstance(body, dict) else ""
+    try:
+        client, resolved = _task_client(course, budget, prefix, provider_id=pid, model=mdl)
+    except ValueError as exc:
+        abort(400, description=str(exc))
+    if client is None or resolved is None:
+        abort(409, description="尚未配置模型服务商或 API Key")
     return client, resolved
 
 
@@ -3909,6 +3941,20 @@ def exercises_generate(course_id: str):
     if not pages:
         abort(409, description="这门课还没有讲义")
 
+    req_preset = body.get("stylePreset") if "stylePreset" in body else None
+    req_custom = body.get("customPrompt") if "customPrompt" in body else None
+    if req_preset is not None and not isinstance(req_preset, str):
+        abort(400, description="stylePreset 要是字符串")
+    if req_custom is not None and not isinstance(req_custom, str):
+        abort(400, description="customPrompt 要是字符串")
+    try:
+        effective_custom_prompt = providers_mod.exercise_style_block(
+            preset=req_preset,
+            custom_prompt=req_custom,
+        )
+    except ValueError as exc:
+        abort(400, description=str(exc))
+
     raw_quotas = body.get("pointQuotas")
     if raw_quotas is not None:
         if not isinstance(raw_quotas, list):
@@ -3999,6 +4045,7 @@ def exercises_generate(course_id: str):
             resolved_quotas,
             existing=data["questions"],
             knowledge=kdata,
+            custom_prompt=effective_custom_prompt,
         )
         if result["questions"]:
             data["questions"] = [*result["questions"], *data["questions"]]
@@ -4055,7 +4102,7 @@ def exercises_generate(course_id: str):
         abort(409, description="尚未配置模型服务商")
     data = ex.load(directory)
     result = ex.generate(client, resolved.text_model, scope, counts, existing=data["questions"],
-                         knowledge=kdata_for_gen)
+                         knowledge=kdata_for_gen, custom_prompt=effective_custom_prompt)
     if result["questions"]:
         data["questions"] = [*result["questions"], *data["questions"]]
         data["summary"] = data["summary"] or result["summary"]
@@ -4466,6 +4513,7 @@ def course_exams_fill_gaps(group_id: str):
     by_chapter: dict[str, int] = {}
     added_ids_by_chapter: dict[str, list[str]] = {}
     notes: list[str] = []
+    default_exercise_prompt = providers_mod.exercise_style_block()
     for cid, cdir, note_pages in usable_chapters:
         counts = {k: v for k, v in plan[cid].items() if v > 0}
         if not counts:
@@ -4474,7 +4522,8 @@ def course_exams_fill_gaps(group_id: str):
         kdata = knowledge.load(cdir)
         try:
             result = ex.generate(client, resolved.text_model, note_pages, counts,
-                                 existing=data["questions"], knowledge=kdata)
+                                 existing=data["questions"], knowledge=kdata,
+                                 custom_prompt=default_exercise_prompt)
         except BudgetExceeded as e:
             notes.append(f"{cid}：{e}")
             break
@@ -4594,6 +4643,700 @@ def course_exam_export(group_id: str, exam_id: str):
     except LookupError as e:
         abort(409, description=str(e))
     abort(400, description="kind 只能是 student / teacher / blueprint / xuexitong-xlsx / xuexitong-txt / bundle")
+
+
+# ---------------------------------------------------------------- AI 备课共创助手（@ 引用上下文）
+
+
+ASSISTANT_CHAT_BUDGET_CNY = 1.0
+ASSISTANT_EXERCISE_BUDGET_CNY = 1.8
+ASSISTANT_REWRITE_BUDGET_CNY = 1.5
+ASSISTANT_INLINE_BUDGET_CNY = 0.5
+ASSISTANT_GRAPH_BUDGET_CNY = 0.8
+
+
+def _assistant_chapter_dirs(group_id: str, chapter_id: str) -> tuple[str, list[tuple[str, Path]]]:
+    """按课程分组与当前章节收集可引用的产物目录列表 `(章名, 目录)`。"""
+    gid = str(group_id or "").strip()
+    cid = str(chapter_id or "").strip()
+    course_name = ""
+    chapter_dirs: list[tuple[str, Path]] = []
+    if gid:
+        try:
+            course_name, chapter_dirs = _group_chapter_dirs(gid)
+        except HTTPException:
+            chapter_dirs = []
+    if not chapter_dirs:
+        chapter_dirs = [(d.name, d) for d in _course_dirs()]
+    if cid and not any(name == cid for name, _ in chapter_dirs):
+        root = paths.DEFAULT_OUT_DIR.resolve()
+        try:
+            cand = (root / cid).resolve()
+            if cand.parent == root and cand.is_dir():
+                chapter_dirs.insert(0, (cand.name, cand))
+        except (OSError, ValueError):
+            pass
+    if not course_name:
+        course_name = cid or (chapter_dirs[0][0] if chapter_dirs else "当前课程")
+    return course_name, chapter_dirs
+
+
+@app.get("/api/assistant/mentions")
+def assistant_mentions():
+    """列出当前课程下可 `@` 引用的知识点、幻灯片页、章节与已有习题。"""
+    from lectio import assistant as assistant_mod
+
+    group_id = str(request.args.get("group") or "").strip()
+    chapter_id = str(request.args.get("chapter") or "").strip()
+    course_name, chapter_dirs = _assistant_chapter_dirs(group_id, chapter_id)
+    catalog_data = assistant_mod.build_mention_catalog(chapter_dirs, active_chapter_id=chapter_id)
+    return jsonify({"courseName": course_name, **catalog_data})
+
+
+@app.get("/api/assistant/history")
+def assistant_history():
+    """读取指定课程作用域的 AI 备课助手对话历史。"""
+    scope = str(request.args.get("scope") or "__global").strip() or "__global"
+    return jsonify({"scope": scope, "messages": store.list_assistant_messages(scope)})
+
+
+@app.post("/api/assistant/history/clear")
+def assistant_history_clear():
+    """清空指定课程作用域的 AI 备课助手对话历史。"""
+    body = request.get_json(silent=True) or {}
+    scope = str(body.get("scope") or "__global").strip() or "__global"
+    deleted = store.clear_assistant_messages(scope)
+    return jsonify({"ok": True, "scope": scope, "deleted": deleted})
+
+
+@app.post("/api/assistant/chat")
+def assistant_chat():
+    """流式 AI 备课自由对话（SSE）：支持 `@知识点 / @页码 / @章节 / @习题` 精准上下文引用。"""
+    from flask import stream_with_context
+    from lectio import assistant as assistant_mod
+    from lectio.llm import ApiError as LLMApiError
+    from lectio.llm import BudgetExceeded
+
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body, dict):
+        abort(400, description="参数格式不对")
+    prompt = str(body.get("prompt") or "").strip()
+    if not prompt:
+        abort(400, description="请输入提问或教学指令")
+    if len(prompt) > 4000:
+        abort(400, description="单次提问最多 4000 字")
+
+    scope = str(body.get("scope") or body.get("groupId") or body.get("chapterId") or "__global").strip()
+    group_id = str(body.get("groupId") or "").strip()
+    chapter_id = str(body.get("chapterId") or "").strip()
+    mentions = body.get("mentions") if isinstance(body.get("mentions"), list) else []
+
+    course_name, chapter_dirs = _assistant_chapter_dirs(group_id, chapter_id)
+    chapter_map = {name: path for name, path in chapter_dirs}
+
+    client, resolved = _resolve_assistant_client(course_name, ASSISTANT_CHAT_BUDGET_CNY, "assistant", body)
+    client.stage = "assistant_chat"
+
+    assembled = assistant_mod.assemble_context(mentions, chapter_map, active_chapter_id=chapter_id)
+    prior_history = store.list_assistant_messages(scope, limit=12)
+    messages = assistant_mod.build_chat_messages(
+        prompt,
+        assembled["contextText"],
+        history=prior_history,
+        course_name=course_name,
+    )
+    user_msg = store.add_assistant_message(
+        scope,
+        "user",
+        prompt,
+        mode="ask",
+        mentions=mentions[: assistant_mod.MAX_MENTIONS],
+        sources=assembled["sources"],
+    )
+
+    def _sse(event: str, payload: dict[str, Any]) -> str:
+        return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+    def generate_stream():
+        yield _sse("meta", {
+            "userMessage": user_msg,
+            "sources": assembled["sources"],
+            "model": resolved.text_model,
+        })
+        chunks: list[str] = []
+        try:
+            for piece in client.chat_stream(resolved.text_model, messages, temperature=0.4, max_tokens=4096):
+                chunks.append(piece)
+                yield _sse("delta", {"text": piece})
+            full_text = "".join(chunks).strip()
+            assistant_msg = store.add_assistant_message(
+                scope,
+                "assistant",
+                full_text,
+                mode="ask",
+                sources=assembled["sources"],
+                cost_cny=round(client.spent_cny, 4),
+            )
+            yield _sse("done", {
+                "message": assistant_msg,
+                "costCny": round(client.spent_cny, 4),
+            })
+        except (BudgetExceeded, LLMApiError, Exception) as exc:
+            partial = "".join(chunks).strip()
+            if partial:
+                store.add_assistant_message(
+                    scope,
+                    "assistant",
+                    partial + f"\n\n（生成中断：{exc}）",
+                    mode="ask",
+                    sources=assembled["sources"],
+                    cost_cny=round(client.spent_cny, 4),
+                )
+            yield _sse("error", {"error": str(exc)})
+
+    return Response(
+        stream_with_context(generate_stream()),
+        mimetype="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.post("/api/assistant/exercises")
+def assistant_generate_exercises():
+    """基于 `@` 引用的知识点/页码与自由自然语言指令生成结构化草稿题（暂不写盘，支持勾选入库）。"""
+    from lectio import assistant as assistant_mod
+    from lectio.llm import BudgetExceeded
+
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body, dict):
+        abort(400, description="参数格式不对")
+    prompt = str(body.get("prompt") or "").strip()
+    if not prompt:
+        abort(400, description="请写下你的出题要求（如「面向研究生生成 5 道更难的题」）")
+    if len(prompt) > 4000:
+        abort(400, description="指令最多 4000 字")
+
+    scope = str(body.get("scope") or body.get("groupId") or body.get("chapterId") or "__global").strip()
+    group_id = str(body.get("groupId") or "").strip()
+    chapter_id = str(body.get("chapterId") or "").strip()
+    mentions = body.get("mentions") if isinstance(body.get("mentions"), list) else []
+    explicit_counts = body.get("counts") if isinstance(body.get("counts"), dict) else None
+    req_preset = body.get("stylePreset") if "stylePreset" in body else None
+    req_custom = body.get("customPrompt") if "customPrompt" in body else None
+
+    if req_preset is not None and not isinstance(req_preset, str):
+        abort(400, description="stylePreset 要是字符串")
+    if req_custom is not None and not isinstance(req_custom, str):
+        abort(400, description="customPrompt 要是字符串")
+
+    course_name, chapter_dirs = _assistant_chapter_dirs(group_id, chapter_id)
+    chapter_map = {name: path for name, path in chapter_dirs}
+
+    client, resolved = _resolve_assistant_client(course_name, ASSISTANT_EXERCISE_BUDGET_CNY, "exercise", body)
+
+    assembled = assistant_mod.assemble_context(mentions, chapter_map, active_chapter_id=chapter_id)
+    try:
+        result = assistant_mod.generate_exercise_drafts(
+            client,
+            resolved.text_model,
+            prompt,
+            assembled,
+            chapter_map,
+            style_preset=req_preset,
+            custom_prompt=req_custom,
+            explicit_counts=explicit_counts,
+        )
+    except ValueError as exc:
+        abort(400, description=str(exc))
+    except BudgetExceeded as exc:
+        abort(402, description=str(exc))
+    except RuntimeError as exc:
+        abort(409, description=str(exc))
+
+    drafts = result["questions"]
+    focus_names = [s["label"] for s in result["sources"] if s.get("kind") == "point"]
+    focus_desc = f"围绕「{'、'.join(focus_names[:3])}{'等' if len(focus_names) > 3 else ''}」" if focus_names else f"基于《{result['targetChapterTitle']}》"
+    if drafts:
+        summary_text = f"已{focus_desc}生成 {len(drafts)} 道草稿题，可勾选后一键加入《{result['targetChapterTitle']}》题库。"
+    else:
+        reason = "；".join(result["notes"]) if result["notes"] else "模型未返回符合质检规范的题目，请调整指令后重试。"
+        summary_text = f"本次未能生成合格草稿题：{reason}"
+
+    user_msg = store.add_assistant_message(
+        scope,
+        "user",
+        prompt,
+        mode="exercise",
+        mentions=mentions[: assistant_mod.MAX_MENTIONS],
+        sources=result["sources"],
+    )
+    assistant_msg = store.add_assistant_message(
+        scope,
+        "assistant",
+        summary_text,
+        mode="exercise",
+        sources=result["sources"],
+        drafts=drafts,
+        cost_cny=round(client.spent_cny, 4),
+    )
+
+    return jsonify({
+        "userMessage": user_msg,
+        "assistantMessage": assistant_msg,
+        "questions": drafts,
+        "notes": result["notes"],
+        "counts": result["counts"],
+        "targetChapterId": result["targetChapterId"],
+        "targetChapterTitle": result["targetChapterTitle"],
+        "sources": result["sources"],
+        "costCny": round(client.spent_cny, 4),
+    })
+
+
+@app.post("/api/courses/<path:course_id>/exercises/import-draft")
+def exercises_import_draft(course_id: str):
+    """把 AI 备课助手生成的草稿题一键写入本章 `习题.json`（默认未审核、自动去重并挂接知识图谱）。"""
+    import uuid
+    from lectio import exercises as ex
+
+    directory = _course_dir_or_404(course_id)
+    body = request.get_json(silent=True) or {}
+    raw_list = body.get("questions")
+    if not isinstance(raw_list, list) or not raw_list:
+        abort(400, description="请至少选择 1 道要加入题库的题目")
+
+    _, pages = _note_pages(directory)
+    valid_pages = {int(p.index) for p in pages}
+    kdata = knowledge.load(directory)
+    catalog_pts = ex.point_catalog(kdata)
+    data = ex.load(directory)
+    existing = data["questions"]
+    seen_pool: list[tuple[str, str]] = [
+        (str(q.get("question") or ""), str(q.get("type") or ""))
+        for q in existing
+        if isinstance(q, dict) and str(q.get("question") or "").strip()
+    ]
+
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
+    to_add: list[dict[str, Any]] = []
+    imported_draft_ids: list[str] = []
+    skipped_duplicates = 0
+    rejected_reasons: list[str] = []
+
+    for raw in raw_list[:50]:
+        if not isinstance(raw, dict):
+            continue
+        draft_id = str(raw.get("draftId") or "").strip()
+        qtype = str(raw.get("type") or "single").strip().lower()
+        if qtype not in ex.TYPE_LABELS:
+            rejected_reasons.append(f"不支持的题型：{qtype}")
+            continue
+        # normalize_question 期望 page_number / page
+        candidate = dict(raw)
+        if "page_number" not in candidate and candidate.get("page"):
+            candidate["page_number"] = candidate["page"]
+        norm, err = ex.normalize_question(candidate, qtype, valid_pages, strict_explanation=False)
+        if norm is None:
+            rejected_reasons.append(err or "格式不符合要求")
+            continue
+        if ex._is_duplicate_in_pool(norm["question"], qtype, seen_pool):
+            skipped_duplicates += 1
+            if draft_id:
+                imported_draft_ids.append(draft_id)
+            continue
+        seen_pool.append((norm["question"], qtype))
+        if catalog_pts:
+            norm["knowledge_points"], _ = ex.check_points(norm["knowledge_points"], norm["page"], catalog_pts)
+        to_add.append({"id": uuid.uuid4().hex[:10], **norm, "reviewed": False, "created_at": now})
+        if draft_id:
+            imported_draft_ids.append(draft_id)
+
+    if to_add:
+        data["questions"] = [*to_add, *existing]
+        ex.save(directory, data)
+
+    msg_id = str(body.get("messageId") or "").strip()
+    if msg_id and imported_draft_ids:
+        store.mark_assistant_drafts_imported(msg_id, imported_draft_ids)
+
+    return jsonify({
+        **_exercise_payload(directory),
+        "added": len(to_add),
+        "addedIds": [q["id"] for q in to_add],
+        "skippedDuplicates": skipped_duplicates,
+        "importedDraftIds": imported_draft_ids,
+        "rejected": rejected_reasons,
+    })
+
+
+@app.post("/api/assistant/rewrite")
+def assistant_rewrite():
+    """基于 `@` 引用的知识点或页码，按教师指令生成逐页口播讲稿/讲义改写草稿（预览后再写盘）。"""
+    from lectio import assistant as assistant_mod
+    from lectio.llm import BudgetExceeded
+
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body, dict):
+        abort(400, description="参数格式不对")
+    prompt = str(body.get("prompt") or "").strip()
+    if not prompt:
+        abort(400, description="请写下具体的改写要求（如「讲得更详细并补一个类比」）")
+    if len(prompt) > 4000:
+        abort(400, description="指令最多 4000 字")
+
+    target = str(body.get("target") or "script").strip().lower()
+    if target not in ("script", "notes"):
+        abort(400, description="target 只能是 script 或 notes")
+
+    scope = str(body.get("scope") or body.get("groupId") or body.get("chapterId") or "__global").strip()
+    group_id = str(body.get("groupId") or "").strip()
+    chapter_id = str(body.get("chapterId") or "").strip()
+    mentions = body.get("mentions") if isinstance(body.get("mentions"), list) else []
+    try:
+        active_page = int(body.get("activePage") or 0)
+    except (TypeError, ValueError):
+        active_page = 0
+
+    course_name, chapter_dirs = _assistant_chapter_dirs(group_id, chapter_id)
+    chapter_map = {name: path for name, path in chapter_dirs}
+
+    client, resolved = _resolve_assistant_client(course_name, ASSISTANT_REWRITE_BUDGET_CNY, "assistant", body)
+    client.stage = "assistant_rewrite"
+
+    assembled = assistant_mod.assemble_context(mentions, chapter_map, active_chapter_id=chapter_id)
+    try:
+        result = assistant_mod.generate_script_rewrites(
+            client,
+            resolved.text_model,
+            prompt,
+            assembled,
+            chapter_map,
+            target=target,
+            active_chapter_id=chapter_id,
+            active_page=active_page,
+        )
+    except ValueError as exc:
+        abort(400, description=str(exc))
+    except BudgetExceeded as exc:
+        abort(402, description=str(exc))
+    except RuntimeError as exc:
+        abort(409, description=str(exc))
+
+    items = result["items"]
+    tgt_label = "口播讲稿" if target == "script" else "课件讲义"
+    page_nums = "、".join(f"第{it['page']}页" for it in items[:5])
+    more = f"等 {len(items)} 页" if len(items) > 5 else f"（共 {len(items)} 页）"
+    summary_text = f"已生成 {page_nums}{more}的{tgt_label}改写方案，对比确认后可一键写回对应页面（写回前会自动备份原稿）。"
+    if result.get("truncated"):
+        summary_text += f"（单次最多改写 {assistant_mod.MAX_REWRITE_PAGES} 页，本次已优先处理前 {assistant_mod.MAX_REWRITE_PAGES} 页）"
+
+    user_msg = store.add_assistant_message(
+        scope,
+        "user",
+        prompt,
+        mode="rewrite",
+        mentions=mentions[: assistant_mod.MAX_MENTIONS],
+        sources=result["sources"],
+    )
+    assistant_msg = store.add_assistant_message(
+        scope,
+        "assistant",
+        summary_text,
+        mode="rewrite",
+        sources=result["sources"],
+        drafts=items,
+        cost_cny=round(client.spent_cny, 4),
+    )
+
+    return jsonify({
+        "userMessage": user_msg,
+        "assistantMessage": assistant_msg,
+        "items": items,
+        "target": target,
+        "truncated": bool(result.get("truncated")),
+        "sources": result["sources"],
+        "model": resolved.text_model,
+        "costCny": round(client.spent_cny, 4),
+    })
+
+
+@app.post("/api/assistant/rewrite/apply")
+def assistant_rewrite_apply():
+    """将老师预览确认后的讲稿/讲义改写草稿安全写回磁盘（写回前自动备份原版本）。"""
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body, dict):
+        abort(400, description="参数格式不对")
+    raw_items = body.get("items")
+    if not isinstance(raw_items, list) or not raw_items:
+        abort(400, description="请至少选择 1 页要应用的改写内容")
+
+    sync_script = bool(body.get("syncScript", False))
+    applied: list[dict[str, Any]] = []
+    applied_draft_ids: list[str] = []
+    skipped: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+
+    for raw in raw_items[:20]:
+        if not isinstance(raw, dict):
+            continue
+        draft_id = str(raw.get("draftId") or "").strip()
+        cid = str(raw.get("chapterId") or "").strip()
+        target = str(raw.get("target") or "script").strip().lower()
+        try:
+            page = int(raw.get("page") or 0)
+        except (TypeError, ValueError):
+            page = 0
+        text = str(raw.get("text") or raw.get("after") or "").replace("\r\n", "\n").strip()
+
+        if not cid or page <= 0 or target not in ("script", "notes") or not text:
+            errors.append({"draftId": draft_id, "chapterId": cid, "page": page, "error": "参数不完整或正文为空"})
+            continue
+
+        try:
+            directory = _course_dir_or_404(cid)
+        except HTTPException as exc:
+            errors.append({"draftId": draft_id, "chapterId": cid, "page": page, "error": str(exc.description or "未找到章节")})
+            continue
+
+        if _course_busy(directory.name):
+            errors.append({"draftId": draft_id, "chapterId": cid, "page": page, "error": _busy_reason(directory.name)})
+            continue
+
+        if target == "script":
+            if not (directory / "report.json").exists():
+                errors.append({"draftId": draft_id, "chapterId": cid, "page": page, "error": "该章尚未生成讲稿"})
+                continue
+            target_path = _script_path(directory, page)
+            previous = target_path.read_text(encoding="utf-8", errors="ignore") if target_path.exists() else ""
+            if previous.replace("\r\n", "\n").strip() == text:
+                skipped.append({"draftId": draft_id, "chapterId": cid, "page": page, "reason": "内容无变化"})
+                if draft_id:
+                    applied_draft_ids.append(draft_id)
+                continue
+            try:
+                backup_path = _backup_script(directory, page, previous)
+                stats = _apply_script_edit(directory, page, text)
+            except HTTPException as exc:
+                errors.append({"draftId": draft_id, "chapterId": cid, "page": page, "error": str(exc.description or "写回失败")})
+                continue
+            except OSError as exc:
+                errors.append({"draftId": draft_id, "chapterId": cid, "page": page, "error": f"写盘失败：{_short(str(exc), 80)}"})
+                continue
+            applied.append({
+                "draftId": draft_id,
+                "chapterId": cid,
+                "page": page,
+                "target": "script",
+                "backup": backup_path.name if backup_path else None,
+                "chars": stats.get("chars", len(text)),
+                "seconds": stats.get("seconds", 0),
+                "audioStale": bool(stats.get("audioStale")),
+            })
+            if draft_id:
+                applied_draft_ids.append(draft_id)
+        else:
+            texts_dir = directory / "notes"
+            texts_dir.mkdir(parents=True, exist_ok=True)
+            target_path = _notes_path(directory, page)
+            previous = target_path.read_text(encoding="utf-8", errors="ignore") if target_path.exists() else ""
+            if previous.replace("\r\n", "\n").strip() == text:
+                skipped.append({"draftId": draft_id, "chapterId": cid, "page": page, "reason": "内容无变化"})
+                if draft_id:
+                    applied_draft_ids.append(draft_id)
+                continue
+            try:
+                backup_path = _backup_notes(directory, page, previous) if target_path.exists() else None
+                _atomic_write(target_path, text)
+                _apply_note_edit(directory, page, text)
+            except OSError as exc:
+                errors.append({"draftId": draft_id, "chapterId": cid, "page": page, "error": f"写盘失败：{_short(str(exc), 80)}"})
+                continue
+            entry: dict[str, Any] = {
+                "draftId": draft_id,
+                "chapterId": cid,
+                "page": page,
+                "target": "notes",
+                "backup": backup_path.name if backup_path else None,
+                "chars": len(text),
+            }
+            if sync_script:
+                entry["scriptSync"] = _sync_script_from_notes(directory, page)
+            applied.append(entry)
+            if draft_id:
+                applied_draft_ids.append(draft_id)
+
+    msg_id = str(body.get("messageId") or "").strip()
+    if msg_id and applied_draft_ids:
+        store.mark_assistant_drafts_applied(msg_id, applied_draft_ids)
+
+    return jsonify({
+        "ok": True,
+        "applied": applied,
+        "appliedCount": len(applied),
+        "appliedDraftIds": applied_draft_ids,
+        "skipped": skipped,
+        "errors": errors,
+    })
+
+
+@app.post("/api/assistant/inline-edit")
+def assistant_inline_edit():
+    """课件编辑器划词局部 AI 精修：仅改写选中的片段并返回替换文本，由老师确认后替换。"""
+    from lectio import assistant as assistant_mod
+    from lectio.llm import BudgetExceeded
+
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body, dict):
+        abort(400, description="参数格式不对")
+
+    chapter_id = str(body.get("chapterId") or "").strip()
+    target = str(body.get("target") or "notes").strip().lower()
+    selected_text = str(body.get("selectedText") or "")
+    full_text = str(body.get("fullText") or "")
+    instruction = str(body.get("instruction") or "").strip()
+    if target not in ("notes", "script"):
+        abort(400, description="target 只能是 notes 或 script")
+    if not selected_text.strip():
+        abort(400, description="请先选中一段要修改的文字")
+    if not instruction:
+        abort(400, description="请输入修改指令")
+    try:
+        page = int(body.get("page") or 0)
+    except (TypeError, ValueError):
+        page = 0
+
+    client, resolved = _resolve_assistant_client(
+        chapter_id or "局部精修",
+        ASSISTANT_INLINE_BUDGET_CNY,
+        "assistant",
+        body,
+    )
+    client.stage = "assistant_inline"
+    try:
+        replacement = assistant_mod.inline_edit_text(
+            client,
+            resolved.text_model,
+            target=target,
+            selected_text=selected_text,
+            full_text=full_text,
+            instruction=instruction,
+            chapter_title=chapter_id,
+            page=page,
+        )
+    except ValueError as exc:
+        abort(400, description=str(exc))
+    except BudgetExceeded as exc:
+        abort(402, description=str(exc))
+    except RuntimeError as exc:
+        abort(502, description=f"局部精修失败：{_short(str(exc), 160)}")
+
+    return jsonify({
+        "replacement": replacement,
+        "model": resolved.text_model,
+        "costCny": round(client.spent_cny, 4),
+    })
+
+
+@app.post("/api/courses/<path:course_id>/knowledge/ai-edit")
+def knowledge_ai_edit(course_id: str):
+    """知识图谱节点 AI 修改 / 拆分 / 拓展（返回修改前后对比预览与 nextSections，不直接落盘）。"""
+    from lectio import assistant as assistant_mod
+    from lectio.llm import BudgetExceeded
+
+    directory = _course_dir_or_404(course_id)
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body, dict):
+        abort(400, description="参数格式不对")
+
+    node_kind = str(body.get("nodeKind") or "point").strip().lower()
+    instruction = str(body.get("instruction") or "").strip()
+    if node_kind not in ("point", "section"):
+        abort(400, description="nodeKind 只能是 point 或 section")
+    if not instruction:
+        abort(400, description="请输入修改或拓展要求")
+    try:
+        section_index = int(body.get("sectionIndex"))
+    except (TypeError, ValueError):
+        abort(400, description="sectionIndex 必须是整数")
+    point_index: int | None = None
+    if node_kind == "point":
+        try:
+            point_index = int(body.get("pointIndex"))
+        except (TypeError, ValueError):
+            abort(400, description="pointIndex 必须是整数")
+
+    client, resolved = _resolve_assistant_client(
+        directory.name,
+        ASSISTANT_GRAPH_BUDGET_CNY,
+        "assistant",
+        body,
+    )
+    client.stage = "knowledge_ai_edit"
+    try:
+        preview = assistant_mod.ai_edit_knowledge_node(
+            client,
+            resolved.text_model,
+            directory=directory,
+            node_kind=node_kind,
+            section_index=section_index,
+            point_index=point_index,
+            instruction=instruction,
+        )
+    except ValueError as exc:
+        abort(400, description=str(exc))
+    except BudgetExceeded as exc:
+        abort(402, description=str(exc))
+    except RuntimeError as exc:
+        abort(502, description=f"AI 修改知识节点失败：{_short(str(exc), 160)}")
+
+    return jsonify({
+        **preview,
+        "model": resolved.text_model,
+        "costCny": round(client.spent_cny, 4),
+    })
+
+
+@app.get("/api/assistant/templates")
+def assistant_templates_list():
+    """列出个人自定义提示词模板与系统内置模板。"""
+    from lectio import assistant as assistant_mod
+
+    return jsonify({"templates": assistant_mod.list_prompt_templates()})
+
+
+@app.post("/api/assistant/templates")
+def assistant_templates_save():
+    """新建或更新一条个人提示词模板。"""
+    from lectio import assistant as assistant_mod
+
+    body = request.get_json(silent=True) or {}
+    try:
+        return jsonify(assistant_mod.save_prompt_template(body))
+    except ValueError as exc:
+        abort(400, description=str(exc))
+
+
+@app.post("/api/assistant/templates/<tid>/delete")
+def assistant_templates_delete(tid: str):
+    """删除一条自定义提示词模板。"""
+    from lectio import assistant as assistant_mod
+
+    try:
+        return jsonify(assistant_mod.delete_prompt_template(tid))
+    except ValueError as exc:
+        abort(400, description=str(exc))
+
+
+@app.post("/api/assistant/templates/import")
+def assistant_templates_import():
+    """批量导入 JSON 提示词模板（方便老师间共享）。"""
+    from lectio import assistant as assistant_mod
+
+    body = request.get_json(silent=True)
+    try:
+        return jsonify(assistant_mod.import_prompt_templates(body))
+    except ValueError as exc:
+        abort(400, description=str(exc))
 
 
 @app.get("/files/<scope>/<path:rel>")

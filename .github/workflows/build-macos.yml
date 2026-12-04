@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "目标 Release 标签（如 v0.3.3；留空则仅构建产物不上传 Release）"
+        description: "目标 Release 标签（如 v0.3.4；留空则仅构建产物不上传 Release）"
         required: false
-        default: "v0.3.3"
+        default: "v0.3.4"
 
 permissions:
   contents: write
@@ -152,8 +152,11 @@ jobs:
 
           TAG_ENV="${TAG}" REPO_ENV="${REPO}" python3 - <<'PY'
           from datetime import datetime, timezone
-          import hashlib, json, os
+          import hashlib, json, os, sys
           from pathlib import Path
+
+          sys.path.insert(0, str(Path("desktop").resolve()))
+          import sign as sign_mod
 
           tag = os.environ["TAG_ENV"]
           ver = tag.lstrip("v")
@@ -164,13 +167,17 @@ jobs:
               digest = hashlib.sha256(pkg.read_bytes()).hexdigest()
               print(f"SHA256({pkg.name}) = {digest}")
 
+          readme_notes = sign_mod.extract_readme_notes(ver, Path("README.md"))
+          default_notes = readme_notes or f"Lectio {tag} 版本更新，详见 GitHub Releases 发布说明。"
           latest_path = staging / "latest.json"
           if latest_path.is_file():
               manifest = json.loads(latest_path.read_text(encoding="utf-8"))
+              if readme_notes and ("详见 GitHub Releases" in str(manifest.get("notes") or "") or not str(manifest.get("notes") or "").strip()):
+                  manifest["notes"] = readme_notes
           else:
               manifest = {
                   "version": ver,
-                  "notes": f"Lectio {tag} 版本更新，详见 GitHub Releases 发布说明。",
+                  "notes": default_notes,
                   "pub_date": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                   "platforms": {},
               }

@@ -5,7 +5,7 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElLoading, ElMessage, ElMessageBox } from 'element-plus'
 
-import type { ClonedVoice, ScriptStylePreset } from '@/api/client'
+import type { ClonedVoice, ExerciseStylePreset, ScriptStylePreset } from '@/api/client'
 
 import AppIcon from '@/components/AppIcon.vue'
 import MetaLine from '@/components/MetaLine.vue'
@@ -17,6 +17,7 @@ import VoicePreviewButton from '@/components/VoicePreviewButton.vue'
 import { API_BASE } from '@/api/client'
 import { normalizeVoiceInput, voiceDisplayName } from '@/lib/voices'
 import { SCRIPT_STYLE_OPTIONS, scriptStyleLabel } from '@/lib/scriptStyle'
+import { EXERCISE_PROMPT_CHIPS, EXERCISE_STYLE_OPTIONS, exerciseStyleLabel } from '@/lib/exerciseStyle'
 import {
   changeDataDir,
   chooseExportDir,
@@ -177,6 +178,12 @@ const providerItems = computed<SettingItem[]>(() => {
       id: 'script-style',
       name: '讲稿风格',
       hint: `${scriptStyleLabel(providers.scriptStyle.preset)}${providers.scriptStyle.customPrompt ? ' · 已配统一提示词' : ''}`,
+      status: 'done',
+    },
+    {
+      id: 'exercise-style',
+      name: '出题风格',
+      hint: `${exerciseStyleLabel(providers.exerciseStyle.preset)}${providers.exerciseStyle.customPrompt ? ' · 已配自定义要求' : ''}`,
       status: 'done',
     },
   ]
@@ -392,9 +399,52 @@ async function clearCustomStyle() {
   }
 }
 
+const exerciseStylePreset = ref<ExerciseStylePreset>(providers.exerciseStyle.preset)
+const exerciseCustomDraft = ref(providers.exerciseStyle.customPrompt)
+const savingExerciseStyle = ref(false)
+const currentExerciseStyleDesc = computed(
+  () => EXERCISE_STYLE_OPTIONS.find((o) => o.value === exerciseStylePreset.value)?.desc ?? '',
+)
+const exerciseStyleDirty = computed(
+  () =>
+    exerciseStylePreset.value !== providers.exerciseStyle.preset ||
+    exerciseCustomDraft.value.trim() !== providers.exerciseStyle.customPrompt.trim(),
+)
+
+watch(
+  () => providers.exerciseStyle,
+  (val) => {
+    exerciseStylePreset.value = val.preset
+    exerciseCustomDraft.value = val.customPrompt
+  },
+  { deep: true },
+)
+
+function appendExerciseChip(chip: string) {
+  const cur = exerciseCustomDraft.value.trim()
+  if (cur.includes(chip)) return
+  exerciseCustomDraft.value = cur ? `${cur}\n${chip}` : chip
+}
+
+async function saveExerciseStyle() {
+  savingExerciseStyle.value = true
+  const ok = await providers.setExerciseStyle(exerciseStylePreset.value, exerciseCustomDraft.value)
+  savingExerciseStyle.value = false
+  if (ok) ElMessage.success('默认出题风格已保存，后续出题将自动应用（也可在出题面板临时修改）')
+  else ElMessage.error('保存失败')
+}
+
+async function clearExerciseCustomStyle() {
+  exerciseCustomDraft.value = ''
+  if (providers.exerciseStyle.customPrompt) {
+    await saveExerciseStyle()
+  }
+}
+
 const modKey = isMac ? '⌘' : 'Ctrl'
 const globalShortcuts = [
   { k: [modKey, 'K'], what: '搜索页面、课程、讲义页' },
+  { k: [modKey, 'J'], what: '打开 / 收起 AI 备课助手（@知识点）' },
   { k: [modKey, '1~3'], what: '切换一级页面' },
   { k: [modKey, ','], what: '打开设置' },
 ]
@@ -426,6 +476,7 @@ const editorShortcuts = [
           >
             <AppIcon :name="c.icon" :size="15" class="rail-ico" />
             <span>{{ c.label }}</span>
+            <span v-if="c.id === 'about' && updater.showBadge" class="rail-upd-pill">新</span>
           </button>
         </template>
       </div>
@@ -607,6 +658,61 @@ const editorShortcuts = [
                         清空自定义
                       </el-button>
                       <span class="muted">改动保存后，下次「重新生成讲义与讲稿」会自动按新风格重写讲稿（无需勾选忽略缓存重算）</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </template>
+
+            <!-- 默认出题风格与自定义命题要求 -->
+            <template v-else-if="activeItem === 'exercise-style'">
+              <div class="setting-card card">
+                <div class="section-intro row-intro">
+                  <b>默认出题风格与自定义命题要求</b>
+                  <span>控制全课默认出题偏向与难度，仍可在「习题」出题面板中按需临时修改</span>
+                </div>
+                <div class="form-row">
+                  <label>命题风格</label>
+                  <div class="ctrl style-preset-ctrl">
+                    <el-radio-group v-model="exerciseStylePreset" size="small" class="thinking-group">
+                      <el-radio-button v-for="opt in EXERCISE_STYLE_OPTIONS" :key="opt.value" :value="opt.value">
+                        {{ opt.label }}
+                      </el-radio-button>
+                    </el-radio-group>
+                    <span class="muted">{{ currentExerciseStyleDesc }}</span>
+                  </div>
+                </div>
+                <div class="form-row">
+                  <label>自定义要求</label>
+                  <div class="ctrl style-prompt-ctrl">
+                    <div class="ex-chip-bar">
+                      <button
+                        v-for="chip in EXERCISE_PROMPT_CHIPS"
+                        :key="chip"
+                        type="button"
+                        class="ex-prompt-chip"
+                        @click="appendExerciseChip(chip)"
+                      >
+                        + {{ chip }}
+                      </button>
+                    </div>
+                    <el-input
+                      v-model="exerciseCustomDraft"
+                      type="textarea"
+                      :rows="5"
+                      maxlength="1500"
+                      show-word-limit
+                      resize="vertical"
+                      placeholder="可选：写下你的命题偏好作为出题提示词（如「尽量结合工程实用案例、少考纯概念背诵」「面向研究生提高难度，偏原理推导和边界分析」）。留空则仅使用上方预设。"
+                    />
+                    <div class="style-actions">
+                      <el-button type="primary" size="small" :loading="savingExerciseStyle" :disabled="!exerciseStyleDirty" @click="saveExerciseStyle">
+                        保存默认
+                      </el-button>
+                      <el-button v-if="exerciseCustomDraft" size="small" :disabled="savingExerciseStyle" @click="clearExerciseCustomStyle">
+                        清空自定义
+                      </el-button>
+                      <span class="muted">系统仍会严格保留 JSON 结构、题干自包含与学习通导出规范</span>
                     </div>
                   </div>
                 </div>
@@ -882,6 +988,17 @@ const editorShortcuts = [
   text-align: left;
   cursor: pointer;
   transition: background-color var(--dur-fast), border-color var(--dur-fast), color var(--dur-fast), box-shadow var(--dur-fast);
+}
+
+.rail-upd-pill {
+  margin-left: auto;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: #e11d48;
+  color: #fff;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 17px;
 }
 
 .rail-ico {
@@ -1188,6 +1305,30 @@ const editorShortcuts = [
   align-items: center;
   flex-wrap: wrap;
   gap: 8px;
+}
+
+.ex-chip-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.ex-prompt-chip {
+  padding: 2px 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-pill);
+  background: var(--bg-subtle);
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  cursor: pointer;
+  transition: border-color var(--dur-fast), color var(--dur-fast), background-color var(--dur-fast);
+}
+
+.ex-prompt-chip:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-soft);
 }
 
 .chip em {

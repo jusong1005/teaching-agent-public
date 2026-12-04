@@ -398,3 +398,28 @@ def build_compress_prompt(script: str, char_budget: int) -> str:
         script=(script or "").strip(),
         char_budget=char_budget,
     )
+
+
+def build_exercise_user_prompt(
+    blocks: str,
+    knowledge: str,
+    notes: str,
+    custom_prompt: str = "",
+) -> str:
+    """组装出题用户提示词，并在有教师自定义命题要求时将其注入正文规则之前。"""
+    rendered = PROMPT_EXERCISE_USER.format(
+        blocks=blocks,
+        knowledge=knowledge,
+        notes=notes,
+    )
+    req = (custom_prompt or "").strip()
+    if not req:
+        return rendered
+    req_block = (
+        "【教师自定义命题要求（请在不破坏 JSON 格式、题干自包含与准确性的前提下优先遵循）】\n"
+        f"{req}\n\n"
+    )
+    anchor = "返回 JSON 对象格式："
+    if anchor in rendered:
+        return rendered.replace(anchor, req_block + anchor, 1)
+    return req_block + rendered

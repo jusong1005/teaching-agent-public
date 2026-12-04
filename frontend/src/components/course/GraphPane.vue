@@ -11,6 +11,7 @@
  */
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { ElMessage } from 'element-plus'
 
 import AppIcon from '@/components/AppIcon.vue'
 import EmptyState from '@/components/EmptyState.vue'
@@ -18,15 +19,19 @@ import { focusExercise } from '@/components/course/ExercisesPane.vue'
 import KnowledgeDialog from '@/components/course/KnowledgeDialog.vue'
 import PagePreview from '@/components/course/PagePreview.vue'
 import {
+  ApiError,
   api,
   fileUrl,
   type Knowledge,
+  type KnowledgeAiEditResult,
   type KnowledgeVideo,
   type Question,
 } from '@/api/client'
 import { cleanChapterTitle, formatDuration, pageRanges } from '@/lib/format'
 import { knowledgeLabel, matchKnowledgeVideo, pointCount, runGenerateKnowledge } from '@/lib/knowledge'
+import { useAssistantStore } from '@/stores/assistant'
 import { useLiveStore } from '@/stores/live'
+import { useProviderStore } from '@/stores/providers'
 
 type Kind = 'course' | 'chapter' | 'section' | 'point'
 
@@ -51,6 +56,8 @@ interface GNode {
   /** 知识点的名字（不带编号），和习题的 `graph_points` 对照用 */
   name: string
   chapterId: string
+  sectionIndex?: number
+  pointIndex?: number
   pages: number[]
   brief: string
   color: string
@@ -68,6 +75,8 @@ interface GNode {
 }
 
 const live = useLiveStore()
+const assistant = useAssistantStore()
+const providers = useProviderStore()
 const route = useRoute()
 const router = useRouter()
 const ALL = '__all'
@@ -96,6 +105,159 @@ function setView(next: 'radial' | 'tree') {
     localStorage.setItem(VIEW_KEY, next)
   } catch {
     /* 存不了不影响使用 */
+  }
+}
+
+function askNodeWithAi(node: GNode, mode: 'ask' | 'rewrite' | 'exercise') {
+  if (node.kind === 'point') {
+    const chLabel = cleanChapterTitle(node.chapterId) || node.chapterId
+    const mention = {
+      id: `point:${node.chapterId}:${node.name}`,
+      kind: 'point' as const,
+      label: node.name,
+      sub: `${chLabel}${node.pages.length ? ` · 第 ${pageRanges(node.pages)} 页` : ''}`,
+      chapterId: node.chapterId,
+      chapterTitle: chLabel,
+      section: node.parent?.full ?? '',
+      title: node.name,
+      brief: node.brief,
+      pages: [...node.pages],
+    }
+    assistant.openWithMention(mention, {
+      mode,
+      ...(mode === 'exercise'
+        ? {
+            preset: 'graduate',
+            prompt: '帮我生成一些跟这个知识点相关的更难的题目，主要是面向研究生的。',
+          }
+        : mode === 'rewrite'
+          ? {
+              target: 'script',
+              prompt: '把这部分对应页面的口播讲稿改写得更详细直观一些，补充一个直观类比。',
+            }
+          : {}),
+    })
+    return
+  }
+  if (node.kind === 'chapter' && node.chapterId) {
+    const chLabel = cleanChapterTitle(node.chapterId) || node.chapterId
+    assistant.openWithMention(
+      {
+        id: `chapter:${node.chapterId}`,
+        kind: 'chapter',
+        label: chLabel,
+        chapterId: node.chapterId,
+        chapterTitle: chLabel,
+      },
+      { mode },
+    )
+  }
+}
+
+/* ------------------------------------------------------------ 知识图谱节点 AI 修改 / 拓展弹窗 */
+
+interface AiGraphTarget {
+  chapterId: string
+  nodeKind: 'point' | 'section'
+  sectionIndex: number
+  pointIndex: number | null
+  label: string
+  brief: string
+  pages: number[]
+}
+
+const aiEditOpen = ref(false)
+const aiEditTarget = ref<AiGraphTarget | null>(null)
+const aiEditInstruction = ref('')
+const aiEditLoading = ref(false)
+const aiEditSaving = ref(false)
+const aiEditPreview = ref<KnowledgeAiEditResult | null>(null)
+
+const POINT_AI_CHIPS: ReadonlyArray<{ label: string; prompt: string }> = [
+  { label: '拆分为 2~3 个子知识点', prompt: '把这个知识点拆分成 2~3 个粒度更细、层次清晰的子知识点，合理分配对应页码并写出简介。' },
+  { label: '面向研究生深化简介与目标', prompt: '优化该知识点的简介与教学目标，提高学术深度，面向研究生突出底层机制与边界条件。' },
+  { label: '拓展 2 个前沿 / 工程应用节点', prompt: '保留当前知识点，并在其后拓展补充 2 个紧密相关的工程应用或科研前沿延伸知识点。' },
+  { label: '精简规范名称与简介', prompt: '精简规范该知识点的名称和简介，去掉冗余修饰词，并补充合适的重点/难点/考点标签。' },
+]
+
+const SECTION_AI_CHIPS: ReadonlyArray<{ label: string; prompt: string }> = [
+  { label: '补充 2 个拓展进阶知识点', prompt: '保留本节现有知识点，并补充 2 个适合课堂延伸或高阶探究的新知识点。' },
+  { label: '重组精简本节知识结构', prompt: '重新梳理本节知识点，合并重复项、规范命名并理清先后逻辑与简明简介。' },
+  { label: '按研究生层次细化本节', prompt: '把本节知识点拆细并深化简介与教学目标，突出原理分析与工程实践。' },
+]
+
+const ACTION_BADGE: Record<KnowledgeAiEditResult['action'], string> = {
+  update: '优化更新',
+  split: '拆分细化',
+  expand: '拓展新增',
+  replace_points: '重构列表',
+}
+
+function openAiEditNode(node: GNode) {
+  if ((node.kind !== 'point' && node.kind !== 'section') || node.sectionIndex === undefined || !node.chapterId) {
+    return
+  }
+  aiEditTarget.value = {
+    chapterId: node.chapterId,
+    nodeKind: node.kind,
+    sectionIndex: node.sectionIndex,
+    pointIndex: node.kind === 'point' ? (node.pointIndex ?? 0) : null,
+    label: node.full,
+    brief: node.brief,
+    pages: [...node.pages],
+  }
+  aiEditInstruction.value = ''
+  aiEditPreview.value = null
+  aiEditOpen.value = true
+}
+
+async function generateAiNodePreview(quickPrompt?: string) {
+  const tgt = aiEditTarget.value
+  if (!tgt || aiEditLoading.value) return
+  if (!providers.hasOwnKey) {
+    ElMessage.warning('尚未配置文本模型 API Key，请先到设置页填写')
+    void router.push('/settings')
+    return
+  }
+  const inst = (quickPrompt ?? aiEditInstruction.value).trim()
+  if (!inst) {
+    ElMessage.warning('请点选快捷指令或输入具体的修改/拓展要求')
+    return
+  }
+  aiEditInstruction.value = inst
+  aiEditLoading.value = true
+  try {
+    aiEditPreview.value = await api.aiEditKnowledgeNode(tgt.chapterId, {
+      nodeKind: tgt.nodeKind,
+      sectionIndex: tgt.sectionIndex,
+      pointIndex: tgt.pointIndex,
+      instruction: inst,
+      ...assistant.modelOverrideParams,
+    })
+  } catch (error) {
+    const msg = error instanceof ApiError ? error.message : error instanceof Error ? error.message : String(error)
+    ElMessage.error(`生成预览失败：${msg}`)
+  } finally {
+    aiEditLoading.value = false
+  }
+}
+
+async function confirmSaveAiNode() {
+  const tgt = aiEditTarget.value
+  const preview = aiEditPreview.value
+  if (!tgt || !preview || aiEditSaving.value) return
+  aiEditSaving.value = true
+  try {
+    const saved = await api.saveKnowledge(tgt.chapterId, preview.nextSections)
+    live.setKnowledge(tgt.chapterId, saved)
+    aiEditOpen.value = false
+    aiEditPreview.value = null
+    ElMessage.success(`已更新知识图谱：${preview.summary}`)
+  } catch (error) {
+    const msg = error instanceof ApiError ? error.message : error instanceof Error ? error.message : String(error)
+    ElMessage.error(`保存知识图谱失败：${msg}`)
+  } finally {
+    aiEditSaving.value = false
   }
 }
 const editOpen = ref(false)
@@ -210,6 +372,7 @@ function sectionNodesOf(id: string, title: string, secOffset = 0): { sections: G
       shortLabel: trimLabel(secLabel, 13),
       full: secLabel,
       chapterId: id,
+      sectionIndex: si,
       pages: secPages,
       color: branchColor,
     })
@@ -224,6 +387,8 @@ function sectionNodesOf(id: string, title: string, secOffset = 0): { sections: G
           full: pLabel,
           name: p.title,
           chapterId: id,
+          sectionIndex: si,
+          pointIndex: pi,
           pages: p.pages,
           brief: p.brief ?? '',
           color: branchColor,
@@ -1040,6 +1205,25 @@ onBeforeUnmount(() => {
             </template>
             <span v-else class="muted">无对应页</span>
           </div>
+          <div class="p-ai-bar">
+            <el-button size="small" plain @click="askNodeWithAi(selected, 'ask')">
+              <AppIcon name="sparkles" :size="12" /> @ 问 AI
+            </el-button>
+            <el-button
+              v-if="selected.pages.length"
+              size="small"
+              plain
+              @click="askNodeWithAi(selected, 'rewrite')"
+            >
+              <AppIcon name="pencil" :size="12" /> @ 改写讲稿
+            </el-button>
+            <el-button size="small" type="primary" plain @click="askNodeWithAi(selected, 'exercise')">
+              <AppIcon name="wand" :size="12" /> AI 出难题
+            </el-button>
+            <el-button size="small" plain @click="openAiEditNode(selected)">
+              <AppIcon name="network" :size="12" /> AI 修改 / 拓展节点
+            </el-button>
+          </div>
         </div>
         <div v-if="matchedKv" class="p-card p-block p-video-card">
           <div class="p-block-head kv-head">
@@ -1168,6 +1352,22 @@ onBeforeUnmount(() => {
             >
               编辑知识点
             </el-button>
+            <el-button
+              v-if="selected.kind === 'section' && knowledge[selected.chapterId]"
+              size="small"
+              plain
+              @click="openAiEditNode(selected)"
+            >
+              <AppIcon name="wand" :size="12" /> AI 修改 / 拓展本节
+            </el-button>
+            <el-button
+              v-if="selected.kind === 'chapter'"
+              size="small"
+              plain
+              @click="askNodeWithAi(selected, 'ask')"
+            >
+              <AppIcon name="sparkles" :size="12" /> @ 问 AI
+            </el-button>
           </div>
         </div>
       </template>
@@ -1225,6 +1425,108 @@ onBeforeUnmount(() => {
       :chapter-id="editChapterId"
       :knowledge="knowledge[editChapterId]"
     />
+
+    <!-- AI 修改 / 拆分 / 拓展知识图谱节点弹窗 -->
+    <el-dialog
+      v-model="aiEditOpen"
+      :title="aiEditTarget?.nodeKind === 'section' ? 'AI 修改 / 拓展小节知识点' : 'AI 修改 / 拆分 / 拓展知识节点'"
+      width="620px"
+      append-to-body
+      destroy-on-close
+    >
+      <div v-if="aiEditTarget" class="ai-node-dlg">
+        <div class="and-target">
+          <span class="chip chip--accent">{{ aiEditTarget.nodeKind === 'section' ? '节' : '知识点' }}</span>
+          <strong>{{ aiEditTarget.label }}</strong>
+          <span v-if="aiEditTarget.pages.length" class="muted num">第 {{ pageRanges(aiEditTarget.pages) }} 页</span>
+        </div>
+
+        <div class="and-chips">
+          <button
+            v-for="chip in aiEditTarget.nodeKind === 'section' ? SECTION_AI_CHIPS : POINT_AI_CHIPS"
+            :key="chip.label"
+            type="button"
+            class="and-chip"
+            :disabled="aiEditLoading"
+            @click="generateAiNodePreview(chip.prompt)"
+          >
+            {{ chip.label }}
+          </button>
+        </div>
+
+        <el-input
+          v-model="aiEditInstruction"
+          type="textarea"
+          :rows="3"
+          maxlength="1200"
+          show-word-limit
+          :disabled="aiEditLoading"
+          placeholder="输入你的修改、拆分或拓展要求（例如：拆分成 3 个子知识点并区分原理与工程应用；或补充 2 个面向研究生的前沿延伸节点）"
+        />
+
+        <div class="and-gen-row">
+          <span class="muted">先预览修改前后对比，确认后再写回知识图谱</span>
+          <el-button type="primary" :loading="aiEditLoading" @click="generateAiNodePreview()">
+            <AppIcon name="sparkles" :size="13" /> AI 生成修改预览
+          </el-button>
+        </div>
+
+        <div v-if="aiEditPreview" class="and-preview">
+          <div class="and-prev-head">
+            <span class="chip chip--ok">{{ ACTION_BADGE[aiEditPreview.action] ?? '修改预览' }}</span>
+            <span class="and-summary">{{ aiEditPreview.summary }}</span>
+            <span v-if="aiEditPreview.costCny > 0" class="muted num">约 ¥{{ aiEditPreview.costCny.toFixed(4) }}</span>
+          </div>
+
+          <div class="and-diff-grid">
+            <div class="and-col">
+              <div class="and-col-lbl">修改前（{{ aiEditPreview.beforePoints.length }} 项）</div>
+              <ul class="and-list">
+                <li v-for="(pt, idx) in aiEditPreview.beforePoints" :key="`b-${idx}`" class="and-item before">
+                  <div class="and-item-head">
+                    <strong>{{ pt.title }}</strong>
+                    <span v-if="pt.pages.length" class="num muted">P{{ pageRanges(pt.pages) }}</span>
+                  </div>
+                  <p v-if="pt.brief" class="muted">{{ pt.brief }}</p>
+                </li>
+                <li v-if="!aiEditPreview.beforePoints.length" class="muted">（原为空）</li>
+              </ul>
+            </div>
+
+            <div class="and-col">
+              <div class="and-col-lbl accent">修改后预览（{{ aiEditPreview.afterPoints.length }} 项）</div>
+              <ul class="and-list">
+                <li v-for="(pt, idx) in aiEditPreview.afterPoints" :key="`a-${idx}`" class="and-item after">
+                  <div class="and-item-head">
+                    <strong>{{ pt.title }}</strong>
+                    <span v-if="pt.pages.length" class="num muted">P{{ pageRanges(pt.pages) }}</span>
+                    <span v-else class="muted">拓展空节点</span>
+                  </div>
+                  <div v-if="pt.tags?.length || pt.classify" class="and-tags">
+                    <span v-if="pt.classify" class="chip chip--outline">{{ pt.classify }}</span>
+                    <span v-for="t in pt.tags" :key="t" class="chip chip--accent">{{ t }}</span>
+                  </div>
+                  <p v-if="pt.brief">{{ pt.brief }}</p>
+                  <p v-if="pt.goal" class="and-goal muted">目标：{{ pt.goal }}</p>
+                </li>
+              </ul>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <template #footer>
+        <el-button @click="aiEditOpen = false">取消</el-button>
+        <el-button
+          type="primary"
+          :disabled="!aiEditPreview"
+          :loading="aiEditSaving"
+          @click="confirmSaveAiNode"
+        >
+          <AppIcon name="check" :size="13" /> 确认写回知识图谱
+        </el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -2117,6 +2419,19 @@ onBeforeUnmount(() => {
   margin-top: 12px;
 }
 
+.p-ai-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border);
+}
+
+.p-ai-bar :deep(.el-button + .el-button) {
+  margin-left: 0;
+}
+
 .ch-list {
   display: flex;
   flex-direction: column;
@@ -2188,5 +2503,147 @@ onBeforeUnmount(() => {
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: minmax(420px, 1fr) auto;
   }
+}
+
+/* AI 修改 / 拓展知识图谱节点弹窗 */
+.ai-node-dlg {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.and-target {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--fs-md);
+}
+
+.and-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.and-chip {
+  padding: 3px 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-pill);
+  background: var(--bg-subtle);
+  color: var(--text-2);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.and-chip:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.and-gen-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.and-preview {
+  margin-top: 4px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-card);
+  background: var(--bg-app);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.and-prev-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.and-summary {
+  flex: 1;
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  color: var(--text-1);
+}
+
+.and-diff-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.and-col {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.and-col-lbl {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-2);
+}
+
+.and-col-lbl.accent {
+  color: var(--accent);
+}
+
+.and-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 240px;
+  overflow-y: auto;
+}
+
+.and-item {
+  padding: 7px 9px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.and-item.before {
+  opacity: 0.78;
+  border-style: dashed;
+}
+
+.and-item.after {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+}
+
+.and-item-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.and-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 4px 0;
+}
+
+.and-item p {
+  margin: 3px 0 0;
+}
+
+.and-goal {
+  font-size: 11px;
 }
 </style>

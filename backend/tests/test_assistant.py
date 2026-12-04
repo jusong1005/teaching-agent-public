@@ -643,6 +643,34 @@ class TestAssistantApi(unittest.TestCase):
         )
         self.assertEqual(bad.status_code, 400)
 
+    def test_stale_audio_pages_cache_invalidates_on_script_edit(self):
+        from lectio import tts as tts_mod
+
+        cdir = self.out_dir / self.chapter_id
+        audio_dir = cdir / "audio"
+        audio_dir.mkdir(parents=True, exist_ok=True)
+        (audio_dir / "page_001.mp3").write_bytes(b"mp3-1")
+        (audio_dir / "page_002.mp3").write_bytes(b"mp3-2")
+        s1 = (cdir / "讲稿" / "page_001.md").read_text(encoding="utf-8")
+        s2 = (cdir / "讲稿" / "page_002.md").read_text(encoding="utf-8")
+        manifest = {
+            "voice": "qwen:Maia",
+            "rate": "+0%",
+            "items": {
+                "1": {"hash": tts_mod.content_hash(s1, "qwen:Maia", "+0%"), "voice": "qwen:Maia", "rate": "+0%"},
+                "2": {"hash": tts_mod.content_hash(s2, "qwen:Maia", "+0%"), "voice": "qwen:Maia", "rate": "+0%"},
+            },
+        }
+        (audio_dir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+        pages_raw = server._pages_of(server._read_json(cdir / "report.json") or {})
+
+        self.assertEqual(server._stale_audio_pages(cdir, pages_raw), 0)
+        # 命中缓存
+        self.assertEqual(server._stale_audio_pages(cdir, pages_raw), 0)
+        # 修改磁盘讲稿后缓存立即失效，准确检出 1 页过期
+        (cdir / "讲稿" / "page_001.md").write_text(s1 + "（补充课堂示例）", encoding="utf-8")
+        self.assertEqual(server._stale_audio_pages(cdir, pages_raw), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

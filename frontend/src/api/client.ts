@@ -43,7 +43,7 @@ export function fileUrl(path?: string | null): string {
   return path.startsWith('http') ? path : `${API_BASE}${path}`
 }
 
-async function get<T>(path: string, timeoutMs = 6000): Promise<T> {
+async function get<T>(path: string, timeoutMs = 15000): Promise<T> {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
   try {
@@ -1173,8 +1173,8 @@ export interface ExerciseLinkResult extends ExerciseSet {
 export const api = {
   health: (timeoutMs?: number) => get<Health>('/api/health', timeoutMs),
   source: () => get<SourceInfo>('/api/source'),
-  courses: () => get<{ root: string; count: number; courses: CourseSummary[] }>('/api/courses'),
-  course: (id: string) => get<CourseDetail>(`/api/courses/${encodeURIComponent(id)}`),
+  courses: () => get<{ root: string; count: number; courses: CourseSummary[] }>('/api/courses', 30000),
+  course: (id: string) => get<CourseDetail>(`/api/courses/${encodeURIComponent(id)}`, 20000),
   page: (id: string, index: number) => get<PageDetail>(`/api/courses/${encodeURIComponent(id)}/pages/${index}`),
   knowledge: (id: string) => get<Knowledge>(`/api/courses/${encodeURIComponent(id)}/knowledge`),
   saveKnowledge: (id: string, sections: KnowledgeSection[]) =>

@@ -730,12 +730,14 @@ def _course_summary(directory: Path) -> dict[str, Any]:
     video = directory / VIDEO_NAME
     subtitle = directory / "subtitle" / "all.srt"
 
+    notes_dir_count = _count_files(directory / "notes", "page_*.md")
+    audio_count = _count_files(directory / "audio", "page_*.mp3")
     page_count = (
         (report.get("slides") if isinstance(report.get("slides"), int) else 0)
         or len(pages_raw)
         or len(pacing_pages)
         or len(preflight)
-        or _count_files(directory / "notes", "page_*.md")
+        or notes_dir_count
     )
 
     # 视频时长看 pacing.total_seconds；report.total_seconds 是**跑流水线花的时间**（可能只有 0.1 秒）
@@ -748,6 +750,7 @@ def _course_summary(directory: Path) -> dict[str, Any]:
     kp_manifest = _read_json(directory / "videos" / "manifest.json") or {}
     raw_min_sec = kp_manifest.get("minSeconds") if isinstance(kp_manifest, dict) else None
     min_kp_minutes = round(float(raw_min_sec) / 60.0, 2) if isinstance(raw_min_sec, (int, float)) else None
+    shortfall_sec = _shortfall_seconds(pacing)
 
     return {
         "id": directory.name,
@@ -771,7 +774,7 @@ def _course_summary(directory: Path) -> dict[str, Any]:
         "speechRateOutdated": bool(
             declared_rate and abs(declared_rate - speech_rate.STANDARD_CHARS_PER_MIN) / speech_rate.STANDARD_CHARS_PER_MIN > 0.05
         ),
-        "hasAudio": _count_files(directory / "audio", "page_*.mp3") > 0,
+        "hasAudio": audio_count > 0,
         # 现有音频用的音色（音频清单里记的）；编辑器里选的不一样时提示「现有音频是……」
         "audioVoice": str((_read_json(directory / "audio" / "manifest.json") or {}).get("voice") or ""),
         "audioStalePages": _stale_audio_pages(directory, pages_raw),
@@ -783,9 +786,9 @@ def _course_summary(directory: Path) -> dict[str, Any]:
         # 不注水的话内容够讲多少分钟（老产物没有这个字段就是 0，界面不显示）
         "contentMinutes": float(pacing.get("content_minutes") or 0),
         "contentLimited": bool(pacing.get("content_limited")),
-        "shortfallSeconds": round(_shortfall_seconds(pacing), 1),
+        "shortfallSeconds": round(shortfall_sec, 1),
         "shortfallTime": pacing.get("shortfall_time") or (
-            pacing_mod.format_time(_shortfall_seconds(pacing)) if _shortfall_seconds(pacing) else ""),
+            pacing_mod.format_time(shortfall_sec) if shortfall_sec else ""),
         "overPages": int(pacing.get("over_page_count") or len(pacing.get("over_pages") or [])),
         # 超出 10% 以上（与生成流程「需要压缩」同一口径）：界面只标这些
         "severePages": sum(1 for p in (pacing.get("pages") or []) if p.get("severe")),
@@ -798,11 +801,11 @@ def _course_summary(directory: Path) -> dict[str, Any]:
         "reviewResolved": _resolved_flags(directory),
         "reviewPages": sorted({f["page"] for f in flags}),
         "artifacts": {
-            "notes": (directory / "notes.md").exists() or _count_files(directory / "notes", "page_*.md") > 0,
-            "notesDir": _count_files(directory / "notes", "page_*.md"),
+            "notes": (directory / "notes.md").exists() or notes_dir_count > 0,
+            "notesDir": notes_dir_count,
             "speech": (directory / "讲稿.md").exists() or (directory / "讲义.md").exists(),
             "speechDir": _count_files(directory / "讲稿", "page_*.md"),
-            "audio": _count_files(directory / "audio", "page_*.mp3"),
+            "audio": audio_count,
             "audioManifest": (directory / "audio" / "manifest.json").exists(),
             "subtitles": _count_files(directory / "subtitle", "page_*.json"),
             "srt": subtitle.exists(),
@@ -3405,21 +3408,87 @@ def _save_speech_archive(directory: Path, archive: dict[str, str]) -> None:
     _atomic_write(folder / SPEECH_ARCHIVE_FILE, json.dumps(archive, ensure_ascii=False, indent=1))
 
 
+_STALE_AUDIO_CACHE: dict[str, tuple[tuple[Any, ...], int]] = {}
+_STALE_AUDIO_LOCK = threading.Lock()
+
+
+def _file_sig(path: Path) -> tuple[int, int] | None:
+    try:
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
 def _stale_audio_pages(directory: Path, pages_raw: list[dict[str, Any]]) -> int:
-    """统计有多少页讲稿已相对现有音频过期（音频存在时才统计；用于「重新生成视频」前提醒）。"""
+    """统计有多少页讲稿已相对现有音频过期（音频存在时才统计；用于「重新生成视频」前提醒）。
+
+    用单次 `os.scandir` 元数据指纹做内存缓存，并仅在默认口播指纹不匹配时才惰性加载全局读音表，
+    避免多章大课在 `/api/courses` 启动时逐页重复开盘与正则替换导致响应超时。
+    """
     audio_dir = directory / "audio"
     manifest_path = audio_dir / "manifest.json"
-    if not manifest_path.is_file() or not pages_raw:
+    manifest_sig = _file_sig(manifest_path)
+    if manifest_sig is None or not pages_raw:
         return 0
     from lectio import tts as tts_mod
     from lectio.models import Slide
+
+    script_dir = directory / "讲稿"
+    mp3_names: set[str] = set()
+    try:
+        with os.scandir(audio_dir) as it:
+            for entry in it:
+                if entry.name.endswith(".mp3") and entry.is_file():
+                    mp3_names.add(entry.name)
+    except OSError:
+        return 0
+
+    script_meta: dict[str, tuple[int, int]] = {}
+    try:
+        if script_dir.is_dir():
+            with os.scandir(script_dir) as it:
+                for entry in it:
+                    if entry.name.endswith(".md") and entry.is_file():
+                        st = entry.stat()
+                        script_meta[entry.name] = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        pass
+
+    readings_sig = _file_sig(directory / tts_mod.COURSE_READINGS_FILE)
+    pron_sig = _file_sig(paths.ASSETS_DIR / tts_mod.PRONUNCIATION_FILE)
+    pages_sig = hash(
+        tuple(
+            (
+                int(r.get("index") or 0),
+                str(r.get("script") or ""),
+                str(r.get("script_tts") or ""),
+            )
+            for r in pages_raw
+            if isinstance(r, dict)
+        )
+    )
+    cache_key = str(directory)
+    fingerprint = (
+        manifest_sig,
+        readings_sig,
+        pron_sig,
+        len(mp3_names),
+        tuple(sorted(mp3_names)),
+        tuple(sorted(script_meta.items())),
+        pages_sig,
+    )
+    with _STALE_AUDIO_LOCK:
+        cached = _STALE_AUDIO_CACHE.get(cache_key)
+        if cached is not None and cached[0] == fingerprint:
+            return cached[1]
 
     items = tts_mod._load_manifest(manifest_path)
     if not items:
         return 0
     fields = set(Slide.__dataclass_fields__)
     course_table = tts_mod.load_course_readings(directory)
-    pron_table = tts_mod.load_pronunciation()
+    pron_table: dict[str, str] | None = None
     stale = 0
     for raw in pages_raw:
         if not isinstance(raw, dict):
@@ -3428,26 +3497,40 @@ def _stale_audio_pages(directory: Path, pages_raw: list[dict[str, Any]]) -> int:
         if index <= 0:
             continue
         slide = Slide(**{k: v for k, v in raw.items() if k in fields})
-        on_disk = _script_path(directory, index)
-        if on_disk.is_file():
-            disk_body = on_disk.read_text(encoding="utf-8", errors="ignore")
+        script_name = f"page_{index:03d}.md"
+        if script_name in script_meta:
+            on_disk = script_dir / script_name
+            try:
+                disk_body = on_disk.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                disk_body = slide.script_body
             if disk_body != slide.script_body:
                 slide.script = disk_body
                 slide.script_tts = ""
         text_default = tts_mod.speech_text(slide, course_table)
         if not text_default:
             continue
-        mp3 = audio_dir / f"page_{index:03d}.mp3"
+        mp3_name = f"page_{index:03d}.mp3"
         entry = items.get(str(index))
-        if not mp3.is_file() or not isinstance(entry, dict) or not entry.get("hash"):
+        entry_hash = entry.get("hash") if isinstance(entry, dict) else ""
+        if mp3_name not in mp3_names or not entry_hash:
             stale += 1
             continue
-        candidates = [text_default]
-        if pron_table:
-            candidates.append(tts_mod.speech_text(slide, course_table, pron_table))
         voice, rate = str(entry.get("voice") or ""), str(entry.get("rate") or "")
-        if not any(tts_mod.content_hash(t, voice, rate) == entry["hash"] for t in candidates):
-            stale += 1
+        if tts_mod.content_hash(text_default, voice, rate) == entry_hash:
+            continue
+        if pron_table is None:
+            pron_table = tts_mod.load_pronunciation()
+        if pron_table:
+            text_pron = tts_mod.speech_text(slide, course_table, pron_table)
+            if tts_mod.content_hash(text_pron, voice, rate) == entry_hash:
+                continue
+        stale += 1
+
+    with _STALE_AUDIO_LOCK:
+        if len(_STALE_AUDIO_CACHE) >= 256:
+            _STALE_AUDIO_CACHE.clear()
+        _STALE_AUDIO_CACHE[cache_key] = (fingerprint, stale)
     return stale
 
 

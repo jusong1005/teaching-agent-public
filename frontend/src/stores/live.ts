@@ -223,7 +223,7 @@ export const useLiveStore = defineStore('live', {
       if (this.status !== 'online') this.status = 'connecting'
       this.error = ''
       try {
-        this.health = await api.health(3500)
+        this.health = await api.health(6000)
         this.status = 'online'
         await Promise.all([this.loadCourses(), this.loadSource(), this.loadJobKinds(), this.loadJobs(), this.loadImported(), this.loadCatalog()])
         this.knowledgeVersion += 1
@@ -241,7 +241,7 @@ export const useLiveStore = defineStore('live', {
     /** 只重新探测一次（渲染引擎、依赖）：老师刚装好 LibreOffice 时用，不重载课程与任务 */
     async refreshHealth() {
       try {
-        this.health = await api.health(3500)
+        this.health = await api.health(6000)
       } catch {
         /* 连不上就留着上一次的结果 */
       }
@@ -321,7 +321,7 @@ export const useLiveStore = defineStore('live', {
       }
     },
 
-    async loadCourses() {
+    async loadCourses(retryOnTimeout = true): Promise<void> {
       if (this.status !== 'online') return
       try {
         const data = await api.courses()
@@ -349,6 +349,10 @@ export const useLiveStore = defineStore('live', {
           await this.selectCourse(hit.id)
         }
       } catch (error) {
+        if (retryOnTimeout && error instanceof ApiError && error.status === 0) {
+          await new Promise((r) => setTimeout(r, 600))
+          return this.loadCourses(false)
+        }
         this.error = error instanceof ApiError ? error.message : String(error)
       }
     },

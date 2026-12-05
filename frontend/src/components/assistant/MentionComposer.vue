@@ -929,14 +929,17 @@ onBeforeUnmount(() => document.removeEventListener('mousedown', onDocumentClick)
 
 .mc-foot {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 4px 8px;
   padding: 4px 8px 7px 11px;
 }
 
 .mc-hint {
+  min-width: 0;
   font-size: 11px;
+  line-height: 1.45;
 }
 
 .mc-hint code {
@@ -947,6 +950,8 @@ onBeforeUnmount(() => document.removeEventListener('mousedown', onDocumentClick)
 }
 
 .mc-btns {
+  flex: 0 0 auto;
+  margin-left: auto;
   display: inline-flex;
   align-items: center;
   gap: 6px;

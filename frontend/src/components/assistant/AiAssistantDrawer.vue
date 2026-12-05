@@ -21,12 +21,23 @@ import { useAssistantStore } from '@/stores/assistant'
 import { useLiveStore } from '@/stores/live'
 import { useProviderStore } from '@/stores/providers'
 
+const props = withDefaults(
+  defineProps<{
+    /** 内嵌到课件页 / 编辑讲义页的左侧单抽屉中：占满容器，不显示右侧拖拽条与停靠切换 */
+    embedded?: boolean
+  }>(),
+  { embedded: false },
+)
+
+const emit = defineEmits<{ close: [] }>()
+
 const assistant = useAssistantStore()
 const live = useLiveStore()
 const providers = useProviderStore()
 const router = useRouter()
 
 const scrollEl = ref<HTMLElement | null>(null)
+const drawerEl = ref<HTMLElement | null>(null)
 const dragging = ref(false)
 const importFileInput = ref<HTMLInputElement | null>(null)
 
@@ -203,7 +214,7 @@ watch(modelGroups, (groups) => {
 
 // 抽屉打开或切换课程/章节/知识图谱更新时刷新可 @ 索引、对话历史与模板库
 watch(
-  () => [assistant.open, currentGroupId.value, currentChapterId.value, live.knowledgeVersion, live.exerciseVersion] as const,
+  () => [props.embedded || assistant.open, currentGroupId.value, currentChapterId.value, live.knowledgeVersion, live.exerciseVersion] as const,
   ([open, gid, cid]) => {
     if (!open || !live.online) return
     void assistant.loadCatalog(gid, cid, true)
@@ -228,13 +239,19 @@ watch(
   },
 )
 
+function closeDrawer() {
+  assistant.setOpen(false)
+  emit('close')
+}
+
 function startResize(event: MouseEvent) {
   event.preventDefault()
   dragging.value = true
   const startX = event.clientX
-  const startW = assistant.width
+  const startW = drawerEl.value ? Math.round(drawerEl.value.getBoundingClientRect().width) : assistant.width
+  const maxAllowed = Math.min(620, Math.max(320, Math.round(window.innerWidth * 0.42)))
   const move = (e: MouseEvent) => {
-    assistant.setWidth(startW + (startX - e.clientX))
+    assistant.setWidth(Math.min(maxAllowed, startW + (startX - e.clientX)))
   }
   const up = () => {
     dragging.value = false
@@ -645,13 +662,14 @@ function renderMarkdown(raw: string): string {
 
 <template>
   <aside
-    v-if="assistant.open"
+    v-if="props.embedded || assistant.open"
+    ref="drawerEl"
     class="ai-drawer"
-    :class="{ dragging }"
-    :style="{ width: `${assistant.width}px` }"
+    :class="{ dragging, overlay: !props.embedded && assistant.isOverlay, embedded: props.embedded }"
+    :style="props.embedded ? undefined : { width: `min(${assistant.width}px, max(320px, 42vw))` }"
     aria-label="AI 备课共创助手"
   >
-    <div class="ai-resizer" title="左右拖动调整面板宽度" @mousedown="startResize" />
+    <div v-if="!props.embedded" class="ai-resizer" title="左右拖动调整面板宽度" @mousedown="startResize" />
 
     <!-- 顶栏 -->
     <header class="ai-head">
@@ -665,6 +683,18 @@ function renderMarkdown(raw: string): string {
         </div>
       </div>
       <div class="ai-head-ops">
+        <button
+          v-if="!props.embedded"
+          type="button"
+          class="dock-chip-btn"
+          :class="{ pinned: !assistant.isOverlay }"
+          :title="assistant.isOverlay ? '当前：浮层覆盖（不挤压 PPT），点击固定为并排停靠' : '当前：并排停靠，点击切回浮层覆盖'"
+          :aria-label="assistant.isOverlay ? '固定为并排停靠' : '切回浮层覆盖'"
+          @click="assistant.toggleDockMode()"
+        >
+          <AppIcon :name="assistant.isOverlay ? 'pin-off' : 'pin'" :size="13" />
+          <span>{{ assistant.isOverlay ? '浮层' : '停靠' }}</span>
+        </button>
         <button
           type="button"
           class="tpl-chip-btn"
@@ -689,7 +719,7 @@ function renderMarkdown(raw: string): string {
           class="icon-btn"
           title="收起 AI 助手（Ctrl+J）"
           aria-label="收起 AI 助手"
-          @click="assistant.setOpen(false)"
+          @click="closeDrawer"
         >
           <AppIcon name="x" :size="15" />
         </button>
@@ -1312,6 +1342,38 @@ function renderMarkdown(raw: string): string {
   z-index: 20;
 }
 
+.ai-drawer.embedded {
+  width: 100%;
+  height: 100%;
+  flex: 1 1 auto;
+  border-left: 0;
+  box-shadow: none;
+  z-index: 1;
+}
+
+.ai-drawer.overlay {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 60;
+  border-left: 1px solid var(--border-strong);
+  box-shadow: -12px 0 36px rgba(15, 29, 24, 0.14), -2px 0 8px rgba(15, 29, 24, 0.06);
+}
+
+:global(.dark) .ai-drawer.embedded {
+  width: 100%;
+  height: 100%;
+  flex: 1 1 auto;
+  border-left: 0;
+  box-shadow: none;
+  z-index: 1;
+}
+
+.ai-drawer.overlay {
+  box-shadow: -14px 0 42px rgba(0, 0, 0, 0.52), -2px 0 10px rgba(0, 0, 0, 0.3);
+}
+
 .ai-drawer.dragging {
   user-select: none;
 }
@@ -1335,8 +1397,8 @@ function renderMarkdown(raw: string): string {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 10px 12px;
+  gap: 6px;
+  padding: 9px 10px;
   border-bottom: 1px solid var(--border);
   background: var(--bg-surface);
 }
@@ -1370,6 +1432,7 @@ function renderMarkdown(raw: string): string {
   font-size: var(--fs-md);
   font-weight: 600;
   line-height: 1.25;
+  white-space: nowrap;
 }
 
 .ai-scope {
@@ -1907,22 +1970,33 @@ function renderMarkdown(raw: string): string {
   padding: 4px 6px;
 }
 
+.dock-chip-btn,
 .tpl-chip-btn {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 3px 8px;
+  padding: 3px 7px;
   border: 1px solid var(--border);
   border-radius: var(--r-pill);
   background: var(--bg-subtle);
   color: var(--text-2);
   font-size: 11.5px;
+  white-space: nowrap;
   cursor: pointer;
+  transition: border-color var(--dur-fast), color var(--dur-fast), background-color var(--dur-fast);
 }
 
+.dock-chip-btn:hover,
 .tpl-chip-btn:hover {
   border-color: var(--accent);
   color: var(--accent);
+}
+
+.dock-chip-btn.pinned {
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
 }
 
 .ai-tool-row {
@@ -1933,6 +2007,7 @@ function renderMarkdown(raw: string): string {
 }
 
 .model-pick {
+  flex: 1 1 auto;
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -1947,13 +2022,15 @@ function renderMarkdown(raw: string): string {
 }
 
 .model-select {
+  flex: 1 1 auto;
+  min-width: 0;
   border: 0;
   background: transparent;
   color: var(--text-1);
   font-size: 11px;
   font-family: inherit;
   outline: none;
-  max-width: 210px;
+  max-width: 100%;
   text-overflow: ellipsis;
   cursor: pointer;
 }

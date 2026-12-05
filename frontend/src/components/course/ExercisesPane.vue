@@ -174,14 +174,15 @@ function togglePreview() {
   setPreviewOpen(!previewOpen.value, true)
 }
 
-// 窄屏下展开右侧 AI 助手时自动临时收起中间课件预览，避免三栏挤压；关闭助手时自动恢复
+// 窄屏下展开右侧「并排停靠」的 AI 助手时自动临时收起中间课件预览，避免三栏挤压；关闭或切浮层时自动恢复
 watch(
-  () => assistant.open,
-  (open) => {
-    if (open && previewOpen.value && typeof window !== 'undefined' && window.innerWidth < 1520) {
+  () => [assistant.open, assistant.isOverlay] as const,
+  ([open, overlay]) => {
+    const dockedOpen = open && !overlay
+    if (dockedOpen && previewOpen.value && typeof window !== 'undefined' && window.innerWidth < 1520) {
       previewOpen.value = false
       autoHiddenByAssistant = true
-    } else if (!open && autoHiddenByAssistant) {
+    } else if (!dockedOpen && autoHiddenByAssistant) {
       previewOpen.value = true
       autoHiddenByAssistant = false
     }
@@ -1144,7 +1145,7 @@ void load()
 <template>
   <EmptyState v-if="!chapters.length" icon="list-tree" title="本课程暂无已生成的课件" />
 
-  <div v-else class="ex" :class="{ 'no-preview': !previewOpen }">
+  <div v-else class="ex" :class="{ 'no-preview': !(previewOpen && (items.length > 0 || Boolean(selected))) }">
     <div class="ex-list">
       <div class="toolbar">
         <div class="toolbar-left">
@@ -1206,6 +1207,7 @@ void load()
         </div>
         <div class="toolbar-ops">
           <button
+            v-if="items.length > 0 || Boolean(selected)"
             type="button"
             class="preview-toggle-btn"
             :class="previewOpen ? 'is-open' : 'is-closed'"
@@ -1918,7 +1920,7 @@ void load()
     </div>
 
     <button
-      v-if="!previewOpen"
+      v-if="!previewOpen && (items.length > 0 || Boolean(selected))"
       type="button"
       class="preview-edge-tab"
       title="点击展开右侧课件与讲义预览"
@@ -1929,7 +1931,7 @@ void load()
       <span>课件预览</span>
     </button>
 
-    <aside v-if="previewOpen" class="ex-side">
+    <aside v-if="previewOpen && (items.length > 0 || Boolean(selected))" class="ex-side">
       <div v-if="selected" class="side-frame">
         <PagePreview
           :chapter-id="selected.chapterId"

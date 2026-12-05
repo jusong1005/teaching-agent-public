@@ -18,6 +18,7 @@ import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vu
 import { ElMessage, ElMessageBox } from 'element-plus'
 
 import AppIcon from '@/components/AppIcon.vue'
+import AiAssistantDrawer from '@/components/assistant/AiAssistantDrawer.vue'
 import ReadingsDialog from '@/components/ReadingsDialog.vue'
 import VoiceCloneDialog from '@/components/VoiceCloneDialog.vue'
 import VoicePreviewButton from '@/components/VoicePreviewButton.vue'
@@ -31,11 +32,13 @@ import { createWheelPager, stopScrollableCardWheel as onCardWheel } from '@/lib/
 import { useAssistantStore } from '@/stores/assistant'
 import { useLiveStore } from '@/stores/live'
 import { useProviderStore } from '@/stores/providers'
+import { useUiStore } from '@/stores/ui'
 import { normalizeVoiceInput, pickVoice, voiceDisplayName, voiceEngine } from '@/lib/voices'
 
 const live = useLiveStore()
 const assistant = useAssistantStore()
 const providerStore = useProviderStore()
+const ui = useUiStore()
 const route = useRoute()
 const router = useRouter()
 
@@ -45,7 +48,7 @@ const page = computed(() => live.page)
 const pageNo = computed(() => page.value?.index ?? Number(route.params.pageNo ?? 1))
 const currentRow = computed(() => pages.value.find((r) => r.index === pageNo.value))
 
-/** 翻页（键盘、搜索跳转）后，左侧缩略图跟着滚到当前页 */
+/** 翻页（键盘、搜索跳转）或打开左侧「页面」抽屉后，缩略图跟着滚到当前页 */
 watch(
   [pageNo, () => live.detail?.pageRows?.length],
   () => void nextTick(() => document.querySelector('.thumbs .thumb.on')?.scrollIntoView({ block: 'nearest' })),
@@ -94,7 +97,7 @@ function goWorkspace(targetTab: WorkspaceTab) {
 
 function askCurrentPageWithAi(mode: 'ask' | 'rewrite' = 'ask') {
   if (!courseId.value || !pageNo.value) {
-    assistant.toggle()
+    openDrawer('ai')
     return
   }
   const topic = currentRow.value?.topic?.trim() || ''
@@ -112,6 +115,7 @@ function askCurrentPageWithAi(mode: 'ask' | 'rewrite' = 'ask') {
     },
     { mode, ...(mode === 'rewrite' ? { target } : {}) },
   )
+  activeDrawer.value = 'ai'
 }
 
 /* ------------------------------------------------------------ 划词局部 AI 精修（讲义 / 讲稿通用） */
@@ -344,16 +348,56 @@ watch([courseId, pageNo], () => stopPageAudio())
  */
 const NOTES_MIN = 300
 const NOTES_KEY = 'ta.editor.notesWidth'
-const notesWidth = ref(Math.max(NOTES_MIN, Number(localStorage.getItem(NOTES_KEY)) || 440))
+const notesWidth = ref(Math.max(NOTES_MIN, Number(localStorage.getItem(NOTES_KEY)) || 460))
 const dragging = ref(false)
 
-/** 左侧幻灯片栏收起/展开：每次进入编辑讲义默认展开（避免历史 localStorage 记成收起导致找不到预览栏）；当前页仍可临时收起 */
-const railOpen = ref(true)
+/** 左侧悬浮引导条与唯一悬浮卡片抽屉（默认全收起：页面 / 生成 / AI） */
+type EditorDrawer = 'pages' | 'gen' | 'ai'
+const activeDrawer = ref<EditorDrawer | null>(assistant.open ? 'ai' : null)
+
+function openDrawer(kind: EditorDrawer) {
+  if (activeDrawer.value === kind) {
+    closeDrawer()
+    return
+  }
+  activeDrawer.value = kind
+  if (kind === 'ai') {
+    if (!assistant.open) assistant.setOpen(true)
+  } else if (assistant.open) {
+    assistant.setOpen(false)
+  }
+  if (kind === 'pages') {
+    void nextTick(() => document.querySelector('.thumbs .thumb.on')?.scrollIntoView({ block: 'nearest' }))
+  }
+}
+
+function closeDrawer() {
+  const wasAi = activeDrawer.value === 'ai'
+  activeDrawer.value = null
+  if (wasAi && assistant.open) assistant.setOpen(false)
+}
+
+watch(
+  () => assistant.open,
+  (open) => {
+    if (open) {
+      activeDrawer.value = 'ai'
+    } else if (activeDrawer.value === 'ai') {
+      activeDrawer.value = null
+    }
+  },
+)
+
+function editorAvailableWidth(): number {
+  const railW = ui.showRail ? 52 : 0
+  return Math.max(360, window.innerWidth - railW - assistant.occupiedWidth)
+}
 
 function clampNotes(px: number) {
-  // ≤1400px 时 CSS 把讲义列封顶在 34vw（给幻灯片留地方），拖动上限跟着一致，免得拖了没反应
-  const share = window.innerWidth <= 1400 ? 0.34 : 0.62
-  const upper = Math.min(900, Math.round(window.innerWidth * share))
+  // 容器 ≤1200px 时 CSS 把讲义列封顶在 38cqw（给幻灯片留地方），拖动上限跟着一致
+  const avail = editorAvailableWidth()
+  const share = avail <= 1200 ? 0.38 : 0.56
+  const upper = Math.min(820, Math.round(avail * share))
   return Math.max(NOTES_MIN, Math.min(upper, Math.round(px)))
 }
 
@@ -431,7 +475,10 @@ watch(
   { immediate: true },
 )
 
+let releaseEmbeddedHost: (() => void) | null = null
+
 onMounted(() => {
+  releaseEmbeddedHost = assistant.registerEmbeddedHost()
   if (live.status === 'idle') void live.connect()
   if (!live.jobKinds.length) void live.loadJobKinds()
   void live.loadJobs()
@@ -441,6 +488,8 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  releaseEmbeddedHost?.()
+  releaseEmbeddedHost = null
   stopPageAudio()
   window.removeEventListener('keydown', onKeydown)
   window.removeEventListener('beforeunload', onBeforeUnload)
@@ -493,6 +542,12 @@ function onKeydown(event: KeyboardEvent) {
   const target = event.target as HTMLElement | null
   const typing = !!target && (['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) || target.isContentEditable)
   const mod = event.ctrlKey || event.metaKey
+
+  if (!mod && !event.altKey && !event.shiftKey && event.key === 'Escape' && activeDrawer.value && !typing && !hasOpenDialog()) {
+    event.preventDefault()
+    closeDrawer()
+    return
+  }
 
   // ← / → 翻页：正在输入、弹窗打开、或焦点在分隔条上时不抢键
   if (!mod && !event.altKey && !event.shiftKey && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {
@@ -919,19 +974,16 @@ const dirtyLevel = computed(() => {
   return Boolean(course?.sectionLevel) && course?.sectionLevel !== sectionLevel.value
 })
 
-/** 生成参数抽屉：默认收起，给舞台多留 ~120px 垂直空间 */
-const paramsOpen = ref(false)
 const hasPendingParams = computed(() => {
   if (voiceDirty.value) return true
   return Boolean(total.value && !preflightOnly.value && (dirtyTime.value || dirtyLevel.value))
 })
-const showParamDot = computed(() => Boolean(hasPendingParams.value || (total.value && !preflightOnly.value) || voiceOptions.value.length))
-const paramsToggleTitle = computed(() => {
-  if (voiceDirty.value) return '音色已改，需重新生成音频'
-  if (total.value && !preflightOnly.value && dirtyTime.value) return '时长参数已改，重新生成讲稿后生效'
-  if (total.value && !preflightOnly.value && dirtyLevel.value) return '分段层级已改，重新生成讲稿后生效'
-  const vName = voiceDisplayName(voice.value)
-  return vName ? `展开生成参数（当前音色：${vName}）` : '展开生成参数'
+const genDockTitle = computed(() => {
+  if (running.value) return `任务运行中：${running.value.title}`
+  if (voiceDirty.value) return '整章生成与参数（音色已改，需重新生成音频）'
+  if (total.value && !preflightOnly.value && dirtyTime.value) return '整章生成与参数（时长已改，重新生成讲稿后生效）'
+  if (total.value && !preflightOnly.value && dirtyLevel.value) return '整章生成与参数（分段层级已改）'
+  return '整章批量生成与时长 / 音色参数'
 })
 
 /** 章节号：从课程名里抠（「第5章 数字视频技术与应用」→ 5） */
@@ -1165,115 +1217,345 @@ async function stop() {
 
 <template>
   <div class="editor-shell">
-    <!-- 顶部课程工作区栏：与课程页保持同一排切换入口，左侧放幻灯片栏折叠按钮 -->
+    <!-- 顶部课程工作区栏：与课件页同构，精简多余入口 -->
     <header class="ws-head">
       <div class="ws-head-left">
-        <button
-          type="button"
-          class="side-toggle"
-          :class="{ on: railOpen, collapsed: !railOpen }"
-          :aria-expanded="railOpen"
-          :title="railOpen ? '收起幻灯片栏' : '展开幻灯片栏'"
-          :aria-label="railOpen ? '收起幻灯片栏' : '展开幻灯片栏'"
-          @click="railOpen = !railOpen"
-        >
-          <AppIcon name="panel" :size="15" />
-          <span v-if="!railOpen" class="side-toggle-label">幻灯片</span>
-        </button>
         <span class="ws-title" :title="workspaceTitle">{{ workspaceTitle }}</span>
         <span v-if="workspaceSub" class="ws-sub" :title="pptFileName">{{ workspaceSub }}</span>
         <span class="chip chip--accent">编辑讲义</span>
       </div>
       <div class="ws-head-actions">
-        <el-button size="small" :type="assistant.open ? 'primary' : 'default'" :plain="!assistant.open" @click="askCurrentPageWithAi">
-          <AppIcon name="sparkles" :size="13" /> @ 问 AI
-        </el-button>
         <el-button size="small" @click="goWorkspace('slides')">
           <AppIcon name="arrow-left" :size="13" /> 返回课件
         </el-button>
       </div>
     </header>
 
-    <div class="editor-page" :class="{ dragging, 'rail-off': !railOpen }" :style="{ '--notes-w': `${notesWidth}px` }">
-    <!-- 左：真实页列表 -->
-    <aside class="rail">
-      <div class="rail-head">
-        <span class="panel-label">幻灯片</span>
-        <span class="mono num count">{{ total }}</span>
-        <button
-          v-if="reviewPageCount"
-          type="button"
-          class="rail-rv-filter num"
-          :class="{ on: reviewOnly }"
-          :aria-pressed="reviewOnly"
-          :title="reviewOnly ? '点击显示全部幻灯片' : `只看 ${reviewPageCount} 页待复核幻灯片`"
-          @click="reviewOnly = !reviewOnly"
-        >
-          <AppIcon name="triangle-alert" :size="11" />
-          <span>待复核 {{ reviewPageCount }}</span>
-        </button>
-        <span class="spacer" />
-        <button
-          type="button"
-          class="rail-collapse"
-          title="收起幻灯片栏"
-          aria-label="收起幻灯片栏"
-          @click="railOpen = false"
-        >
-          <AppIcon name="chevron-left" :size="14" />
-        </button>
-      </div>
-      <div class="thumbs">
-        <p v-if="!total" class="rail-empty muted">暂无页面</p>
-        <template v-for="(g, gi) in groups" :key="`${gi}-${g.section}`">
-          <div v-if="g.section" class="group" :title="g.section">{{ g.section }}</div>
+    <div class="editor-page" :class="{ dragging }" :style="{ '--notes-w': `${notesWidth}px` }">
+      <!-- 左侧悬浮引导条：页面 / 生成 / AI（默认全收起，点击弹出紧贴引导条的悬浮卡片） -->
+      <aside class="guide-dock-col" aria-label="编辑讲义工具引导">
+        <div class="guide-dock">
           <button
-            v-for="row in g.pages"
-            :key="row.index"
             type="button"
-            class="thumb"
-            :class="{ on: row.index === pageNo, 'has-review': (row.review?.length ?? 0) > 0 }"
-            @click="go(row.index)"
+            class="dock-item"
+            :class="{ on: activeDrawer === 'pages' }"
+            :aria-pressed="activeDrawer === 'pages'"
+            :title="`页面缩略图列表（共 ${total} 页）`"
+            @click="openDrawer('pages')"
           >
-            <span class="no num">{{ String(row.index).padStart(2, '0') }}</span>
-            <span class="sheet">
-              <!-- 真渲染图（API 的 pageRows 里就带 imageUrl）。以前这里是几条灰色骨架，
-                   老师找"第 12 页那张图"只能靠标题猜。loading=lazy：39 页不会一起下载。 -->
-              <img
-                v-if="row.imageUrl"
-                class="thumb-img"
-                :src="fileUrl(row.imageUrl)"
-                :alt="`第 ${row.index} 页`"
-                :title="row.topic || `第 ${row.index} 页`"
-                loading="lazy"
-                decoding="async"
-              />
-              <template v-else>
-                <b :title="row.topic || `第 ${row.index} 页`">{{ row.topic || `第 ${row.index} 页` }}</b>
-                <i class="line" />
-                <i class="line short" />
-              </template>
-            </span>
-            <span class="badges">
-              <span
-                v-if="row.review?.length"
-                class="badge-rv num"
-                :title="row.review.map((f) => `${f.kind}：${f.detail}`).join('\n')"
-              >
-                复核{{ row.review.length > 1 ? row.review.length : '' }}
-              </span>
-              <span v-if="row.usedVision" class="badge-ico" title="已使用视觉模型解析">
-                <AppIcon name="eye" :size="11" />
-              </span>
-              <!-- 只标超出 10% 以上的页：10% 以内生成流程本来就不压缩，标出来只会让人以为出了问题 -->
-              <span v-if="row.severe" class="dot warn" title="超出字数上限 10% 以上" />
-            </span>
+            <AppIcon name="layout-grid" :size="17" />
+            <span>页面</span>
+            <span v-if="reviewPageCount" class="dock-dot" :title="`${reviewPageCount} 页待复核`" />
           </button>
-        </template>
-      </div>
-    </aside>
+          <button
+            type="button"
+            class="dock-item"
+            :class="{ on: activeDrawer === 'gen' }"
+            :aria-pressed="activeDrawer === 'gen'"
+            :title="genDockTitle"
+            @click="openDrawer('gen')"
+          >
+            <AppIcon name="sliders" :size="17" />
+            <span>生成</span>
+            <span v-if="running || hasPendingParams" class="dock-dot" :class="{ live: Boolean(running) }" />
+          </button>
+          <span class="dock-div" aria-hidden="true" />
+          <button
+            type="button"
+            class="dock-item dock-item--ai"
+            :class="{ on: activeDrawer === 'ai' }"
+            :aria-pressed="activeDrawer === 'ai'"
+            title="AI 备课助手（快捷键 Ctrl+J）"
+            @click="openDrawer('ai')"
+          >
+            <AppIcon name="sparkles" :size="17" />
+            <span>AI</span>
+          </button>
+        </div>
+      </aside>
 
-    <!-- 中：完整的幻灯片 + 统一控制条 + 本页指标与生成操作 -->
+      <!-- 左侧唯一悬浮卡片抽屉（零挤压 PPT，且完全不遮挡右侧讲义编辑区） -->
+      <aside
+        v-if="activeDrawer"
+        class="ed-float-drawer"
+        :class="`ed-float-drawer--${activeDrawer}`"
+        :aria-label="activeDrawer === 'pages' ? '幻灯片列表' : activeDrawer === 'gen' ? '整章生成与参数' : 'AI 备课助手'"
+      >
+        <!-- 页面抽屉 -->
+        <template v-if="activeDrawer === 'pages'">
+          <div class="rail-head">
+            <span class="panel-label">幻灯片</span>
+            <span class="mono num count">{{ total }}</span>
+            <button
+              v-if="reviewPageCount"
+              type="button"
+              class="rail-rv-filter num"
+              :class="{ on: reviewOnly }"
+              :aria-pressed="reviewOnly"
+              :title="reviewOnly ? '点击显示全部幻灯片' : `只看 ${reviewPageCount} 页待复核幻灯片`"
+              @click="reviewOnly = !reviewOnly"
+            >
+              <AppIcon name="triangle-alert" :size="11" />
+              <span>待复核 {{ reviewPageCount }}</span>
+            </button>
+            <span class="spacer" />
+            <button
+              type="button"
+              class="rail-collapse"
+              title="收起幻灯片列表（Esc）"
+              aria-label="收起幻灯片列表"
+              @click="closeDrawer"
+            >
+              <AppIcon name="x" :size="14" />
+            </button>
+          </div>
+          <div class="thumbs">
+            <p v-if="!total" class="rail-empty muted">暂无页面</p>
+            <template v-for="(g, gi) in groups" :key="`${gi}-${g.section}`">
+              <div v-if="g.section" class="group" :title="g.section">{{ g.section }}</div>
+              <button
+                v-for="row in g.pages"
+                :key="row.index"
+                type="button"
+                class="thumb"
+                :class="{ on: row.index === pageNo, 'has-review': (row.review?.length ?? 0) > 0 }"
+                @click="go(row.index)"
+              >
+                <span class="no num">{{ String(row.index).padStart(2, '0') }}</span>
+                <span class="sheet">
+                  <img
+                    v-if="row.imageUrl"
+                    class="thumb-img"
+                    :src="fileUrl(row.imageUrl)"
+                    :alt="`第 ${row.index} 页`"
+                    :title="row.topic || `第 ${row.index} 页`"
+                    loading="lazy"
+                    decoding="async"
+                  />
+                  <template v-else>
+                    <b :title="row.topic || `第 ${row.index} 页`">{{ row.topic || `第 ${row.index} 页` }}</b>
+                    <i class="line" />
+                    <i class="line short" />
+                  </template>
+                </span>
+                <span class="badges">
+                  <span
+                    v-if="row.review?.length"
+                    class="badge-rv num"
+                    :title="row.review.map((f) => `${f.kind}：${f.detail}`).join('\n')"
+                  >
+                    复核{{ row.review.length > 1 ? row.review.length : '' }}
+                  </span>
+                  <span v-if="row.usedVision" class="badge-ico" title="已使用视觉模型解析">
+                    <AppIcon name="eye" :size="11" />
+                  </span>
+                  <span v-if="row.severe" class="dot warn" title="超出字数上限 10% 以上" />
+                </span>
+              </button>
+            </template>
+          </div>
+        </template>
+
+        <!-- 整章生成与参数抽屉（原 PPT 底部大面板完整收纳至此） -->
+        <template v-else-if="activeDrawer === 'gen'">
+          <div class="rail-head">
+            <span class="gen-drawer-title">整章生成与参数</span>
+            <span class="spacer" />
+            <button
+              type="button"
+              class="rail-collapse"
+              title="收起生成设置（Esc）"
+              aria-label="收起生成设置"
+              @click="closeDrawer"
+            >
+              <AppIcon name="x" :size="14" />
+            </button>
+          </div>
+          <div class="gen-drawer-body">
+            <section class="gen-card">
+              <div class="gen-card-head">
+                <span>批量任务</span>
+                <template v-if="total && !preflightOnly">
+                  <span v-if="dirtyTime" class="chip chip--warn" title="参数已保存；重新生成后才会用到">已修改，未生效</span>
+                  <span
+                    v-else-if="dirtyLevel"
+                    class="chip chip--warn"
+                    :title="`重新生成讲稿后${levelName(sectionLevel)}分组`"
+                  >现有讲稿{{ levelShort(live.currentCourse?.sectionLevel) }}分组</span>
+                  <span v-else class="chip chip--ok">与生成结果一致</span>
+                </template>
+              </div>
+              <el-button
+                size="small"
+                type="primary"
+                class="gen-primary-btn"
+                :loading="starting === 'full'"
+                :disabled="!!running"
+                title="依次生成讲义与讲稿、合成音频、合成视频；未勾选忽略缓存时已完成部分会自动复用"
+                @click="run('full', { withTime: true })"
+              >
+                <AppIcon name="film" :size="13" /> 一键生成到视频<em class="paid">计费</em>
+              </el-button>
+              <div class="gen-sub-grid">
+                <el-button
+                  size="small"
+                  type="primary"
+                  plain
+                  :loading="starting === 'notes'"
+                  :disabled="!!running"
+                  @click="run('notes', { withTime: true })"
+                >
+                  <AppIcon name="wand" :size="13" />
+                  {{ !total || preflightOnly ? '生成讲义讲稿' : '重做讲义讲稿' }}<em class="paid">计费</em>
+                </el-button>
+                <el-button
+                  size="small"
+                  type="primary"
+                  plain
+                  :loading="starting === 'media'"
+                  :disabled="!!running || !total || preflightOnly"
+                  title="按最新讲稿与所选音色合成音频（未改动页自动复用），并接着合成微课视频"
+                  @click="run('media')"
+                >
+                  <AppIcon name="monitor-play" :size="13" /> {{ mediaLabel }}<em class="paid">计费</em>
+                </el-button>
+              </div>
+              <el-button size="small" class="gen-wide-btn" :disabled="!total || preflightOnly" @click="readingsOpen = true">
+                <AppIcon name="languages" :size="13" /> 专有名词与多音字读音表
+              </el-button>
+            </section>
+
+            <section class="gen-card">
+              <div class="gen-card-head">
+                <span>分段与时长参数</span>
+                <span v-if="kpMode && total && !preflightOnly && live.currentCourse?.time" class="muted num">
+                  预计 {{ live.currentCourse.time }}
+                </span>
+              </div>
+              <div class="gen-param-row">
+                <span class="rb-key">分段方式</span>
+                <el-select v-model="sectionLevel" size="small" class="level-select">
+                  <el-option :value="2" :label="levelName(2)" />
+                  <el-option :value="3" :label="levelName(3)" />
+                  <el-option :value="4" label="按知识点" />
+                </el-select>
+              </div>
+              <div v-if="!kpMode" class="gen-param-row">
+                <span class="rb-key">目标时长</span>
+                <span class="gen-param-ctl">
+                  <el-input-number v-model="targetMinutes" :value-on-clear="45" :min="1" :max="600" size="small" controls-position="right" class="num-w-md" />
+                  <span class="rb-unit">分钟</span>
+                </span>
+              </div>
+              <div v-if="kpMode" class="gen-param-row" title="短于此时长的知识点自动并入同节相邻知识点；设为 0 表示不合并">
+                <span class="rb-key">单知识点下限</span>
+                <span class="gen-param-ctl">
+                  <el-input-number v-model="minKpMinutes" :value-on-clear="1" :min="0" :max="30" :step="0.5" size="small" controls-position="right" class="num-w-sm" />
+                  <span class="rb-unit">分钟</span>
+                </span>
+              </div>
+              <div class="gen-param-row">
+                <span class="rb-key">{{ sectionLevel === 4 ? '单知识点上限' : '单节上限' }}</span>
+                <span class="gen-param-ctl">
+                  <el-input-number v-model="sectionMinutes" :value-on-clear="3" :min="0.5" :max="120" :step="0.5" size="small" controls-position="right" class="num-w-sm" />
+                  <span class="rb-unit">分钟</span>
+                </span>
+              </div>
+              <div class="gen-param-row">
+                <span class="rb-key">口播语速</span>
+                <span class="gen-param-ctl">
+                  <el-input-number v-model="speechRate" :value-on-clear="244" :min="60" :max="600" :step="1" size="small" controls-position="right" class="num-w-sm" />
+                  <span class="rb-unit">字/分</span>
+                </span>
+              </div>
+              <div class="gen-voice-block">
+                <div class="gen-param-row">
+                  <span class="rb-key">语音音色</span>
+                  <template v-if="voiceOptions.length">
+                    <span class="gen-param-ctl">
+                      <el-select
+                        v-model="voice"
+                        size="small"
+                        class="voice-select"
+                        :filterable="providerStore.ttsEngine === 'openai'"
+                        :allow-create="providerStore.ttsEngine === 'openai'"
+                        default-first-option
+                        @change="onVoiceChange"
+                      >
+                        <el-option v-for="v in voiceOptions" :key="v.id" :value="v.id" :label="v.name">
+                          <span class="voice-opt">
+                            <span>{{ v.name }}</span>
+                            <span class="voice-opt-tags">
+                              <span v-if="v.cloned" class="voice-opt-clone">我的声音</span>
+                              <span v-if="v.id === providerStore.defaultVoice" class="voice-opt-default">默认</span>
+                            </span>
+                          </span>
+                        </el-option>
+                      </el-select>
+                      <VoicePreviewButton :voice="voice" />
+                    </span>
+                  </template>
+                  <span v-else class="chip chip--warn" :title="providerStore.ttsProblem">未配置语音合成</span>
+                </div>
+                <div v-if="voiceOptions.length" class="gen-voice-ops">
+                  <span v-if="isDefaultVoice" class="chip chip--outline" title="新建或未单独指定音色的章节默认使用此音色">默认音色</span>
+                  <el-button
+                    v-else
+                    size="small"
+                    text
+                    type="primary"
+                    class="voice-default-btn"
+                    :loading="savingDefaultVoice"
+                    @click="setAsDefaultVoice"
+                  >设为默认</el-button>
+                  <el-button
+                    v-if="providerStore.ttsEngine === 'qwen' && providerStore.ttsReady"
+                    size="small"
+                    text
+                    class="voice-clone-btn"
+                    title="录制或上传 10~20 秒清晰人声，复刻为个人专属音色"
+                    @click="cloneOpen = true"
+                  >
+                    <AppIcon name="mic" :size="13" /> 复刻声音
+                  </el-button>
+                  <span
+                    v-if="voiceDirty"
+                    class="chip chip--warn"
+                    :title="`重新生成音频后换成${voiceDisplayName(voice)}`"
+                  >现有音频：{{ voiceDisplayName(live.currentCourse?.audioVoice) }}</span>
+                </div>
+              </div>
+              <span v-if="settingsSaved" class="saved-hint">{{ settingsSaved }}</span>
+            </section>
+
+            <section class="gen-card">
+              <div class="gen-card-head"><span>高级选项</span></div>
+              <el-checkbox
+                v-model="mergeChapterVideo"
+                size="small"
+                title="勾选后除按知识点微课短视频外，额外合并一份整章单文件 video.mp4"
+              >
+                同时合并整章单文件视频
+              </el-checkbox>
+              <el-checkbox v-model="qualityCheck" size="small">生成后执行质量检查</el-checkbox>
+              <el-checkbox v-model="noResume" size="small" title="忽略已生成的讲义与讲稿缓存，强制全部重新生成">忽略缓存强制重算</el-checkbox>
+              <p class="gen-micro-note">
+                <template v-if="minKpMinutes > 0">
+                  默认按知识点生成独立微课（≥{{ minKpMinutes }}分钟独立成片，&lt;{{ minKpMinutes }}分钟并入同节相邻知识点）。
+                </template>
+                <template v-else>
+                  默认按知识点独立成片（不合并短知识点）。
+                </template>
+              </p>
+            </section>
+          </div>
+        </template>
+
+        <!-- AI 备课助手抽屉 -->
+        <AiAssistantDrawer v-else-if="activeDrawer === 'ai'" embedded @close="closeDrawer" />
+      </aside>
+
+    <!-- 中：超大完整幻灯片 + 动态任务进度条 + 合并极简单行底栏 -->
     <main class="stage-col">
       <div class="stage" @wheel="onStageWheel">
         <!-- 没有逐页数据：合并文本抽取与画面渲染为一个免费入口，完成后即可直接看 PPT -->
@@ -1339,286 +1621,106 @@ async function stop() {
         </div>
       </div>
 
-      <!-- 翻页与试听控制条：与「课件」页控制条同构 -->
-      <div class="controls">
-        <div class="ctrl-transport">
-          <el-button size="small" title="上一页（← / 滚轮上）" :disabled="pageNo <= 1" @click="go(pageNo - 1)">
-            <AppIcon name="skip-back" :size="14" />
-          </el-button>
-          <el-button
-            v-if="pageAudioUrl"
-            size="small"
-            :type="pageAudioPlaying ? 'primary' : 'default'"
-            :plain="pageAudioPlaying"
-            @click="togglePageAudio"
-          >
-            <AppIcon :name="pageAudioPlaying ? 'pause' : 'volume'" :size="14" />
-            {{ pageAudioPlaying ? `暂停（${formatDuration(pageAudioTime)}）` : '试听本页音频' }}
-          </el-button>
-          <el-button size="small" title="下一页（→ / 滚轮下）" :disabled="total ? pageNo >= total : true" @click="go(pageNo + 1)">
-            <AppIcon name="skip-forward" :size="14" />
-          </el-button>
-        </div>
-        <span class="where" :title="[whereLabel, page?.topic].filter(Boolean).join(' · ') || undefined">
-          <span class="where-pg num"><b>{{ pageNo }}</b><span class="muted"> / {{ total }}</span></span>
-          <span v-if="currentRow?.pageKind && currentRow.pageKind !== 'content'" class="chip chip--accent">{{ currentRow.pageKindLabel }}</span>
-          <span v-if="whereLabel" class="muted" :title="whereLabel"> · {{ whereLabel }}</span>
-          <span v-if="page?.topic" class="topic" :title="page.topic"> · {{ page.topic }}</span>
+      <!-- 仅在有任务运行时动态显示紧凑进度条，空闲时不占高度 -->
+      <div v-if="running" class="rb-live">
+        <span class="chip chip--accent">{{ running.title }}</span>
+        <span class="mono live-stage">{{ running.progress.stage || '启动中' }}</span>
+        <span class="num live-pages">
+          {{ running.progress.done ?? 0 }}/{{ running.progress.total ?? '?' }} 页
         </span>
-        <span class="spacer" />
-        <span v-if="preflightOnly" class="chip chip--warn">未生成讲义</span>
         <span
-          v-else-if="page"
-          class="chip"
-          :class="page.severe ? 'chip--danger' : page.over ? 'chip--warn' : 'chip--ok'"
-        >
-          {{ page.severe ? '超出 10% 以上' : page.over ? '略超（10% 以内）' : '正常' }}
-        </span>
+          v-if="(running.promptTokens ?? 0) + (running.completionTokens ?? 0) > 0"
+          class="num live-cost"
+        >{{ formatCount(running.promptTokens ?? 0) }} 输入 · {{ formatCount(running.completionTokens ?? 0) }} 输出</span>
+        <el-progress
+          :percentage="running.progress.percent ?? 0"
+          :stroke-width="6"
+          :show-text="false"
+          style="flex: 1; min-width: 80px"
+        />
+        <el-button size="small" @click="stop">停止</el-button>
       </div>
+      <p v-for="j in live.otherJobs" :key="j.id" class="other-job muted">
+        另一门课正在运行：{{ j.courseId }} · {{ j.title }}
+        <span v-if="j.progress.total" class="num">{{ j.progress.done ?? 0 }}/{{ j.progress.total }}</span>
+      </p>
 
-      <div class="under">
-        <!-- 本页指标：一行紧凑的遥测条，不抢舞台空间（没有页时不显示一堆 0） -->
-        <div v-if="page" class="metrics-line">
-          <div class="metrics-items">
-            <span v-if="preflightOnly" class="m"><em>文本</em><b class="num">{{ page?.textChars ?? 0 }}</b> 字</span>
-            <span class="m"><em>讲义</em><b class="num">{{ page?.notesChars ?? 0 }}</b> 字</span>
-            <span class="m"><em>讲稿</em><b class="num">{{ page?.chars ?? 0 }}</b> 字</span>
-            <span class="m"><em>上限</em><b class="num">{{ page?.budget ?? 0 }}</b> 字</span>
-            <span class="m"><em>时长</em><b class="num">{{ formatDuration(page?.seconds ?? 0) }}</b></span>
-            <span class="m"><em>字幕</em><b class="num">{{ page?.subtitles ?? 0 }}</b> 条</span>
-            <span v-if="page?.needsVision" class="chip chip--outline">需视觉模型</span>
-            <span v-if="page?.usedVision" class="chip chip--outline">已用视觉模型</span>
-            <span v-for="(r, i) in page?.review ?? []" :key="i" class="chip chip--warn" :title="r.detail">
-              质量检查·{{ r.kind }}
-            </span>
-          </div>
+      <audio
+        v-if="pageAudioUrl"
+        ref="pageAudioEl"
+        class="hidden-audio"
+        :src="pageAudioUrl"
+        preload="none"
+        @timeupdate="onPageAudioTime"
+        @ended="stopPageAudio"
+      />
+
+      <!-- 合并后的极简单行底栏：翻页 + 试听本页 + 核心指标与状态 -->
+      <div class="stage-foot">
+        <div class="pager-pill">
+          <button
+            type="button"
+            class="pg-btn"
+            title="上一页（← / 滚轮上）"
+            aria-label="上一页"
+            :disabled="pageNo <= 1"
+            @click="go(pageNo - 1)"
+          >
+            <AppIcon name="chevron-left" :size="14" />
+          </button>
+          <button
+            type="button"
+            class="pg-num num"
+            :class="{ on: activeDrawer === 'pages' }"
+            title="点击打开或收起幻灯片列表"
+            @click="openDrawer('pages')"
+          >
+            <b>{{ pageNo }}</b><span class="muted"> / {{ total }}</span>
+          </button>
+          <button
+            type="button"
+            class="pg-btn"
+            title="下一页（→ / 滚轮下）"
+            aria-label="下一页"
+            :disabled="total ? pageNo >= total : true"
+            @click="go(pageNo + 1)"
+          >
+            <AppIcon name="chevron-right" :size="14" />
+          </button>
         </div>
 
-        <audio
+        <el-button
           v-if="pageAudioUrl"
-          ref="pageAudioEl"
-          class="hidden-audio"
-          :src="pageAudioUrl"
-          preload="none"
-          @timeupdate="onPageAudioTime"
-          @ended="stopPageAudio"
-        />
+          size="small"
+          round
+          :type="pageAudioPlaying ? 'primary' : 'default'"
+          :plain="pageAudioPlaying"
+          @click="togglePageAudio"
+        >
+          <AppIcon :name="pageAudioPlaying ? 'pause' : 'volume'" :size="13" />
+          {{ pageAudioPlaying ? `暂停 ${formatDuration(pageAudioTime)}` : '试听本页' }}
+        </el-button>
 
-        <!-- 视频长短 + 生成：默认只露出一行主操作栏，参数设置按需展开 -->
-        <div class="runbar">
-          <div class="rb-actions">
-            <el-button
-              size="small"
-              type="primary"
-              :loading="starting === 'full'"
-              :disabled="!!running"
-              title="依次生成讲义与讲稿、合成音频、合成视频；未勾选忽略缓存时已完成部分会自动复用"
-              @click="run('full', { withTime: true })"
-            >
-              <AppIcon name="film" :size="13" /> 一键生成到视频<em class="paid">计费</em>
-            </el-button>
-            <el-button
-              size="small"
-              type="primary"
-              plain
-              :loading="starting === 'notes'"
-              :disabled="!!running"
-              @click="run('notes', { withTime: true })"
-            >
-              <AppIcon name="wand" :size="13" />
-              {{ !total || preflightOnly ? '生成讲义与讲稿' : dirtyTime && targetMinutes && !kpMode ? `按 ${targetMinutes} 分钟重新生成讲稿` : '重新生成讲义与讲稿' }}<em class="paid">计费</em>
-            </el-button>
-            <el-button size="small" :disabled="!total || preflightOnly" @click="readingsOpen = true">
-              <AppIcon name="languages" :size="13" /> 读音
-            </el-button>
-            <el-button
-              size="small"
-              type="primary"
-              plain
-              :loading="starting === 'media'"
-              :disabled="!!running || !total || preflightOnly"
-              title="按最新讲稿与所选音色合成音频（未改动页自动复用），并接着合成微课视频"
-              @click="run('media')"
-            >
-              <AppIcon name="monitor-play" :size="13" /> {{ mediaLabel }}<em class="paid">计费</em>
-            </el-button>
+        <span v-if="currentRow?.pageKind && currentRow.pageKind !== 'content'" class="chip chip--outline sf-kind">
+          {{ currentRow.pageKindLabel }}
+        </span>
 
-            <button
-              type="button"
-              class="params-toggle"
-              :class="{ on: paramsOpen }"
-              :aria-expanded="paramsOpen"
-              :title="paramsToggleTitle"
-              @click="paramsOpen = !paramsOpen"
-            >
-              <AppIcon name="sliders" :size="13" />
-              <span class="num">参数设置 · {{ kpMode ? (minKpMinutes > 0 ? `每知识点 ${minKpMinutes}~${sectionMinutes}分` : `每知识点 ≤${sectionMinutes}分`) : `${targetMinutes}分` }}</span>
-              <span v-if="showParamDot" class="param-dot" :class="{ warn: hasPendingParams }" />
-              <AppIcon :name="paramsOpen ? 'chevron-up' : 'chevron-down'" :size="13" />
-            </button>
-          </div>
-
-          <div class="rb-micro-hint">
-            <span class="rb-micro-text">
-              <template v-if="minKpMinutes > 0">
-                按知识点生成独立短视频（≥{{ minKpMinutes }}分钟独立成片，&lt;{{ minKpMinutes }}分钟自动并入同节相邻知识点，不合并整章长视频）
-              </template>
-              <template v-else>
-                按知识点生成独立短视频（不合并短知识点，每个知识点独立成片，不合并整章长视频）
-              </template>
-            </span>
-            <el-checkbox
-              v-model="mergeChapterVideo"
-              size="small"
-              class="merge-chap-chk"
-              title="勾选后除按知识点微课短视频外，额外合并一份整章单文件 video.mp4"
-            >
-              同时合并整章单文件视频
-            </el-checkbox>
-          </div>
-
-          <Transition name="rb-expand">
-            <div v-if="paramsOpen" class="rb-params">
-              <div class="rb-row">
-                <span v-if="!kpMode" class="rb-pair">
-                  <AppIcon name="timer" :size="14" class="rb-ico" />
-                  <span class="rb-label">目标时长</span>
-                  <el-input-number v-model="targetMinutes" :value-on-clear="45" :min="1" :max="600" size="small" controls-position="right" class="num-w-md" />
-                  <span class="rb-unit">分钟</span>
-                </span>
-                <!-- 按知识点分段不限整章时长：只把生成后的总时长写出来 -->
-                <span v-else-if="total && !preflightOnly && live.currentCourse?.time" class="rb-pair">
-                  <AppIcon name="timer" :size="14" class="rb-ico" />
-                  <span class="rb-label">预计总时长</span>
-                  <b class="num">{{ live.currentCourse.time }}</b>
-                </span>
-                <span v-if="kpMode" class="rb-pair" title="短于此时长的知识点自动并入同节相邻知识点；设为 0 表示不合并">
-                  <span class="rb-key">单知识点下限</span>
-                  <el-input-number v-model="minKpMinutes" :value-on-clear="1" :min="0" :max="30" :step="0.5" size="small" controls-position="right" class="num-w-sm" />
-                  <span class="rb-unit">分钟</span>
-                </span>
-                <span class="rb-pair">
-                  <span class="rb-key">{{ sectionLevel === 4 ? '单知识点上限' : '单节上限' }}</span>
-                  <el-input-number v-model="sectionMinutes" :value-on-clear="3" :min="0.5" :max="120" :step="0.5" size="small" controls-position="right" class="num-w-sm" />
-                  <span class="rb-unit">分钟</span>
-                </span>
-                <span class="rb-pair">
-                  <span class="rb-key">语速</span>
-                  <el-input-number v-model="speechRate" :value-on-clear="244" :min="60" :max="600" :step="1" size="small" controls-position="right" class="num-w-sm" />
-                  <span class="rb-unit">字/分</span>
-                </span>
-                <span class="rb-pair">
-                  <span class="rb-key">分段</span>
-                  <el-select v-model="sectionLevel" size="small" class="level-select">
-                    <el-option :value="2" :label="levelName(2)" />
-                    <el-option :value="3" :label="levelName(3)" />
-                    <el-option :value="4" label="按知识点" />
-                  </el-select>
-                </span>
-              </div>
-
-              <div class="rb-row">
-                <span class="rb-pair rb-pair--voice">
-                  <AppIcon name="volume" :size="14" class="rb-ico" />
-                  <span class="rb-key">音色</span>
-                  <template v-if="voiceOptions.length">
-                    <el-select
-                      v-model="voice"
-                      size="small"
-                      class="voice-select"
-                      :filterable="providerStore.ttsEngine === 'openai'"
-                      :allow-create="providerStore.ttsEngine === 'openai'"
-                      default-first-option
-                      @change="onVoiceChange"
-                    >
-                      <el-option v-for="v in voiceOptions" :key="v.id" :value="v.id" :label="v.name">
-                        <span class="voice-opt">
-                          <span>{{ v.name }}</span>
-                          <span class="voice-opt-tags">
-                            <span v-if="v.cloned" class="voice-opt-clone">我的声音</span>
-                            <span v-if="v.id === providerStore.defaultVoice" class="voice-opt-default">默认</span>
-                          </span>
-                        </span>
-                      </el-option>
-                    </el-select>
-                    <VoicePreviewButton :voice="voice" />
-                    <span
-                      v-if="isDefaultVoice"
-                      class="chip chip--outline"
-                      title="新建或未单独指定音色的章节默认使用此音色"
-                    >默认</span>
-                    <el-button
-                      v-else
-                      size="small"
-                      text
-                      type="primary"
-                      class="voice-default-btn"
-                      :loading="savingDefaultVoice"
-                      @click="setAsDefaultVoice"
-                    >设为默认</el-button>
-                    <el-button
-                      v-if="providerStore.ttsEngine === 'qwen' && providerStore.ttsReady"
-                      size="small"
-                      text
-                      class="voice-clone-btn"
-                      title="录制或上传 10~20 秒清晰人声，复刻为个人专属音色"
-                      @click="cloneOpen = true"
-                    >
-                      <AppIcon name="mic" :size="13" /> 复刻声音
-                    </el-button>
-                  </template>
-                  <span v-else class="chip chip--warn" :title="providerStore.ttsProblem">未配置语音合成</span>
-                </span>
-                <span class="rb-checks">
-                  <el-checkbox v-model="qualityCheck" size="small">质量检查</el-checkbox>
-                  <el-checkbox v-model="noResume" size="small" title="忽略已生成的讲义与讲稿缓存，强制全部重新生成">忽略缓存重算</el-checkbox>
-                </span>
-                <div v-if="(total && !preflightOnly) || voiceDirty || settingsSaved" class="rb-status">
-                  <!-- 还没生成过（含只做过预检）：没有「生成结果」可比，不显示「一致 / 未生效」 -->
-                  <template v-if="total && !preflightOnly">
-                    <span v-if="dirtyTime" class="chip chip--warn" title="参数已保存；重新生成后才会用到">已修改，未生效</span>
-                    <span
-                      v-else-if="dirtyLevel"
-                      class="chip chip--warn"
-                      :title="`重新生成讲稿后${levelName(sectionLevel)}分组`"
-                    >现有讲稿{{ levelShort(live.currentCourse?.sectionLevel) }}分组</span>
-                    <span v-else class="chip chip--ok">与生成结果一致</span>
-                  </template>
-                  <span
-                    v-if="voiceDirty"
-                    class="chip chip--warn"
-                    :title="`重新生成音频后换成${voiceDisplayName(voice)}`"
-                  >现有音频是{{ voiceDisplayName(live.currentCourse?.audioVoice) }}</span>
-                  <span v-if="settingsSaved" class="saved-hint">{{ settingsSaved }}</span>
-                </div>
-              </div>
-            </div>
-          </Transition>
-
-          <!-- 正在跑的任务：进度来自进程日志 -->
-          <div v-if="running" class="rb-live">
-            <span class="chip chip--accent">{{ running.title }}</span>
-            <span class="mono live-stage">{{ running.progress.stage || '启动中' }}</span>
-            <span class="num live-pages">
-              {{ running.progress.done ?? 0 }}/{{ running.progress.total ?? '?' }} 页
-            </span>
-            <span
-              v-if="(running.promptTokens ?? 0) + (running.completionTokens ?? 0) > 0"
-              class="num live-cost"
-            >{{ formatCount(running.promptTokens ?? 0) }} 输入 · {{ formatCount(running.completionTokens ?? 0) }} 输出</span>
-            <el-progress
-              :percentage="running.progress.percent ?? 0"
-              :stroke-width="6"
-              :show-text="false"
-              style="flex: 1; min-width: 80px"
-            />
-            <el-button size="small" @click="stop">停止</el-button>
-          </div>
-          <!-- 别的课在跑：只提示，不挡这门课（不同课程的任务可以同时进行） -->
-          <p v-for="j in live.otherJobs" :key="j.id" class="other-job muted">
-            另一门课正在运行：{{ j.courseId }} · {{ j.title }}
-            <span v-if="j.progress.total" class="num">{{ j.progress.done ?? 0 }}/{{ j.progress.total }}</span>
-          </p>
+        <div v-if="page" class="sf-metrics">
+          <span v-if="preflightOnly" class="sf-m">原文 <b class="num">{{ page.textChars ?? 0 }}</b></span>
+          <span class="sf-m">讲义 <b class="num">{{ page.notesChars ?? 0 }}</b></span>
+          <span class="sf-m">讲稿 <b class="num">{{ page.chars ?? 0 }}</b><em class="num">/{{ page.budget ?? 0 }}字</em></span>
+          <span class="sf-m">时长 <b class="num">{{ formatDuration(page.seconds ?? 0) }}</b></span>
+          <span v-if="page.usedVision" class="chip chip--outline sf-tag" title="本页已使用视觉模型解析">视觉</span>
+          <span v-else-if="page.needsVision" class="chip chip--outline sf-tag" title="本页包含图片，建议视觉模型解析">需视觉</span>
+          <span v-if="preflightOnly" class="chip chip--warn">未生成讲义</span>
+          <span
+            v-else
+            class="chip"
+            :class="page.severe ? 'chip--danger' : page.over ? 'chip--warn' : 'chip--ok'"
+            :title="`字幕 ${page.subtitles ?? 0} 条 · ${whereLabel || page.topic || ''}`"
+          >
+            {{ page.severe ? '超出 10%+' : page.over ? '略超' : '正常' }}
+          </span>
         </div>
       </div>
     </main>
@@ -1966,6 +2068,8 @@ async function stop() {
 
 <style scoped>
 .editor-shell {
+  container-type: inline-size;
+  container-name: editor-shell;
   display: flex;
   flex-direction: column;
   height: 100%;
@@ -2117,30 +2221,346 @@ async function stop() {
   color: var(--accent-btn-text);
 }
 
-/* 三列：页列表（可收起） / 舞台 + 控制 / 讲义（宽度可拖），与「课件」页同构浮动圆角卡片。
-   右列宽度走 CSS 变量 `--notes-w`，这样窄屏的媒体查询还能整块覆盖掉网格定义。 */
+/* 左侧悬浮引导条 + 超大 PPT 舞台 + 可拖拽分隔线 + 宽敞讲义编辑器 */
 .editor-page {
+  position: relative;
   flex: 1;
   display: grid;
-  grid-template-columns: 228px minmax(0, 1fr) 12px var(--notes-w, 440px);
+  grid-template-columns: 70px minmax(0, 1fr) 12px var(--notes-w, 460px);
   gap: 0;
-  padding: var(--sp-3) var(--sp-5) var(--sp-4);
+  padding: var(--sp-3) var(--sp-4) var(--sp-3) 0;
   min-height: 0;
   min-width: 0;
   overflow: hidden;
   background: var(--bg-app);
-  transition: grid-template-columns var(--dur) var(--ease);
 }
 
-.editor-page.rail-off {
-  grid-template-columns: 0px minmax(0, 1fr) 12px var(--notes-w, 440px);
-}
-
-/* 拖动中：别把界面文字一起选中，也不要跟列宽过渡抢帧 */
+/* 拖动中：别把界面文字一起选中 */
 .editor-page.dragging {
   user-select: none;
   cursor: col-resize;
-  transition: none;
+}
+
+/* ---------------------------------------------------------------- 左侧悬浮引导胶囊（与课件页同构） */
+
+.guide-dock-col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 12px 0 12px 10px;
+  z-index: 35;
+}
+
+.guide-dock {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 6px;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: var(--bg-dock);
+  backdrop-filter: blur(10px);
+  box-shadow: 0 10px 28px rgba(17, 24, 21, 0.08), 0 1px 3px rgba(17, 24, 21, 0.05);
+}
+
+:global(.dark) .guide-dock {
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(255, 255, 255, 0.05);
+}
+
+.dock-item {
+  position: relative;
+  width: 48px;
+  height: 50px;
+  padding: 0;
+  border: 0;
+  border-radius: 11px;
+  background: transparent;
+  color: var(--text-2);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color var(--dur-fast), color var(--dur-fast), box-shadow var(--dur-fast);
+}
+
+.dock-item:hover {
+  background: var(--bg-subtle);
+  color: var(--text-1);
+}
+
+.dock-item.on {
+  background: var(--accent-weak);
+  color: var(--accent);
+  font-weight: 700;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 24%, transparent);
+}
+
+.dock-item--ai {
+  color: var(--accent);
+}
+
+.dock-item--ai:hover {
+  background: var(--accent-weak);
+  color: var(--accent);
+}
+
+.dock-item--ai.on {
+  background: var(--accent-btn-bg);
+  color: var(--accent-btn-text);
+  box-shadow: none;
+}
+
+.dock-div {
+  width: 26px;
+  height: 1px;
+  background: var(--border);
+  margin: 2px 0;
+}
+
+.dock-dot {
+  position: absolute;
+  top: 7px;
+  right: 8px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--warn-fill);
+  box-shadow: 0 0 0 1.5px var(--bg-surface);
+}
+
+.dock-dot.live {
+  background: var(--accent-fill);
+}
+
+/* ---------------------------------------------------------------- 左侧悬浮卡片抽屉（页面 / 生成 / AI） */
+
+.ed-float-drawer {
+  position: absolute;
+  top: 12px;
+  bottom: 12px;
+  left: 76px;
+  z-index: 30;
+  width: min(360px, calc(100cqw - 96px));
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-card);
+  background: var(--bg-surface);
+  box-shadow: 0 18px 46px rgba(17, 24, 21, 0.16), 0 2px 8px rgba(17, 24, 21, 0.06);
+  overflow: hidden;
+}
+
+.ed-float-drawer--pages {
+  width: min(296px, calc(100cqw - 96px));
+}
+
+:global(.dark) .ed-float-drawer {
+  box-shadow: 0 20px 52px rgba(0, 0, 0, 0.56), 0 0 0 1px rgba(255, 255, 255, 0.06);
+}
+
+.gen-drawer-title {
+  font-size: var(--fs-md);
+  font-weight: 700;
+  color: var(--text-1);
+}
+
+.gen-drawer-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 12px 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.gen-card {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-panel);
+  background: var(--bg-elevated);
+}
+
+.gen-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--fs-xs);
+  font-weight: 700;
+  color: var(--text-2);
+}
+
+.gen-primary-btn,
+.gen-wide-btn {
+  width: 100%;
+  margin-left: 0 !important;
+}
+
+.gen-sub-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.gen-sub-grid :deep(.el-button) {
+  width: 100%;
+  margin-left: 0;
+}
+
+.gen-param-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--fs-xs);
+}
+
+.gen-param-row .rb-key {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.gen-param-ctl {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.gen-voice-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.gen-voice-block .voice-select {
+  width: 152px;
+}
+
+.gen-voice-ops {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.gen-micro-note {
+  margin: 2px 0 0;
+  color: var(--text-3);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+/* ---------------------------------------------------------------- 合并后的极简单行底栏 */
+
+.stage-foot {
+  flex: 0 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-panel);
+  background: var(--bg-topbar);
+}
+
+.pager-pill {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-pill);
+  background: var(--bg-surface);
+}
+
+.pg-btn {
+  width: 24px;
+  height: 22px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-pill);
+  background: transparent;
+  color: var(--text-2);
+  cursor: pointer;
+  transition: background-color var(--dur-fast), color var(--dur-fast);
+}
+
+.pg-btn:hover:not(:disabled) {
+  background: var(--bg-subtle);
+  color: var(--text-1);
+}
+
+.pg-btn:disabled {
+  opacity: 0.36;
+  cursor: not-allowed;
+}
+
+.pg-num {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 2px;
+  height: 22px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--r-pill);
+  background: transparent;
+  color: var(--text-1);
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color var(--dur-fast), color var(--dur-fast);
+}
+
+.pg-num:hover,
+.pg-num.on {
+  background: var(--bg-subtle);
+  color: var(--accent);
+}
+
+.sf-kind,
+.sf-tag {
+  flex: 0 0 auto;
+}
+
+.sf-metrics {
+  margin-left: auto;
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  font-size: 12px;
+  color: var(--text-3);
+}
+
+.sf-m {
+  white-space: nowrap;
+}
+
+.sf-m b {
+  color: var(--text-1);
+  font-weight: 600;
+}
+
+.sf-m em {
+  font-style: normal;
+  color: var(--text-3);
 }
 
 /* ---------------------------------------------------------------- 分隔条（卡片间距内的柔光拖柄） */
@@ -3433,22 +3853,15 @@ async function stop() {
   padding: 16px;
 }
 
-/* 1201–1400px（1366×768 这类最常见的笔记本）：仍然三列并排，只把讲义列限制在窗口宽度的 34%。
-   以前这一档就把讲义挪到下面，舞台那一行再减去控制区只剩 ~130px 高，
-   幻灯片缩成 182×137，老师根本看不清 PPT。三列时舞台能拿到整列的高度。 */
-@media (max-width: 1400px) {
+/* 容器宽度 ≤1200px：把讲义列限制在容器宽度的 38% 给幻灯片留足空间。 */
+@container editor-shell (max-width: 1200px) {
   .editor-page {
-    grid-template-columns: 198px minmax(0, 1fr) 12px min(var(--notes-w, 440px), 34vw);
-  }
-
-  .editor-page.rail-off {
-    grid-template-columns: 0px minmax(0, 1fr) 12px min(var(--notes-w, 440px), 34vw);
+    grid-template-columns: 70px minmax(0, 1fr) 12px min(var(--notes-w, 460px), 38cqw);
   }
 }
 
-/* 更窄（≤1200px）才上下排：讲义挪到下面占满宽度，分隔线不适用。
-   舞台那一行给 520px 下限（减去控制区后图还有 300px 以上），整页可滚动，给下限是安全的。 */
-@media (max-width: 1200px) {
+/* 容器更窄（≤880px）才上下排：讲义挪到下面占满宽度，分隔线不适用。 */
+@container editor-shell (max-width: 880px) {
   .ws-head {
     flex-wrap: wrap;
     row-gap: 8px;
@@ -3458,25 +3871,15 @@ async function stop() {
     flex: 1 1 auto;
   }
 
-  .ws-head-center {
-    order: 3;
-    flex: 1 0 100%;
-    justify-content: flex-start;
-  }
-
   .ws-head-actions {
     flex: 0 0 auto;
   }
 
   .editor-page {
-    grid-template-columns: 198px minmax(0, 1fr);
-    grid-template-rows: minmax(520px, 1fr) minmax(260px, 42%);
+    grid-template-columns: 64px minmax(0, 1fr);
+    grid-template-rows: minmax(420px, 1fr) minmax(240px, 42%);
     row-gap: var(--sp-3);
     overflow: auto;
-  }
-
-  .editor-page.rail-off {
-    grid-template-columns: 0px minmax(0, 1fr);
   }
 
   .splitter {
@@ -3484,7 +3887,7 @@ async function stop() {
   }
 
   .notes-col {
-    grid-column: 1 / -1;
+    grid-column: 2 / -1;
   }
 }
 

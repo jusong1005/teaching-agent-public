@@ -59,7 +59,13 @@ function loadSideOpen(): boolean {
 }
 
 const sideOpen = ref(loadSideOpen())
+/** 试卷页在无试卷或并排打开 AI 助手时临时收起左栏（不覆盖用户偏好，有试卷/关闭助手时自动恢复） */
+const autoCollapsedExamEmpty = ref(false)
+const autoCollapsedExamAi = ref(false)
+
 function toggleSide() {
+  autoCollapsedExamEmpty.value = false
+  autoCollapsedExamAi.value = false
   sideOpen.value = !sideOpen.value
   try {
     localStorage.setItem(TREE_OPEN_KEY, String(sideOpen.value))
@@ -291,9 +297,17 @@ async function loadExams() {
       if (!res.exams.some((e) => e.id === selectedExamId.value)) {
         selectedExamId.value = res.exams[0].id
       }
+      if (autoCollapsedExamEmpty.value) {
+        autoCollapsedExamEmpty.value = false
+        if (!autoCollapsedExamAi.value) sideOpen.value = true
+      }
     } else {
       selectedExamId.value = ''
       examCreating.value = true
+      if (tab.value === 'exams' && sideOpen.value) {
+        sideOpen.value = false
+        autoCollapsedExamEmpty.value = true
+      }
     }
   } catch (error) {
     ElMessage.error(`读取试卷失败：${error instanceof ApiError ? error.message : String(error)}`)
@@ -326,6 +340,10 @@ function onExamCreated(exam: ExamItem, list: ExamItem[], inventory: ExamInventor
   examInventory.value = inventory
   selectedExamId.value = exam.id
   examCreating.value = false
+  if (autoCollapsedExamEmpty.value && list.length > 0) {
+    autoCollapsedExamEmpty.value = false
+    if (!autoCollapsedExamAi.value) sideOpen.value = true
+  }
 }
 
 function onExamUpdated(exam: ExamItem, list: ExamItem[]) {
@@ -364,8 +382,7 @@ onMounted(() => {
 
 const pageTitle = computed(() => (live.online && group.value ? group.value.name : '课程'))
 const hasAnything = computed(() => live.groups.length > 0)
-/** 仅「课件」（章节+待复核+知识点跳页）和「试卷」（试卷清单）保留左侧栏；概览/习题/知识图谱全宽显示 */
-const showSidePanel = computed(() => tab.value === 'slides' || tab.value === 'exams')
+/** 课件栏已加载真实章时：章节目录收进 SlidesPane 左侧悬浮引导条，不再常驻 ShellPage 左栏 */
 const showWorkspaceTabs = computed(
   () =>
     live.online &&
@@ -374,6 +391,31 @@ const showWorkspaceTabs = computed(
     !pending.value &&
     Boolean(live.currentCourse) &&
     chapterInGroup.value,
+)
+const slidesImmersive = computed(() => showWorkspaceTabs.value && tab.value === 'slides')
+/** 仅「试卷」和尚未进入沉浸课件页的「课件」保留 ShellPage 左侧栏；概览/习题/知识图谱全宽显示 */
+const showSidePanel = computed(() => tab.value === 'exams' || (tab.value === 'slides' && !slidesImmersive.value))
+
+// 试卷页并排展开 AI 助手时，若空间不足自动临时收起左栏「试卷清单」，关闭助手后恢复
+watch(
+  () => [tab.value, assistant.open, assistant.isOverlay] as const,
+  ([t, open, overlay]) => {
+    const dockedOnExams = t === 'exams' && open && !overlay
+    if (dockedOnExams) {
+      const avail = window.innerWidth - 52 - assistant.occupiedWidth
+      if (sideOpen.value && avail < 1260) {
+        sideOpen.value = false
+        autoCollapsedExamAi.value = true
+      }
+    } else if (autoCollapsedExamAi.value) {
+      autoCollapsedExamAi.value = false
+      if (!autoCollapsedExamEmpty.value) sideOpen.value = true
+    }
+    if (t !== 'exams' && autoCollapsedExamEmpty.value) {
+      autoCollapsedExamEmpty.value = false
+      sideOpen.value = loadSideOpen()
+    }
+  },
 )
 const activeExamTitle = computed(() => {
   if (examCreating.value) return '新建试卷'
@@ -440,7 +482,7 @@ const pageSub = computed(() => {
         <AppIcon name="wand" :size="13" /> 生成
       </el-button>
       <el-button
-        v-if="live.online && hasAnything"
+        v-if="live.online && hasAnything && !slidesImmersive"
         size="small"
         :type="assistant.open ? 'primary' : 'default'"
         :plain="!assistant.open"
@@ -551,7 +593,20 @@ const pageSub = computed(() => {
           :autoplay="autoplay"
           @page="currentPage = $event"
           @autoplayed="autoplay = false"
-        />
+        >
+          <template #tree="{ close }">
+            <CourseTree
+              :selected="pending || chapterInGroup ? selectedId : ''"
+              :page="currentPage"
+              @pick="pick"
+              @page="goSection"
+              @import="openImport()"
+              @run="runPending"
+              @remove="removePending"
+              @collapse="close"
+            />
+          </template>
+        </SlidesPane>
         <ExercisesPane v-else-if="tab === 'exercises'" />
         <GraphPane v-else-if="tab === 'graph'" />
         <ChapterOverview v-else ref="overview" />
@@ -657,7 +712,6 @@ const pageSub = computed(() => {
 }
 
 @media (max-width: 1100px) {
-  .ws-pane--slides,
   .ws-pane--exercises {
     overflow: auto;
   }

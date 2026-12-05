@@ -28,6 +28,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -35,7 +36,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
 
 mod datadir;
 mod exports;
@@ -67,6 +68,21 @@ struct Backend {
     child: Mutex<Option<Child>>,
     /// 本机服务怎么起的、在哪个端口：更改数据目录时要用同一个端口重起（见 datadir.rs）
     plan: Mutex<Option<(Launch, u16)>>,
+    /// 本机服务是否已就绪（供前端挂载时查询，防止错过启动期的 backend-ready 事件）
+    ready: AtomicBool,
+    /// 本机服务是否启动失败或超时
+    failed: AtomicBool,
+}
+
+#[tauri::command]
+fn backend_status(state: tauri::State<'_, Backend>) -> &'static str {
+    if state.ready.load(Ordering::SeqCst) {
+        "ready"
+    } else if state.failed.load(Ordering::SeqCst) {
+        "failed"
+    } else {
+        "starting"
+    }
 }
 
 /// 本机服务从哪儿起
@@ -80,9 +96,9 @@ enum Launch {
 
 /// 用最朴素的 HTTP/1.0 探一次 `/api/health`，返回响应全文。
 /// 不引入 HTTP 客户端依赖：只在启动时探几次，标准库足够。
-fn probe_health(port: u16) -> Option<String> {
+fn probe_health(port: u16, connect_timeout: Duration) -> Option<String> {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(400)).ok()?;
+    let mut stream = TcpStream::connect_timeout(&addr, connect_timeout).ok()?;
     stream.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
     let request = format!("GET /api/health HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
     stream.write_all(request.as_bytes()).ok()?;
@@ -93,7 +109,11 @@ fn probe_health(port: u16) -> Option<String> {
 
 /// 这个端口上 Lectio 后端的 `/api/health`；连不上或者不是我们的后端时是 None
 fn health(port: u16) -> Option<Value> {
-    let resp = probe_health(port)?;
+    health_with_timeout(port, Duration::from_millis(400))
+}
+
+fn health_with_timeout(port: u16, connect_timeout: Duration) -> Option<Value> {
+    let resp = probe_health(port, connect_timeout)?;
     let (head, body) = resp.split_once("\r\n\r\n")?;
     if !head.lines().next().is_some_and(|line| line.contains(" 200")) {
         return None;
@@ -373,63 +393,133 @@ fn matches_plan(plan: &Launch, info: &Value) -> bool {
     }
 }
 
-/// 找到（或起好）本机服务，返回它的端口与「是不是我起的」那个进程
-fn ensure_backend(plan: &Launch) -> (u16, Option<Child>) {
-    if let Some(info) = health(DEFAULT_PORT) {
+/// 立即确定端口并拉起（或复用）本机服务，**不阻塞等待 Python 冷启动完成**。
+/// 返回 `(port, child, already_ready)`：
+/// - 8765 空闲时直接跳过 TCP 探测（省去 Windows 本地端口 400ms 空等）并立刻 spawn；
+/// - 8765 已有匹配的 Lectio 后端时直接复用（`already_ready = true`）。
+fn start_backend_nonblocking(plan: &Launch) -> (u16, Option<Child>, bool) {
+    let port = if port_free(DEFAULT_PORT) {
+        DEFAULT_PORT
+    } else if let Some(info) = health(DEFAULT_PORT) {
         if let Some(pid) = orphan_pid(&info) {
             log::warn!("127.0.0.1:{DEFAULT_PORT} 上的本机服务（pid {pid}）是上次没正常退出时留下的，先结束它");
             kill_pid(pid);
             wait_port_free(DEFAULT_PORT, Duration::from_secs(5));
+            if port_free(DEFAULT_PORT) {
+                DEFAULT_PORT
+            } else {
+                free_port().unwrap_or(DEFAULT_PORT + 1)
+            }
         } else if matches_plan(plan, &info) {
             log::info!("复用已在运行的本机服务：127.0.0.1:{DEFAULT_PORT}");
-            return (DEFAULT_PORT, None);
+            return (DEFAULT_PORT, None, true);
         } else {
+            let p = free_port().unwrap_or(DEFAULT_PORT + 1);
             log::info!(
-                "127.0.0.1:{DEFAULT_PORT} 上运行的是开发态或其他数据目录的后端，不复用，另选端口启动本安装版自带后端"
+                "127.0.0.1:{DEFAULT_PORT} 上运行的是开发态或其他数据目录的后端，改用端口 {p} 启动本安装版自带后端"
             );
+            p
         }
-    }
-    let port = if port_free(DEFAULT_PORT) {
-        DEFAULT_PORT
     } else {
         let p = free_port().unwrap_or(DEFAULT_PORT + 1);
         log::warn!("端口 {DEFAULT_PORT} 被别的程序占用，改用 {p}");
         p
     };
-    let mut child = match spawn_backend(plan, port) {
-        Ok(child) => child,
+
+    match spawn_backend(plan, port) {
+        Ok(child) => (port, Some(child), false),
         Err(e) => {
             log::error!("本机服务启动失败：{e}");
-            return (port, None);
+            (port, None, false)
         }
-    };
-    let alive = wait_ready(port, &mut child);
-    (port, alive.then_some(child))
+    }
 }
 
-/// 等刚起的本机服务就绪。返回 false = 它起来就退出了；等到超时还没就绪也返回 true（界面会自己重连）
+/// 后台监测刚拉起的本机服务，就绪后第一时间广播 `backend-ready`，异常退出或超时则广播 `backend-failed`。
+fn watch_backend_ready(app: AppHandle, port: u16) {
+    let started = Instant::now();
+    let probe_timeout = Duration::from_millis(80);
+    let poll_gap = Duration::from_millis(50);
+
+    while started.elapsed() < STARTUP_TIMEOUT {
+        let tick = Instant::now();
+        if health_with_timeout(port, probe_timeout).is_some() {
+            let backend = app.state::<Backend>();
+            backend.ready.store(true, Ordering::SeqCst);
+            log::info!(
+                "本机服务就绪：127.0.0.1:{port}（用时 {:.2} 秒）",
+                started.elapsed().as_secs_f32()
+            );
+            let _ = app.emit("backend-ready", port);
+            return;
+        }
+        // 检查子进程是否已提前退出（极短锁持有，绝不阻塞 datadir / 退出流程）
+        let exited = {
+            let backend = app.state::<Backend>();
+            if let Ok(mut slot) = backend.child.lock() {
+                if let Some(child) = slot.as_mut() {
+                    match child.try_wait() {
+                        Ok(Some(status)) => {
+                            log::error!("本机服务启动后立即退出（{status}）");
+                            *slot = None;
+                            Some(format!("本机服务启动失败（退出码 {status}）"))
+                        }
+                        _ => None,
+                    }
+                } else {
+                    // 子进程已被数据目录迁移或更新流程接管
+                    return;
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(reason) = exited {
+            let backend = app.state::<Backend>();
+            backend.failed.store(true, Ordering::SeqCst);
+            let _ = app.emit("backend-failed", reason);
+            return;
+        }
+        if let Some(rest) = poll_gap.checked_sub(tick.elapsed()) {
+            thread::sleep(rest);
+        }
+    }
+
+    log::warn!("等了 {} 秒本机服务仍未就绪，通知前端结束启动等待", STARTUP_TIMEOUT.as_secs());
+    let backend = app.state::<Backend>();
+    backend.failed.store(true, Ordering::SeqCst);
+    let _ = app.emit("backend-failed", "本机服务启动超时");
+}
+
+/// 等刚起的本机服务就绪（供数据目录迁移后重启后端使用）。
 fn wait_ready(port: u16, child: &mut Child) -> bool {
     let started = Instant::now();
+    let probe_timeout = Duration::from_millis(80);
+    let poll_gap = Duration::from_millis(50);
     while started.elapsed() < STARTUP_TIMEOUT {
-        if health(port).is_some() {
-            log::info!("本机服务就绪：127.0.0.1:{port}（pid {}，用时 {:.1} 秒）", child.id(), started.elapsed().as_secs_f32());
+        let tick = Instant::now();
+        if health_with_timeout(port, probe_timeout).is_some() {
+            log::info!("本机服务就绪：127.0.0.1:{port}（pid {}，用时 {:.2} 秒）", child.id(), started.elapsed().as_secs_f32());
             return true;
         }
         if let Ok(Some(status)) = child.try_wait() {
             log::error!("本机服务启动后立即退出（{status}）；界面会显示「本机服务未连接」");
             return false;
         }
-        thread::sleep(Duration::from_millis(200));
+        if let Some(rest) = poll_gap.checked_sub(tick.elapsed()) {
+            thread::sleep(rest);
+        }
     }
     log::warn!("等了 {} 秒本机服务仍未就绪，先打开窗口（界面会自己重连）", STARTUP_TIMEOUT.as_secs());
     true
 }
 
-fn open_main_window(app: &AppHandle, port: u16) -> tauri::Result<()> {
-    // 页面脚本执行前注入：前端的 API_BASE 与运行平台（macos / windows / linux）先认它
+fn open_main_window(app: &AppHandle, port: u16, backend_ready: bool) -> tauri::Result<()> {
+    // 页面脚本执行前注入：前端的 API_BASE、运行平台以及后端是否已就绪
     let init = format!(
-        "window.__LECTIO_API_BASE__ = \"http://127.0.0.1:{port}\"; window.__LECTIO_PLATFORM__ = \"{}\";",
-        std::env::consts::OS
+        "window.__LECTIO_API_BASE__ = \"http://127.0.0.1:{port}\"; window.__LECTIO_PLATFORM__ = \"{}\"; window.__LECTIO_BACKEND_READY__ = {};",
+        std::env::consts::OS,
+        if backend_ready { "true" } else { "false" }
     );
     let builder = WebviewWindowBuilder::new(app, MAIN_WINDOW, WebviewUrl::App("index.html".into()))
         .title("Lectio")
@@ -535,6 +625,7 @@ pub fn run() {
             datadir::inspect_data_dir,
             datadir::change_data_dir,
             prepare_for_update,
+            backend_status,
         ])
         .plugin(
             tauri_plugin_log::Builder::default()
@@ -543,7 +634,12 @@ pub fn run() {
                 .timezone_strategy(tauri_plugin_log::TimezoneStrategy::UseLocal)
                 .build(),
         )
-        .manage(Backend { child: Mutex::new(None), plan: Mutex::new(None) })
+        .manage(Backend {
+            child: Mutex::new(None),
+            plan: Mutex::new(None),
+            ready: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+        })
         .setup(|app| {
             // 托盘建不出来（系统禁用了通知区域）不影响主窗口
             if let Err(e) = build_tray(app) {
@@ -555,25 +651,34 @@ pub fn run() {
                 None => log::info!("导出位置：还没选（第一次导出时询问）"),
             }
             app.manage(exports::ExportDir(Mutex::new(export_dir)));
-            let handle = app.handle().clone();
-            // 等后端就绪可能要几秒：放到后台线程，不卡住事件循环
-            thread::spawn(move || {
-                let plan = launch_plan(&handle);
-                let (port, child) = ensure_backend(&plan);
-                let backend = handle.state::<Backend>();
-                if let Some(child) = child
-                    && let Ok(mut slot) = backend.child.lock()
-                {
-                    *slot = Some(child);
-                }
-                if let Ok(mut slot) = backend.plan.lock() {
-                    *slot = Some((plan, port));
-                }
-                if let Err(e) = open_main_window(&handle, port) {
-                    log::error!("主窗口创建失败：{e}");
-                    handle.exit(1);
-                }
-            });
+
+            // ① 毫秒级定端口并异步拉起后端，绝不阻塞等待 Python 冷启动
+            let plan = launch_plan(app.handle());
+            let (port, child, already_ready) = start_backend_nonblocking(&plan);
+            let has_child = child.is_some();
+            let backend = app.state::<Backend>();
+            if let Some(child) = child
+                && let Ok(mut slot) = backend.child.lock()
+            {
+                *slot = Some(child);
+            }
+            if let Ok(mut slot) = backend.plan.lock() {
+                *slot = Some((plan, port));
+            }
+            backend.ready.store(already_ready, Ordering::SeqCst);
+            backend.failed.store(!already_ready && !has_child, Ordering::SeqCst);
+
+            // ② 立刻创建并显示主窗口，用户双击图标后 < 0.3s 即可看到界面
+            if let Err(e) = open_main_window(app.handle(), port, already_ready) {
+                log::error!("主窗口创建失败：{e}");
+                return Err(e.into());
+            }
+
+            // ③ 后端若仍在冷启动，由后台线程每 50ms 探活，就绪即推事件给前端无缝切换
+            if !already_ready && has_child {
+                let handle = app.handle().clone();
+                thread::spawn(move || watch_backend_ready(handle, port));
+            }
             Ok(())
         })
         .build(tauri::generate_context!())

@@ -97,8 +97,39 @@ const courseTitle = computed(() => {
   return g.name
 })
 const chapters = computed(() => (group.value?.chapters ?? []).filter((c) => c.summary))
-const scope = ref<string>(ALL)
+function resolveDefaultScope(): string {
+  const cur = live.currentId
+  if (cur && chapters.value.some((c) => c.id === cur)) return cur
+  return chapters.value[0]?.id ?? ALL
+}
+
+const scope = ref<string>(resolveDefaultScope())
 const view = ref<'radial' | 'tree'>(loadView())
+const panelOpen = ref(true)
+let autoHiddenPanelByAi = false
+
+function togglePanel() {
+  autoHiddenPanelByAi = false
+  panelOpen.value = !panelOpen.value
+  requestAnimationFrame(fit)
+}
+
+watch(
+  () => [assistant.open, assistant.isOverlay] as const,
+  ([open, overlay]) => {
+    const dockedOpen = open && !overlay
+    if (dockedOpen && panelOpen.value && typeof window !== 'undefined' && window.innerWidth < 1520) {
+      panelOpen.value = false
+      autoHiddenPanelByAi = true
+      requestAnimationFrame(fit)
+    } else if (!dockedOpen && autoHiddenPanelByAi) {
+      panelOpen.value = true
+      autoHiddenPanelByAi = false
+      requestAnimationFrame(fit)
+    }
+  },
+  { immediate: true },
+)
 function setView(next: 'radial' | 'tree') {
   view.value = next
   try {
@@ -305,8 +336,29 @@ watch(
 watch(
   () => group.value?.id,
   () => {
-    scope.value = ALL
+    scope.value = resolveDefaultScope()
     selectedId.value = ''
+  },
+)
+
+watch(
+  () => chapters.value.map((c) => c.id).join('|'),
+  () => {
+    if (scope.value !== ALL && !chapters.value.some((c) => c.id === scope.value)) {
+      scope.value = resolveDefaultScope()
+    }
+  },
+)
+
+// 点选画布节点时，如果详情栏收起了，自动展开展示该节点信息
+watch(
+  () => selectedId.value,
+  (id) => {
+    if (id && !panelOpen.value) {
+      autoHiddenPanelByAi = false
+      panelOpen.value = true
+      requestAnimationFrame(fit)
+    }
   },
 )
 
@@ -976,7 +1028,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="graph">
+  <div class="graph" :class="{ 'panel-off': !panelOpen }">
     <div class="canvas">
       <div class="toolbar">
         <div class="toolbar-primary">
@@ -1016,6 +1068,14 @@ onBeforeUnmount(() => {
               </el-dropdown-menu>
             </template>
           </el-dropdown>
+          <el-button
+            size="small"
+            :title="panelOpen ? '收起右侧详情栏，放大图谱画布' : '展开右侧详情与章节分布'"
+            @click="togglePanel"
+          >
+            <AppIcon :name="panelOpen ? 'chevron-right' : 'chevron-left'" :size="13" />
+            {{ panelOpen ? '收起详情' : '展开详情' }}
+          </el-button>
         </div>
       </div>
 
@@ -1179,7 +1239,7 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <aside class="panel">
+    <aside v-if="panelOpen" class="panel">
       <!-- 选中的知识点 -->
       <template v-if="selected && selected.kind === 'point'">
         <div class="p-card p-head">
@@ -1536,6 +1596,14 @@ onBeforeUnmount(() => {
   grid-template-columns: minmax(0, 1fr) clamp(310px, 31%, 376px);
   height: 100%;
   min-height: 0;
+}
+
+.graph.panel-off {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.graph.panel-off .canvas {
+  border-right: 0;
 }
 
 .canvas {

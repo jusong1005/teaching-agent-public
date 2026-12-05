@@ -14,7 +14,7 @@
 </p>
 
 <p>
-  <code>v0.3.4</code> &nbsp;·&nbsp;
+  <code>v0.3.5</code> &nbsp;·&nbsp;
   <code>Windows 10/11 &amp; macOS 11+</code> &nbsp;·&nbsp;
   <code>内置 Python &amp; FFmpeg · 开箱即用</code> &nbsp;·&nbsp;
   <code>本地优先 · 密钥加密</code> &nbsp;·&nbsp;
@@ -38,7 +38,7 @@
 
 <img src="frontend/screenshots/slides-pane.png" alt="Lectio 工作台全景" width="100%" />
 
-<sub><em>Lectio v0.3.4 课件与微课工作台实拍：左侧按章节与知识点导航，中间播放带字幕的微课视频，右侧同步对照讲义、讲稿与课件原文</em></sub>
+<sub><em>Lectio v0.3.5 课件与微课工作台：左侧悬浮引导条按需展开目录、页面、文稿与 AI 助手，主画布沉浸播放带字幕微课视频与课件页图</em></sub>
 
 </div>
 
@@ -154,7 +154,7 @@ flowchart LR
     <td width="33.3%" align="center" valign="top">
       <code>STEP 01</code><br />
       <strong>安装并启动</strong><br /><br />
-      <sub>双击 <code>Lectio_0.3.4_x64-setup.exe</code> 安装到非系统盘，免装 Python 与 FFmpeg</sub>
+      <sub>双击 <code>Lectio_0.3.5_x64-setup.exe</code> 安装到非系统盘，免装 Python 与 FFmpeg</sub>
     </td>
     <td width="33.3%" align="center" valign="top">
       <code>STEP 02</code><br />
@@ -173,9 +173,9 @@ flowchart LR
 
 前往 [GitHub Releases](https://github.com/jusong1005/teaching-agent-public/releases/latest) 按电脑类型下载对应安装包（3 个版本均已内置 Python 运行时与 FFmpeg，免配环境）：
 
-- **Windows（64 位）**：下载 `Lectio_0.3.4_x64-setup.exe` 双击按简体中文向导安装（当前用户模式，无需管理员权限）。建议选在空间充裕的非系统盘（如 `D:\Lectio`），默认数据目录 `workspace\` 会随安装目录落盘，避免视频占满 C 盘。
-- **macOS（Apple Silicon M1/M2/M3/M4 芯片）**：推荐下载 `Lectio_0.3.4_aarch64.pkg`（双击按系统安装向导直接装入「应用程序」），或下载 `Lectio_0.3.4_aarch64.dmg`（打开后将左侧 `Lectio` 拖入右侧 `Applications`）。
-- **macOS（2020 年及更早 Intel 芯片）**：推荐下载 `Lectio_0.3.4_x64.pkg`（支持 macOS 11 Big Sur 及以上，双击按向导直接安装），或下载 `Lectio_0.3.4_x64.dmg` 拖入「应用程序」。
+- **Windows（64 位）**：下载 `Lectio_0.3.5_x64-setup.exe` 双击按简体中文向导安装（当前用户模式，无需管理员权限）。建议选在空间充裕的非系统盘（如 `D:\Lectio`），默认数据目录 `workspace\` 会随安装目录落盘，避免视频占满 C 盘。
+- **macOS（Apple Silicon M1/M2/M3/M4 芯片）**：推荐下载 `Lectio_0.3.5_aarch64.pkg`（双击按系统安装向导直接装入「应用程序」），或下载 `Lectio_0.3.5_aarch64.dmg`（打开后将左侧 `Lectio` 拖入右侧 `Applications`）。
+- **macOS（2020 年及更早 Intel 芯片）**：推荐下载 `Lectio_0.3.5_x64.pkg`（支持 macOS 11 Big Sur 及以上，双击按向导直接安装），或下载 `Lectio_0.3.5_x64.dmg` 拖入「应用程序」。
 
 > [!IMPORTANT]
 > **首次打开的系统安全放行提示**（当前安装包暂未附加商业签名证书）：
@@ -593,7 +593,12 @@ workspace/
 
 ### 版本记录
 
-- **`v0.3.4`**（当前版本）
+- **`v0.3.5`**（当前版本）
+  - **课件页沉浸重构**：默认全幅展示课件与微课视频，新增左侧悬浮引导条（目录 / 页面 / 文稿 / AI）与单一可拖宽抽屉，同时修复微课封面与当前讲义页码不同步的问题；
+  - **讲义编辑器聚焦改版**：同步改用左侧悬浮引导条（页面 / 生成 / AI）收纳批量生成参数，放大主画布与逐页编辑区，并整合底部播放与指标栏；
+  - **桌面端极速冷启动**：主窗口毫秒级先开并展示柔和过渡屏，本机后端在后台并行拉起，避免双击图标后长时间无响应与暗黑主题闪白；
+  - **全局 AI 助手与多页体验优化**：AI 备课助手在宽屏默认停靠并支持一键切换浮层/停靠；知识图谱默认按当前章聚焦并支持收起右侧详情，习题页与试卷页空状态自动腾出主工作区。
+- **`v0.3.4`**
   - 新增 **AI 备课助手**（`Ctrl+J`）：支持 `@` 多选知识点/页码/习题，自由提问、改写讲稿、出题草稿与提示词模板库；
   - 讲稿精简去套话，支持逐页对比改写并自动备份写回，编辑器新增划词局部 AI 精修；
   - 支持自定义出题风格与命题要求，知识图谱支持 AI 拆分、深化与拓展节点；
@@ -624,7 +629,7 @@ workspace/
 
 如遇文档未涵盖的问题或有功能建议，欢迎联系项目维护团队或指导老师；反馈时请附上：
 
-1. **软件版本号**（在「设置 → 关于」查看，如 `v0.3.4`）；
+1. **软件版本号**（在「设置 → 关于」查看，如 `v0.3.5`）；
 2. **问题现象与报错截图**；
 3. 若涉及任务失败，请附带 `<数据目录>\.work\jobs\<任务ID>.log` 末尾日志。
 

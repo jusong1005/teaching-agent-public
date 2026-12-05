@@ -18,11 +18,35 @@ import {
 import { useLiveStore } from '@/stores/live'
 
 export type { AssistantMode }
+export type AssistantDockMode = 'auto' | 'overlay' | 'docked'
 
 const WIDTH_KEY = 'ta.assistantWidth'
 const MODEL_KEY = 'ta.assistantModel'
-const MIN_WIDTH = 340
+const DOCK_KEY = 'ta.assistantDockMode'
+const MIN_WIDTH = 320
 const MAX_WIDTH = 620
+const DEFAULT_WIDTH = 360
+/** 课件页与编辑讲义页已内嵌左侧单抽屉；全局右侧抽屉用于概览/习题/试卷/图谱，默认并排停靠避免遮挡操作按钮，仅极窄屏 (< 1120px) 自动走浮层 */
+const OVERLAY_BREAKPOINT = 1120
+
+function loadDockMode(): AssistantDockMode {
+  try {
+    const v = localStorage.getItem(DOCK_KEY)
+    if (v === 'auto' || v === 'overlay' || v === 'docked') return v
+  } catch {
+    /* ignore */
+  }
+  return 'auto'
+}
+
+/** 当前视口下 AI 助手抽屉实际占用的宽度（避免历史大宽度在小屏上把工作区压垮） */
+export function effectiveAssistantWidth(
+  width: number,
+  viewportWidth = typeof window !== 'undefined' ? window.innerWidth : 1440,
+): number {
+  const cap = Math.max(MIN_WIDTH, Math.round(viewportWidth * 0.42))
+  return Math.max(MIN_WIDTH, Math.min(Math.round(width), cap))
+}
 
 function loadModelOverride(): { providerId: string; model: string } {
   try {
@@ -47,7 +71,7 @@ function loadWidth(): number {
   } catch {
     /* ignore */
   }
-  return 420
+  return DEFAULT_WIDTH
 }
 
 function errMsg(error: unknown): string {
@@ -62,6 +86,11 @@ export const useAssistantStore = defineStore('assistant', {
     open: false,
     mode: 'ask' as AssistantMode,
     width: loadWidth(),
+    /** 停靠策略：auto（< 1600px 浮层覆盖不挤压 PPT，≥ 1600px 并排停靠）/ overlay / docked */
+    dockMode: loadDockMode(),
+    viewportWidth: typeof window !== 'undefined' ? window.innerWidth : 1440,
+    /** 当前是否有页面把 AI 助手内嵌进自己的左侧单抽屉（课件页 / 编辑讲义页） */
+    embeddedHosts: 0,
     /** 输入框顶部已选的 `@` 胶囊 */
     draftMentions: [] as MentionItem[],
     /** 输入框文本 */
@@ -105,6 +134,24 @@ export const useAssistantStore = defineStore('assistant', {
     busy(state): boolean {
       return state.streaming || state.generatingExercises || state.rewriting
     },
+    /** 当前是否以浮层覆盖模式显示（不挤压中间 PPT 与左侧目录） */
+    isOverlay(state): boolean {
+      if (state.dockMode === 'overlay') return true
+      if (state.dockMode === 'docked') return false
+      return state.viewportWidth < OVERLAY_BREAKPOINT
+    },
+    /** 是否由当前页面内置的左侧引导抽屉托管 AI 助手（托管时全局右侧抽屉不重复渲染） */
+    hasEmbeddedHost(state): boolean {
+      return state.embeddedHosts > 0
+    },
+    /** 当前实际占用主工作区的水平宽度（浮层模式或内嵌托管时占 0px，停靠模式占有效宽度） */
+    occupiedWidth(state): number {
+      if (!state.open || state.embeddedHosts > 0) return 0
+      const overlay =
+        state.dockMode === 'overlay' || (state.dockMode === 'auto' && state.viewportWidth < OVERLAY_BREAKPOINT)
+      if (overlay) return 0
+      return effectiveAssistantWidth(state.width, state.viewportWidth)
+    },
     modelOverrideParams(state): { providerId?: string; model?: string } {
       const out: { providerId?: string; model?: string } = {}
       if (state.selectedProviderId) out.providerId = state.selectedProviderId
@@ -126,6 +173,35 @@ export const useAssistantStore = defineStore('assistant', {
 
     toggle() {
       this.setOpen(!this.open)
+    },
+
+    setDockMode(mode: AssistantDockMode) {
+      this.dockMode = mode
+      try {
+        localStorage.setItem(DOCK_KEY, mode)
+      } catch {
+        /* ignore */
+      }
+    },
+
+    toggleDockMode() {
+      this.setDockMode(this.isOverlay ? 'docked' : 'overlay')
+    },
+
+    syncViewport(width?: number) {
+      if (typeof window === 'undefined') return
+      this.viewportWidth = width ?? window.innerWidth
+    },
+
+    /** 注册页面级内嵌宿主（课件页 / 编辑讲义页），返回卸载释放函数 */
+    registerEmbeddedHost(): () => void {
+      this.embeddedHosts += 1
+      let released = false
+      return () => {
+        if (released) return
+        released = true
+        this.embeddedHosts = Math.max(0, this.embeddedHosts - 1)
+      }
     },
 
     setMode(next: AssistantMode) {

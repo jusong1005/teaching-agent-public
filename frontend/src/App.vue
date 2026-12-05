@@ -8,17 +8,21 @@ import { clearSetupSeen, markSetupSeen, setupSeen } from '@/lib/setup'
 import AiAssistantDrawer from '@/components/assistant/AiAssistantDrawer.vue'
 import CommandPalette from '@/components/CommandPalette.vue'
 import IconRail from '@/components/IconRail.vue'
+import StartupSplash from '@/components/StartupSplash.vue'
 import TitleBar from '@/components/TitleBar.vue'
 import UpdateBanner from '@/components/UpdateBanner.vue'
 import UpdateDialog from '@/components/UpdateDialog.vue'
 import {
   chooseExportDir,
   dataDirBusy,
+  desktopBackendInitiallyReady,
+  getBackendStatus,
   guardClose,
   guardFirstExport,
   hideWindow,
   isDesktop,
   isMac,
+  onBackendBoot,
   onExport,
   onFilesDropped,
   revealInFolder,
@@ -265,18 +269,71 @@ onMounted(async () => {
 })
 onBeforeUnmount(() => cleanups.forEach((stop) => stop()))
 
-onMounted(() => {
-  // 主题 / 密度 / 跟随系统 的初始化与应用都在 store 里
-  ui.init()
-  // 服务商配置（不含明文 Key）从本地配置读回来
+const booting = ref(!desktopBackendInitiallyReady)
+let bootstrapped = false
+let bootFallbackTimer: number | undefined
+
+async function bootstrapBackendData() {
+  if (bootstrapped) return
+  bootstrapped = true
+  if (bootFallbackTimer) {
+    window.clearInterval(bootFallbackTimer)
+    bootFallbackTimer = undefined
+  }
+  // 服务商配置（不含明文 Key）从本地配置读回来并同步后端
   providers.load()
   // 探本机后端：界面的一切数据都来自它（连不上就显示空状态与启动命令）
-  void live.connect()
-  window.addEventListener('keydown', onKey)
-
+  await live.connect()
   // 第一次打开（或清掉数据目录 / 切换到全新空数据目录）：先问本机服务当前数据目录是否完成过初始设置，
   // 避免 WebView2 卸载残留的 localStorage 跳过初始设置。
-  if (route.path === '/' || route.path === '/courses') void maybeShowSetup()
+  if (route.path === '/' || route.path === '/courses') await maybeShowSetup()
+  booting.value = false
+}
+
+function onResize() {
+  assistant.syncViewport(window.innerWidth)
+}
+
+onMounted(async () => {
+  // 主题 / 密度 / 跟随系统 的初始化与应用都在 store 里，第一时间生效避免闪屏
+  ui.init()
+  assistant.syncViewport(window.innerWidth)
+  window.addEventListener('keydown', onKey)
+  window.addEventListener('resize', onResize)
+
+  if (!booting.value) {
+    void bootstrapBackendData()
+    return
+  }
+
+  // 桌面冷启动并行模式：先显示柔和过渡屏，后端就绪事件一到立即无缝拉数进入工作台
+  live.status = 'connecting'
+  const stopBoot = await onBackendBoot({
+    ready: () => void bootstrapBackendData(),
+    failed: () => void bootstrapBackendData(),
+  })
+  cleanups.push(stopBoot)
+
+  // 主动查一次状态，避免在窗口挂载前已发出的 backend-ready 事件被错过
+  const current = await getBackendStatus()
+  if (current === 'ready' || current === 'failed') {
+    void bootstrapBackendData()
+    return
+  }
+
+  // 兜底巡检：极少数情况下若事件未送达，定时复查壳状态确保绝不卡在启动屏
+  bootFallbackTimer = window.setInterval(async () => {
+    const st = await getBackendStatus()
+    if (st === 'ready' || st === 'failed') {
+      void bootstrapBackendData()
+    }
+  }, 1500)
+  cleanups.push(() => {
+    if (bootFallbackTimer) {
+      window.clearInterval(bootFallbackTimer)
+      bootFallbackTimer = undefined
+    }
+  })
 })
 
 /**
@@ -304,7 +361,10 @@ async function maybeShowSetup() {
   if (route.path === '/' || route.path === '/courses') void router.replace('/setup')
 }
 
-onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onKey)
+  window.removeEventListener('resize', onResize)
+})
 </script>
 
 <template>
@@ -316,9 +376,10 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
       <!-- 顶部标签栏 2026-11-17 删了：一级页面只剩课程、任务、设置，都在左侧导航里；
            讲义编辑器从课程页打开，页头有「返回课件」 -->
       <div class="workspace">
-        <router-view />
+        <StartupSplash v-if="booting" />
+        <router-view v-else />
       </div>
-      <AiAssistantDrawer />
+      <AiAssistantDrawer v-if="!assistant.hasEmbeddedHost" />
     </div>
     <CommandPalette v-model:open="ui.searchOpen" />
     <UpdateDialog />

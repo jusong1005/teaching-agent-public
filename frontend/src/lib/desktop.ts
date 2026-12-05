@@ -13,12 +13,17 @@ declare global {
   interface Window {
     __LECTIO_API_BASE__?: string
     __LECTIO_PLATFORM__?: string
+    __LECTIO_BACKEND_READY__?: boolean
     __TAURI_INTERNALS__?: unknown
   }
 }
 
 /** 是否运行在桌面壳里 */
 export const isDesktop = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
+
+/** 窗口打开瞬间本机服务是否已经就绪（浏览器端或复用既有后端时为 true，无需显示启动过渡） */
+export const desktopBackendInitiallyReady =
+  !isDesktop || (typeof window !== 'undefined' && window.__LECTIO_BACKEND_READY__ !== false)
 
 /** 是否运行在 macOS（桌面壳优先读取壳注入的 __LECTIO_PLATFORM__，浏览器回退读取系统 UA） */
 export const isMac =
@@ -361,6 +366,33 @@ export async function onExport(handlers: {
     listen<ExportEvent>('export-started', (e) => handlers.started?.(e.payload)),
     listen<ExportEvent>('export-finished', (e) => handlers.finished?.(e.payload)),
     listen<ExportEvent>('export-choose-dir', (e) => handlers.chooseDir?.(e.payload)),
+  ])
+  return () => stops.forEach((stop) => stop())
+}
+
+export type BackendBootState = 'ready' | 'starting' | 'failed'
+
+/** 主动查询壳层当前本机服务启动状态（防止前端挂载前错过 backend-ready 事件） */
+export async function getBackendStatus(): Promise<BackendBootState> {
+  if (!isDesktop) return 'ready'
+  try {
+    const { invoke } = await import('@tauri-apps/api/core')
+    return await invoke<BackendBootState>('backend_status')
+  } catch {
+    return 'ready'
+  }
+}
+
+/** 订阅桌面壳的本机服务冷启动完成 / 失败事件 */
+export async function onBackendBoot(handlers: {
+  ready?: () => void
+  failed?: (reason: string) => void
+}): Promise<() => void> {
+  if (!isDesktop) return () => {}
+  const { listen } = await import('@tauri-apps/api/event')
+  const stops = await Promise.all([
+    listen<number>('backend-ready', () => handlers.ready?.()),
+    listen<string>('backend-failed', (e) => handlers.failed?.(String(e.payload ?? ''))),
   ])
   return () => stops.forEach((stop) => stop())
 }

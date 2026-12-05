@@ -22,6 +22,10 @@ export type UpdateStatus =
 
 const SKIP_KEY = 'ta.skippedUpdateVersion'
 const LAST_VERSION_KEY = 'ta.lastRunningVersion'
+/** 静默检查失败后的退避重试间隔：15s → 60s → 5min，避免偶发网络/代理抖动后干等 4 小时 */
+const SILENT_RETRY_DELAYS_MS = [15_000, 60_000, 5 * 60_000]
+/** 断网恢复 / 切回窗口 / 进入关于页自动补查的最小节流间隔 */
+const AUTO_RECHECK_MIN_GAP_MS = 30_000
 
 function readStorage(key: string): string {
   try {
@@ -64,8 +68,33 @@ export const useUpdaterStore = defineStore('updater', () => {
   const totalBytes = ref<number | null>(null)
   const error = ref('')
   const skippedVersion = ref(readStorage(SKIP_KEY))
+  /** 本次运行期间是否已成功连通更新源完成过一次有效检查 */
+  const lastCheckedOk = ref(false)
 
   let activeHandle: AppUpdateHandle | null = null
+  let retryTimer: number | undefined
+  let silentRetryIndex = 0
+  let lastAttemptAt = 0
+
+  function clearRetryTimer() {
+    if (retryTimer !== undefined) {
+      window.clearTimeout(retryTimer)
+      retryTimer = undefined
+    }
+  }
+
+  function scheduleSilentRetry() {
+    clearRetryTimer()
+    const delay = SILENT_RETRY_DELAYS_MS[silentRetryIndex]
+    if (delay === undefined) return
+    silentRetryIndex += 1
+    retryTimer = window.setTimeout(() => {
+      retryTimer = undefined
+      if (!lastCheckedOk.value && !hasUpdate.value) {
+        void checkUpdate({ silent: true })
+      }
+    }, delay)
+  }
 
   const hasUpdate = computed(() =>
     ['available', 'downloading', 'ready', 'installing'].includes(status.value) && Boolean(version.value),
@@ -138,10 +167,14 @@ export const useUpdaterStore = defineStore('updater', () => {
     }
 
     const prevFoundVersion = version.value
+    clearRetryTimer()
+    lastAttemptAt = Date.now()
     status.value = 'checking'
     error.value = ''
     try {
       const found = await checkAppUpdate(opts.silent ? 10000 : 15000)
+      lastCheckedOk.value = true
+      silentRetryIndex = 0
       if (!found) {
         await replaceHandle(null)
         version.value = ''
@@ -179,10 +212,24 @@ export const useUpdaterStore = defineStore('updater', () => {
       const msg = err instanceof Error ? err.message : String(err)
       error.value = msg
       status.value = opts.silent ? 'idle' : 'error'
-      if (!opts.silent) {
-        ElMessage.warning('连接更新源超时或不可用，可点击「前往下载页」在浏览器查看最新版本')
+      if (opts.silent) {
+        scheduleSilentRetry()
+      } else {
+        ElMessage.warning('连接更新源超时或不可用，请稍后重试或点击「发布页面」在浏览器下载')
       }
     }
+  }
+
+  /**
+   * 断网恢复、窗口切回前台或打开「设置 → 关于」时调用：
+   * 若本次启动尚未成功连通更新源，则自动补查一次（带 30 秒节流）。
+   */
+  function ensureCheckedSoon() {
+    if (!isDesktop || lastCheckedOk.value || hasUpdate.value) return
+    if (status.value === 'checking' || status.value === 'downloading' || status.value === 'installing') return
+    if (Date.now() - lastAttemptAt < AUTO_RECHECK_MIN_GAP_MS) return
+    silentRetryIndex = 0
+    void checkUpdate({ silent: true })
   }
 
   async function startDownload() {
@@ -275,12 +322,14 @@ export const useUpdaterStore = defineStore('updater', () => {
     totalBytes,
     error,
     skippedVersion,
+    lastCheckedOk,
     hasUpdate,
     showBadge,
     showBanner,
     percent,
     consumeJustUpdated,
     checkUpdate,
+    ensureCheckedSoon,
     startDownload,
     startInstall,
     dismissBanner,

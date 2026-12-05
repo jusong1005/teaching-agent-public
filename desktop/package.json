@@ -1,7 +1,7 @@
 {
   "name": "lectio-desktop",
   "private": true,
-  "version": "0.3.5",
+  "version": "0.3.6",
   "description": "Lectio 桌面壳（Tauri 2）：窗口、本机服务的启停、拖文件导入",
   "scripts": {
     "tauri": "tauri",

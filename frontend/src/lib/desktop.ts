@@ -421,45 +421,60 @@ export interface AppUpdateHandle {
   close: () => Promise<void>
 }
 
+interface RustUpdateInfo {
+  currentVersion: string
+  version: string
+  date?: string | null
+  body?: string | null
+}
+
+type RustDownloadEvent =
+  | { phase: 'started'; totalBytes?: number | null }
+  | { phase: 'progress'; chunkLength: number; totalBytes?: number | null }
+  | { phase: 'finished' }
+
 /**
  * 检查是否有新版本可用；无更新或非桌面环境返回 null。
- * 拆分为 download() 与 install() 两阶段：下载期间无需关闭本机 Python 服务，不打断备课。
+ * 走 Rust 端加固命令：三源并发竞速探测（gh-proxy.org / github.com / v6.gh-proxy.com），
+ * 下载阶段支持自动镜像切换兜底，并由 tauri-plugin-updater 完成 Ed25519 签名校验。
  */
-export async function checkAppUpdate(timeoutMs = 12000): Promise<AppUpdateHandle | null> {
+export async function checkAppUpdate(timeoutMs = 10000): Promise<AppUpdateHandle | null> {
   if (!isDesktop) return null
-  const { check } = await import('@tauri-apps/plugin-updater')
-  const update = await check({ timeout: timeoutMs })
-  if (!update) return null
+  const { Channel, invoke } = await import('@tauri-apps/api/core')
+  const info = await invoke<RustUpdateInfo | null>('check_app_update', { timeoutMs })
+  if (!info) return null
 
   let downloaded = 0
   let total: number | null = null
 
   return {
-    currentVersion: update.currentVersion,
-    version: update.version,
-    date: update.date,
-    body: update.body,
+    currentVersion: info.currentVersion,
+    version: info.version,
+    date: info.date ?? undefined,
+    body: info.body ?? undefined,
     async download(onProgress) {
       downloaded = 0
       total = null
-      await update.download((event) => {
-        if (event.event === 'Started') {
-          total = event.data.contentLength ?? null
+      const onEvent = new Channel<RustDownloadEvent>()
+      onEvent.onmessage = (event) => {
+        if (event.phase === 'started') {
+          downloaded = 0
+          total = event.totalBytes ?? null
           onProgress?.({ phase: 'started', downloadedBytes: 0, totalBytes: total })
-        } else if (event.event === 'Progress') {
-          downloaded += event.data.chunkLength
+        } else if (event.phase === 'progress') {
+          downloaded += event.chunkLength
+          if (event.totalBytes != null) total = event.totalBytes
           onProgress?.({ phase: 'progress', downloadedBytes: downloaded, totalBytes: total })
-        } else if (event.event === 'Finished') {
+        } else if (event.phase === 'finished') {
           onProgress?.({ phase: 'finished', downloadedBytes: downloaded, totalBytes: total })
         }
-      })
+      }
+      await invoke('download_app_update', { onEvent })
     },
     async install() {
-      const { invoke } = await import('@tauri-apps/api/core')
       updatingInstall.value = true
       try {
-        await invoke('prepare_for_update')
-        await update.install()
+        await invoke('install_app_update')
       } catch (error) {
         updatingInstall.value = false
         throw error
@@ -467,7 +482,7 @@ export async function checkAppUpdate(timeoutMs = 12000): Promise<AppUpdateHandle
     },
     async close() {
       try {
-        await update.close()
+        await invoke('clear_app_update')
       } catch {
         /* 已释放时忽略 */
       }

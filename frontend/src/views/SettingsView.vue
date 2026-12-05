@@ -216,6 +216,9 @@ const categories = computed<Category[]>(() => [
 
 const activeCategory = ref('provider')
 const activeItem = ref('text-vision')
+watch(activeItem, (id) => {
+  if (id === 'about-version') updater.ensureCheckedSoon()
+})
 const cloneOpen = ref(false)
 const deletingVoiceId = ref('')
 

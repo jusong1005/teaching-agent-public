@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "目标 Release 标签（如 v0.3.5；留空则仅构建产物不上传 Release）"
+        description: "目标 Release 标签（如 v0.3.6；留空则仅构建产物不上传 Release）"
         required: false
-        default: "v0.3.5"
+        default: "v0.3.6"
 
 permissions:
   contents: write

@@ -1,6 +1,6 @@
 [package]
 name = "lectio-desktop"
-version = "0.3.5"
+version = "0.3.6"
 description = "Lectio 桌面壳：窗口、本机服务（Python sidecar）的启停、拖文件导入"
 authors = ["Lectio"]
 license = ""

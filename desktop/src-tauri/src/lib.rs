@@ -41,6 +41,7 @@ use tauri::{AppHandle, Emitter, Manager, RunEvent, WebviewUrl, WebviewWindowBuil
 mod datadir;
 mod exports;
 mod job;
+mod updater;
 
 const DEFAULT_PORT: u16 = 8765;
 /// `/api/health` 里的 `service` 字段：用它确认对端是不是 Lectio 的后端
@@ -348,8 +349,7 @@ fn kill_tree(child: &mut Child) {
 }
 
 /// 应用内安装更新前先停掉自己起的本机服务并等端口与文件句柄释放，防止 NSIS 覆写 backend/ 时遇到文件占用。
-#[tauri::command]
-fn prepare_for_update(state: tauri::State<'_, Backend>) {
+pub(crate) fn stop_backend_for_update(state: &Backend) {
     if let Ok(mut slot) = state.child.lock()
         && let Some(mut child) = slot.take()
     {
@@ -361,6 +361,11 @@ fn prepare_for_update(state: tauri::State<'_, Backend>) {
     {
         wait_port_free(*port, Duration::from_secs(5));
     }
+}
+
+#[tauri::command]
+fn prepare_for_update(state: tauri::State<'_, Backend>) {
+    stop_backend_for_update(&state);
 }
 
 fn norm_path(p: &Path) -> String {
@@ -626,6 +631,10 @@ pub fn run() {
             datadir::change_data_dir,
             prepare_for_update,
             backend_status,
+            updater::check_app_update,
+            updater::download_app_update,
+            updater::install_app_update,
+            updater::clear_app_update,
         ])
         .plugin(
             tauri_plugin_log::Builder::default()
@@ -640,6 +649,7 @@ pub fn run() {
             ready: AtomicBool::new(false),
             failed: AtomicBool::new(false),
         })
+        .manage(updater::PendingUpdate::default())
         .setup(|app| {
             // 托盘建不出来（系统禁用了通知区域）不影响主窗口
             if let Err(e) = build_tray(app) {

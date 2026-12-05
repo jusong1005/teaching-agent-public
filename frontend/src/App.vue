@@ -259,12 +259,21 @@ onMounted(async () => {
       ]),
     })
   }
-  // 启动 3 秒后静默探一次新版本，之后每 4 小时定时巡检一次（长时间挂机也能第一时间提示）
-  const updateTimer = window.setTimeout(() => void updater.checkUpdate({ silent: true }), 3000)
+  // 启动 2 秒后静默并发探测新版本，之后每 4 小时定时巡检一次；
+  // 若启动时网络抖动失败，updater store 会自动退避重试，联网恢复或窗口切回前台也会立即补查
+  const updateTimer = window.setTimeout(() => void updater.checkUpdate({ silent: true }), 2000)
   const updateInterval = window.setInterval(() => void updater.checkUpdate({ silent: true }), 4 * 60 * 60 * 1000)
+  const onOnline = () => updater.ensureCheckedSoon()
+  const onVisible = () => {
+    if (document.visibilityState === 'visible') updater.ensureCheckedSoon()
+  }
+  window.addEventListener('online', onOnline)
+  document.addEventListener('visibilitychange', onVisible)
   cleanups.push(() => {
     window.clearTimeout(updateTimer)
     window.clearInterval(updateInterval)
+    window.removeEventListener('online', onOnline)
+    document.removeEventListener('visibilitychange', onVisible)
   })
 })
 onBeforeUnmount(() => cleanups.forEach((stop) => stop()))

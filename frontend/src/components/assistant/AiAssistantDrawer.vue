@@ -1350,6 +1350,7 @@ function renderMarkdown(raw: string): string {
   min-height: 0;
   border-left: 1px solid var(--border);
   background: var(--bg-surface);
+  box-shadow: var(--edge-left);
   z-index: 20;
 }
 

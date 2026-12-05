@@ -223,9 +223,11 @@ pub async fn download_app_update(
     Err(last_err)
 }
 
-/// 停止本机后端并安装已下载校验通过的更新包；macOS 替换 .app 后自动重启生效。
+/// 停止本机后端并在独立阻塞线程安装已下载校验通过的更新包；
+/// macOS 下在主线程直接调 `update.install()` 会在管理员授权弹窗（`run_on_main_thread`）处死锁，
+/// 改为 `async` + `spawn_blocking`，替换完成后释放单实例锁并通过 `request_restart()` 平滑重启。
 #[tauri::command]
-pub fn install_app_update(
+pub async fn install_app_update(
     app: AppHandle,
     backend: State<'_, Backend>,
     state: State<'_, PendingUpdate>,
@@ -248,10 +250,18 @@ pub fn install_app_update(
 
     crate::stop_backend_for_update(&backend);
 
-    if let Err(err) = slot.update.install(&bytes) {
+    let update = slot.update;
+    let (update, bytes, install_res) = tauri::async_runtime::spawn_blocking(move || {
+        let res = update.install(&bytes);
+        (update, bytes, res)
+    })
+    .await
+    .map_err(|e| format!("更新安装线程异常中止：{e}"))?;
+
+    if let Err(err) = install_res {
         if let Ok(mut guard) = state.0.lock() {
             *guard = Some(PendingSlot {
-                update: slot.update,
+                update,
                 bytes: Some(bytes),
             });
         }
@@ -259,17 +269,18 @@ pub fn install_app_update(
     }
 
     // Windows 下 NSIS 会在 install() 内拉起安装向导并退出当前进程；
-    // macOS 替换 .app 包后需主动调用 app.restart() 重启到新版本（restart 返回 `!`）
+    // macOS 替换 .app 包后先释放 single-instance 套接字再请求事件循环重启，避免新实例启动时被旧锁拦截
     #[cfg(target_os = "macos")]
     {
-        app.restart();
+        log::info!("macOS 更新包替换完成，释放单实例锁并请求重启");
+        tauri_plugin_single_instance::destroy(&app);
+        app.request_restart();
     }
 
     #[cfg(not(target_os = "macos"))]
-    {
-        let _ = app;
-        Ok(())
-    }
+    let _ = app;
+
+    Ok(())
 }
 
 /// 释放内存中暂存的更新包状态

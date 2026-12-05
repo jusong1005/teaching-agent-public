@@ -2474,7 +2474,8 @@ async function stop() {
   padding: 6px 10px;
   border: 1px solid var(--border);
   border-radius: var(--r-panel);
-  background: var(--bg-topbar);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-1);
 }
 
 .pager-pill {
@@ -2483,9 +2484,10 @@ async function stop() {
   align-items: center;
   gap: 1px;
   padding: 2px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--btn-border);
   border-radius: var(--r-pill);
-  background: var(--bg-surface);
+  background: var(--btn-bg);
+  box-shadow: var(--shadow-btn);
 }
 
 .pg-btn {

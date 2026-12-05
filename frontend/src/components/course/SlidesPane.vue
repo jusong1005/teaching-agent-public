@@ -2064,19 +2064,21 @@ video.screen {
   align-items: center;
   gap: 4px;
   padding: 4px 11px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--btn-border);
   border-radius: var(--r-pill);
-  background: var(--bg-surface);
+  background: var(--btn-bg);
+  box-shadow: var(--shadow-btn);
   color: var(--text-1);
   font-size: var(--fs-xs);
   font-weight: 500;
   white-space: nowrap;
-  transition: background-color var(--dur-fast), border-color var(--dur-fast), color var(--dur-fast);
+  transition: background-color var(--dur-fast), border-color var(--dur-fast), color var(--dur-fast), box-shadow var(--dur-fast);
 }
 
 .kvb-dl:hover {
-  background: var(--bg-subtle);
-  border-color: var(--border-strong);
+  background: var(--btn-hover-bg);
+  border-color: var(--btn-hover-border);
+  box-shadow: var(--shadow-btn-hover);
   color: var(--text-1);
   text-decoration: none;
 }
@@ -2102,7 +2104,7 @@ video.screen {
   padding: 3px;
   border: 0;
   border-radius: var(--r-pill);
-  background: var(--bg-subtle);
+  background: var(--btn-bg);
 }
 
 .mode-seg button {
@@ -2258,9 +2260,9 @@ video.screen {
   align-items: center;
   gap: 1px;
   padding: 2px;
-  border: 1px solid var(--border);
+  border: 1px solid transparent;
   border-radius: var(--r-pill);
-  background: var(--bg-elevated);
+  background: var(--btn-bg);
 }
 
 .pg-btn {

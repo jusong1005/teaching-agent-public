@@ -10,21 +10,27 @@
 :root {
   color-scheme: light;
 
-  /* 面：纯净白画布 + 克制中性浅灰景深（零绿偏色） */
-  --bg-app: #ffffff;
+  /* 面：净云白画布 + 纯白柔云浮卡 + 轻灰无框实心按钮（Soft Porcelain 云感极简） */
+  --bg-app: #f6f7f9;
   --bg-surface: #ffffff;
-  --bg-elevated: #f8f9fa;
-  --bg-subtle: #eff1f3;
-  --bg-sunken: #e5e8eb;
-  --bg-rail: #f5f6f7;
-  --bg-topbar: #fafbfb;
+  --bg-elevated: #fafbfc;
+  --bg-subtle: #eceff4;
+  --bg-sunken: #e2e6ee;
+  --bg-rail: #ffffff;
+  --bg-topbar: #ffffff;
   --bg-stage: #151918;
-  --bg-dock: rgba(255, 255, 255, 0.95);
-  --dock-border: #e3e7ea;
+  --bg-dock: rgba(255, 255, 255, 0.96);
+  --dock-border: rgba(15, 23, 42, 0.06);
 
-  /* 线：清晰柔和中性细线 */
-  --border: #e7ebee;
-  --border-strong: #cfd6db;
+  /* 按钮与轻操作控件：现代无重框实心轻灰块，在纯白卡片上形成利落色差 */
+  --btn-bg: #eef1f5;
+  --btn-hover-bg: #e3e8ef;
+  --btn-border: transparent;
+  --btn-hover-border: transparent;
+
+  /* 线：极轻柔和分割边 */
+  --border: rgba(15, 23, 42, 0.07);
+  --border-strong: rgba(15, 23, 42, 0.15);
 
   /* 字：锐利深炭墨与中性灰 */
   --text-1: #16191b;
@@ -32,17 +38,17 @@
   --text-3: #747d85;
   --text-inverse: #ffffff;
 
-  /* 主按钮（深炭墨黑压场）+ 浅薄荷青绿语义点缀 */
-  --accent: #1b785c;
-  --accent-hover: #145e47;
+  /* 主按钮（深靛炭黑压场）+ 薄荷青绿语义点缀 */
+  --accent: #18795b;
+  --accent-hover: #125e46;
   --accent-fill: #47b590;
-  --accent-btn-bg: #1c2220;
-  --accent-btn-hover: #2d3633;
-  --accent-btn-border: #1c2220;
+  --accent-btn-bg: #181c24;
+  --accent-btn-hover: #2a303d;
+  --accent-btn-border: #181c24;
   --accent-btn-text: #ffffff;
-  --accent-weak: #ebf7f1;
-  --accent-soft: #d9efe4;
-  --focus-ring: rgba(27, 120, 92, 0.22);
+  --accent-weak: #e8f7f1;
+  --accent-soft: #d3efe3;
+  --focus-ring: rgba(24, 121, 91, 0.22);
 
   /* 状态色 */
   --ok: #1b785c;
@@ -63,13 +69,21 @@
   --r-btn: 8px;
   --r-input: 8px;
   --r-panel: 12px;
-  --r-card: 14px;
+  --r-card: 16px;
   --r-pill: 999px;
 
-  /* 阴影体系 */
-  --shadow-1: 0 1px 2px rgba(19, 32, 27, 0.04);
-  --shadow-2: 0 6px 18px rgba(19, 32, 27, 0.07), 0 1px 3px rgba(19, 32, 27, 0.04);
-  --shadow-pop: 0 20px 44px rgba(15, 29, 24, 0.14), 0 4px 12px rgba(15, 29, 24, 0.06);
+  /* 阴影与柔性边缘体系：柔云弥散投影替代生硬切线 */
+  --shadow-1: 0 4px 20px -4px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.03);
+  --shadow-2: 0 14px 36px -6px rgba(15, 23, 42, 0.11), 0 2px 8px rgba(15, 23, 42, 0.05);
+  --shadow-pop: 0 24px 52px -8px rgba(15, 23, 42, 0.16), 0 6px 16px -2px rgba(15, 23, 42, 0.07);
+  --shadow-btn: none;
+  --shadow-btn-hover: none;
+  --shadow-btn-primary: 0 3px 10px -2px rgba(24, 28, 36, 0.24);
+  --shadow-inset: none;
+  --edge-right: 6px 0 22px -10px rgba(15, 23, 42, 0.10);
+  --edge-left: -6px 0 22px -10px rgba(15, 23, 42, 0.10);
+  --edge-bottom: 0 6px 20px -12px rgba(15, 23, 42, 0.10);
+  --edge-top: 0 -4px 16px -10px rgba(15, 23, 42, 0.08);
 
   /* 间距 */
   --sp-1: 4px;
@@ -116,19 +130,24 @@
 [data-theme='dark'] {
   color-scheme: dark;
 
-  --bg-app: #111315;
-  --bg-surface: #171a1d;
-  --bg-elevated: #1d2125;
-  --bg-subtle: #24292e;
-  --bg-sunken: #0c0e10;
-  --bg-rail: #131619;
-  --bg-topbar: #15181b;
-  --bg-stage: #0a0c0d;
-  --bg-dock: rgba(23, 26, 29, 0.94);
-  --dock-border: #2c3238;
+  --bg-app: #0d1014;
+  --bg-surface: #161a20;
+  --bg-elevated: #1c2129;
+  --bg-subtle: #242a34;
+  --bg-sunken: #090b0e;
+  --bg-rail: #12161b;
+  --bg-topbar: #12161b;
+  --bg-stage: #080a0c;
+  --bg-dock: rgba(22, 26, 32, 0.95);
+  --dock-border: rgba(255, 255, 255, 0.08);
 
-  --border: #272c32;
-  --border-strong: #394048;
+  --btn-bg: #232934;
+  --btn-hover-bg: #2d3442;
+  --btn-border: transparent;
+  --btn-hover-border: transparent;
+
+  --border: rgba(255, 255, 255, 0.075);
+  --border-strong: rgba(255, 255, 255, 0.15);
 
   --text-1: #eff2f4;
   --text-2: #b5bcc4;
@@ -159,9 +178,17 @@
   --muted: #8e97a1;
   --muted-weak: #24292e;
 
-  --shadow-1: 0 1px 0 rgba(255, 255, 255, 0.03) inset;
-  --shadow-2: 0 8px 24px rgba(0, 0, 0, 0.48);
-  --shadow-pop: 0 22px 52px rgba(0, 0, 0, 0.68), 0 0 0 1px rgba(255, 255, 255, 0.06);
+  --shadow-1: 0 1px 0 rgba(255, 255, 255, 0.045) inset, 0 6px 20px -4px rgba(0, 0, 0, 0.42);
+  --shadow-2: 0 1px 0 rgba(255, 255, 255, 0.06) inset, 0 12px 30px rgba(0, 0, 0, 0.56);
+  --shadow-pop: 0 24px 54px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(255, 255, 255, 0.07);
+  --shadow-btn: none;
+  --shadow-btn-hover: none;
+  --shadow-btn-primary: 0 2px 8px rgba(0, 0, 0, 0.38);
+  --shadow-inset: none;
+  --edge-right: 4px 0 18px -4px rgba(0, 0, 0, 0.46);
+  --edge-left: -4px 0 18px -4px rgba(0, 0, 0, 0.46);
+  --edge-bottom: 0 4px 16px -4px rgba(0, 0, 0, 0.44);
+  --edge-top: 0 -3px 14px -4px rgba(0, 0, 0, 0.36);
 }
 
 [data-density='compact'] {

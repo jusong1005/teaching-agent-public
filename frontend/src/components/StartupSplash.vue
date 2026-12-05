@@ -46,7 +46,7 @@ const hint = computed(() => {
   height: 100%;
   display: grid;
   place-items: center;
-  background: var(--bg-canvas);
+  background: var(--bg-app);
   user-select: none;
 }
 

@@ -723,6 +723,7 @@ const running = computed(() => live.runningJobs.length)
   padding: 12px 0;
   background: var(--bg-rail);
   border-right: 1px solid var(--border);
+  box-shadow: var(--edge-right);
   position: relative;
   z-index: 62;
   user-select: none;

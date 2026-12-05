@@ -2,7 +2,7 @@
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "Lectio",
   "mainBinaryName": "Lectio",
-  "version": "0.3.7",
+  "version": "0.3.8",
   "identifier": "com.lectio.desktop",
   "build": {
     "frontendDist": "../../frontend/dist",

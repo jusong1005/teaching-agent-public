@@ -98,15 +98,21 @@ html.dark {
 }
 
 .el-button--default:not(.is-text):not(.is-link) {
-  background: var(--bg-surface);
-  border-color: var(--border);
+  background: var(--btn-bg);
+  border-color: var(--btn-border);
   color: var(--text-1);
+  box-shadow: var(--shadow-btn);
 }
 
 .el-button--default:not(.is-text):not(.is-link):hover {
-  background: var(--bg-subtle);
-  border-color: var(--border-strong);
+  background: var(--btn-hover-bg);
+  border-color: var(--btn-hover-border);
   color: var(--text-1);
+  box-shadow: var(--shadow-btn-hover);
+}
+
+.el-button--default:not(.is-text):not(.is-link):active {
+  box-shadow: var(--shadow-inset);
 }
 
 .el-button--primary {
@@ -121,6 +127,10 @@ html.dark {
   --el-button-active-text-color: var(--accent-btn-text);
 }
 
+.el-button--primary:not(.is-text):not(.is-link):not(.is-plain) {
+  box-shadow: var(--shadow-btn-primary);
+}
+
 .el-button--primary.is-text,
 .el-button--primary.is-link,
 .el-button--primary.is-plain {
@@ -131,11 +141,18 @@ html.dark {
 
 .el-button--primary.is-plain {
   --el-button-bg-color: var(--bg-surface);
-  --el-button-border-color: var(--border-strong);
+  --el-button-border-color: var(--btn-border);
   --el-button-text-color: var(--text-1);
   --el-button-hover-bg-color: var(--bg-subtle);
-  --el-button-hover-border-color: var(--text-3);
+  --el-button-hover-border-color: var(--btn-hover-border);
   --el-button-hover-text-color: var(--text-1);
+  background: var(--btn-bg);
+  box-shadow: var(--shadow-btn);
+}
+
+.el-button--primary.is-plain:hover {
+  background: var(--btn-hover-bg);
+  box-shadow: var(--shadow-btn-hover);
 }
 
 .el-button--danger:not(.is-text):not(.is-link):not(.is-plain) {

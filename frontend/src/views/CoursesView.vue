@@ -625,23 +625,25 @@ const pageSub = computed(() => {
   display: grid;
   place-items: center;
   padding: 0;
-  border: 1px solid var(--border);
+  border: 1px solid var(--btn-border);
   border-radius: var(--r-btn);
-  background: var(--bg-elevated);
+  background: var(--btn-bg);
+  box-shadow: var(--shadow-btn);
   color: var(--text-2);
   cursor: pointer;
-  transition: background-color var(--dur-fast), border-color var(--dur-fast), color var(--dur-fast);
+  transition: background-color var(--dur-fast), border-color var(--dur-fast), color var(--dur-fast), box-shadow var(--dur-fast);
 }
 
 .side-toggle:hover {
-  background: var(--bg-subtle);
-  border-color: var(--border-strong);
+  background: var(--btn-hover-bg);
+  border-color: var(--btn-hover-border);
+  box-shadow: var(--shadow-btn-hover);
   color: var(--text-1);
 }
 
 .side-toggle.on {
-  background: var(--bg-subtle);
-  border-color: var(--border);
+  background: var(--bg-surface);
+  border-color: var(--btn-hover-border);
   color: var(--text-1);
 }
 
@@ -683,7 +685,7 @@ const pageSub = computed(() => {
   gap: 3px;
   padding: 3px;
   border-radius: var(--r-pill);
-  background: var(--bg-subtle);
+  background: var(--btn-bg);
 }
 
 .ws-tab {
@@ -708,7 +710,7 @@ const pageSub = computed(() => {
   background: var(--bg-surface);
   color: var(--accent);
   font-weight: 600;
-  box-shadow: 0 1px 3px rgba(17, 24, 21, 0.08), 0 0 0 1px color-mix(in srgb, var(--border) 70%, transparent);
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.08);
 }
 
 @media (max-width: 1100px) {

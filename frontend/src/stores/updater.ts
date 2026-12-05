@@ -284,6 +284,14 @@ export const useUpdaterStore = defineStore('updater', () => {
     error.value = ''
     try {
       await activeHandle.install()
+      // 正常情况下 Windows NSIS / macOS request_restart 会立即退出当前进程；
+      // 若系统安全策略暂缓拉起新实例，给明确提示并避免按钮永久转圈
+      window.setTimeout(() => {
+        if (status.value === 'installing') {
+          status.value = 'ready'
+          ElMessage.success('新版本已安装完成，若未自动重启请退出软件后重新打开')
+        }
+      }, 6000)
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       error.value = msg

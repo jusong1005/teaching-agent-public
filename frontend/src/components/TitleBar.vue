@@ -208,6 +208,8 @@ const where = computed(() => {
 
 <style scoped>
 .titlebar {
+  position: relative;
+  z-index: 10;
   height: var(--h-titlebar);
   flex: 0 0 auto;
   display: flex;
@@ -216,6 +218,7 @@ const where = computed(() => {
   padding: 0 12px 0 14px;
   background: var(--bg-topbar);
   border-bottom: 1px solid var(--border);
+  box-shadow: var(--edge-bottom);
   user-select: none;
   transition: padding-left var(--dur-fast) var(--ease);
 }
@@ -263,9 +266,9 @@ const where = computed(() => {
   gap: 7px;
   height: 26px;
   padding: 0 6px 0 10px;
-  border: 1px solid var(--border);
+  border: 1px solid transparent;
   border-radius: var(--r-btn);
-  background: var(--bg-app);
+  background: var(--btn-bg);
   color: var(--text-3);
   font-size: var(--fs-xs);
   cursor: pointer;
@@ -273,8 +276,7 @@ const where = computed(() => {
 }
 
 .search-trigger:hover {
-  border-color: var(--border-strong);
-  background: var(--bg-subtle);
+  background: var(--btn-hover-bg);
   color: var(--text-2);
 }
 
@@ -292,16 +294,15 @@ const where = computed(() => {
   max-width: 280px;
   height: 26px;
   padding: 0 9px;
-  border: 1px solid var(--border);
-  background: var(--bg-app);
+  border: 1px solid transparent;
+  background: var(--btn-bg);
   color: var(--text-1);
   font-weight: 600;
-  transition: border-color var(--dur-fast), background-color var(--dur-fast);
+  transition: background-color var(--dur-fast);
 }
 
 .source-chip:hover {
-  border-color: var(--border-strong);
-  background: var(--bg-subtle);
+  background: var(--btn-hover-bg);
 }
 
 .live-dot {

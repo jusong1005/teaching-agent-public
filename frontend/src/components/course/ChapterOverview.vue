@@ -1478,13 +1478,13 @@ defineExpose({ scrollToGenerate })
 }
 
 .editorial-doc {
-  max-width: 820px;
+  max-width: 860px;
   width: 100%;
   margin: 0 auto;
-  padding: 34px 0 64px;
+  padding: 28px 0 64px;
   display: flex;
   flex-direction: column;
-  gap: 36px;
+  gap: 20px;
 }
 
 /* ---------------------------------------------------------- 杂志式章节头 */
@@ -1568,15 +1568,17 @@ defineExpose({ scrollToGenerate })
   white-space: nowrap;
 }
 
-/* 纯排版 4 列数据带（无卡片框，仅上下 1px 细线 + 内部细竖线） */
+/* 4 列数据卡片带：纯白浮卡落在柔雾浅灰画布上，内以轻细竖线分隔 */
 .stats {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 16px 20px;
   margin-top: 8px;
-  padding: 18px 0;
-  border-top: 1px solid var(--border);
-  border-bottom: 1px solid var(--border);
+  padding: 18px 22px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-card);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-1);
   align-items: start;
 }
 
@@ -1633,12 +1635,17 @@ defineExpose({ scrollToGenerate })
   }
 }
 
-/* ---------------------------------------------------------- 无框通用章节区块 */
+/* ---------------------------------------------------------- 立体卡片章节区块 */
 
 .ed-sec {
   display: flex;
   flex-direction: column;
   gap: 14px;
+  padding: 20px 22px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-card);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-1);
   scroll-margin-top: 24px;
 }
 
@@ -1798,33 +1805,37 @@ defineExpose({ scrollToGenerate })
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 0 10px;
-  border: 1px solid transparent;
+  padding: 0 11px;
+  border: 1px solid var(--btn-border);
   border-radius: var(--r-btn);
-  background: var(--bg-subtle);
+  background: var(--btn-bg);
+  box-shadow: var(--shadow-btn);
   color: var(--text-2);
   font-size: var(--fs-xs);
   font-weight: 600;
   line-height: 1;
   white-space: nowrap;
   cursor: pointer;
-  transition: background-color var(--dur-fast), color var(--dur-fast), border-color var(--dur-fast);
+  transition: background-color var(--dur-fast), color var(--dur-fast), border-color var(--dur-fast), box-shadow var(--dur-fast);
 }
 
 .params-toggle:hover {
   color: var(--text-1);
-  border-color: var(--border);
+  background: var(--btn-hover-bg);
+  border-color: var(--btn-hover-border);
+  box-shadow: var(--shadow-btn-hover);
 }
 
 .params-toggle.on {
   background: var(--accent-weak);
+  border-color: color-mix(in srgb, var(--accent) 36%, transparent);
   color: var(--accent);
 }
 
 .gen-tray {
   padding: 14px 16px;
-  border-top: 1px solid var(--border);
-  border-bottom: 1px solid var(--border);
+  border: 1px solid var(--border);
+  border-radius: var(--r-panel);
   background: var(--bg-elevated);
   display: flex;
   flex-direction: column;
@@ -2226,9 +2237,10 @@ defineExpose({ scrollToGenerate })
   align-items: center;
   gap: 4px;
   max-width: 100%;
-  padding: 3px 10px;
+  padding: 4px 12px;
+  border: 1px solid transparent;
   border-radius: var(--r-pill);
-  background: var(--bg-subtle);
+  background: var(--btn-bg);
   color: var(--text-1);
   font-size: var(--fs-xs);
   font-weight: 500;
@@ -2240,7 +2252,7 @@ defineExpose({ scrollToGenerate })
 }
 
 .exp:hover {
-  background: var(--accent-weak);
+  background: var(--btn-hover-bg);
   color: var(--accent);
   text-decoration: none;
 }

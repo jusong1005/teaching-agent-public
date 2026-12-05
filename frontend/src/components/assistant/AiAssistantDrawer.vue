@@ -16,6 +16,7 @@ import type {
   QuestionType,
   RewriteTarget,
 } from '@/api/client'
+import { detectExerciseIntent, detectRewriteIntent } from '@/lib/assistantIntent'
 import { EXERCISE_STYLE_OPTIONS, exerciseStyleLabel } from '@/lib/exerciseStyle'
 import { useAssistantStore } from '@/stores/assistant'
 import { useLiveStore } from '@/stores/live'
@@ -110,17 +111,17 @@ const scopeName = computed(() => {
   return '当前课程'
 })
 
-const looksLikeExercise = computed(() =>
-  /(?:出|生成|设计|命制|来|编写)\s*(?:一些|几道|若干|\d+|[一二两三四五六七八九十]+)?\s*(?:道|个|套)?[^，。！？\n]{0,14}(?:题目?|习题|考题|试题|单选|多选|判断|填空|简答)/.test(
-    assistant.draftText,
-  ),
+const nudgeDismissed = ref(false)
+watch(
+  () => [assistant.draftText.trim(), assistant.mode] as const,
+  ([txt]) => {
+    if (!txt) nudgeDismissed.value = false
+  },
 )
 
-const looksLikeRewrite = computed(() =>
-  /(?:改写|重写|扩写|扩充|精简|压缩|瘦身|润色|修改(?:一下)?(?:讲稿|讲义|这页|这部分)|(?:再)?讲得?(?:更)?(?:详细|细致|通俗|口语|接地气|简短|精炼))/.test(
-    assistant.draftText,
-  ),
-)
+const looksLikeExercise = computed(() => !nudgeDismissed.value && detectExerciseIntent(assistant.draftText))
+
+const looksLikeRewrite = computed(() => !nudgeDismissed.value && detectRewriteIntent(assistant.draftText))
 
 const placeholderText = computed(() => {
   if (assistant.mode === 'exercise') {
@@ -1105,11 +1106,21 @@ function renderMarkdown(raw: string): string {
       <!-- 自由提问下检测到出题/改稿意图时，一键切到可落盘模式 -->
       <div v-if="assistant.mode === 'ask' && looksLikeExercise" class="mode-nudge">
         <span>检测到你想出题：切到「出题草稿」可生成结构化题目并一键加入题库</span>
-        <button type="button" class="nudge-btn" @click="assistant.setMode('exercise')">切换模式</button>
+        <div class="nudge-actions">
+          <button type="button" class="nudge-btn" @click="assistant.setMode('exercise')">切换模式</button>
+          <button type="button" class="nudge-close" title="忽略本次提示" aria-label="忽略提示" @click="nudgeDismissed = true">
+            <AppIcon name="x" :size="12" />
+          </button>
+        </div>
       </div>
       <div v-else-if="assistant.mode === 'ask' && looksLikeRewrite" class="mode-nudge">
         <span>想要直接修改讲稿？切到「改写讲稿」可逐页对比并一键写回</span>
-        <button type="button" class="nudge-btn" @click="assistant.setMode('rewrite')">切到改稿</button>
+        <div class="nudge-actions">
+          <button type="button" class="nudge-btn" @click="assistant.setMode('rewrite')">切到改稿</button>
+          <button type="button" class="nudge-close" title="忽略本次提示" aria-label="忽略提示" @click="nudgeDismissed = true">
+            <AppIcon name="x" :size="12" />
+          </button>
+        </div>
       </div>
 
       <!-- 改写模式下的目标切换条 -->
@@ -1907,6 +1918,13 @@ function renderMarkdown(raw: string): string {
   font-size: 11.5px;
 }
 
+.nudge-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+
 .nudge-btn {
   border: 0;
   border-radius: var(--r-pill);
@@ -1916,6 +1934,24 @@ function renderMarkdown(raw: string): string {
   font-size: 11px;
   cursor: pointer;
   white-space: nowrap;
+}
+
+.nudge-close {
+  width: 20px;
+  height: 20px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--accent);
+  opacity: 0.72;
+  cursor: pointer;
+}
+
+.nudge-close:hover {
+  opacity: 1;
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
 }
 
 .ex-preset-strip {

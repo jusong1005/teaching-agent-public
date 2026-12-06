@@ -14,7 +14,7 @@
 </p>
 
 <p>
-  <code>v0.3.8</code> &nbsp;·&nbsp;
+  <code>v0.3.9</code> &nbsp;·&nbsp;
   <code>Windows 10/11 &amp; macOS 11+</code> &nbsp;·&nbsp;
   <code>内置 Python &amp; FFmpeg · 开箱即用</code> &nbsp;·&nbsp;
   <code>本地优先 · 密钥加密</code> &nbsp;·&nbsp;
@@ -38,7 +38,7 @@
 
 <img src="frontend/screenshots/slides-pane.png" alt="Lectio 工作台全景" width="100%" />
 
-<sub><em>Lectio v0.3.8 课件与微课工作台：左侧悬浮引导条按需展开目录、页面、文稿与 AI 助手，主画布沉浸播放带字幕微课视频与课件页图</em></sub>
+<sub><em>Lectio v0.3.9 课件与微课工作台：左侧悬浮引导条按需展开目录、页面、文稿与 AI 助手，主画布沉浸播放带字幕微课视频与课件页图</em></sub>
 
 </div>
 
@@ -154,7 +154,7 @@ flowchart LR
     <td width="33.3%" align="center" valign="top">
       <code>STEP 01</code><br />
       <strong>安装并启动</strong><br /><br />
-      <sub>双击 <code>Lectio_0.3.8_x64-setup.exe</code> 安装到非系统盘，免装 Python 与 FFmpeg</sub>
+      <sub>双击 <code>Lectio_0.3.9_x64-setup.exe</code> 安装到非系统盘，免装 Python 与 FFmpeg</sub>
     </td>
     <td width="33.3%" align="center" valign="top">
       <code>STEP 02</code><br />
@@ -173,9 +173,9 @@ flowchart LR
 
 前往 [GitHub Releases](https://github.com/jusong1005/teaching-agent-public/releases/latest) 按电脑类型下载对应安装包（3 个版本均已内置 Python 运行时与 FFmpeg，免配环境）：
 
-- **Windows（64 位）**：下载 `Lectio_0.3.8_x64-setup.exe` 双击按简体中文向导安装（当前用户模式，无需管理员权限）。建议选在空间充裕的非系统盘（如 `D:\Lectio`），默认数据目录 `workspace\` 会随安装目录落盘，避免视频占满 C 盘。
-- **macOS（Apple Silicon M1/M2/M3/M4 芯片）**：推荐下载 `Lectio_0.3.8_aarch64.pkg`（双击按系统安装向导直接装入「应用程序」），或下载 `Lectio_0.3.8_aarch64.dmg`（打开后将左侧 `Lectio` 拖入右侧 `Applications`）。
-- **macOS（2020 年及更早 Intel 芯片）**：推荐下载 `Lectio_0.3.8_x64.pkg`（支持 macOS 11 Big Sur 及以上，双击按向导直接安装），或下载 `Lectio_0.3.8_x64.dmg` 拖入「应用程序」。
+- **Windows（64 位）**：下载 `Lectio_0.3.9_x64-setup.exe` 双击按简体中文向导安装（当前用户模式，无需管理员权限）。建议选在空间充裕的非系统盘（如 `D:\Lectio`），默认数据目录 `workspace\` 会随安装目录落盘，避免视频占满 C 盘。
+- **macOS（Apple Silicon M1/M2/M3/M4 芯片）**：推荐下载 `Lectio_0.3.9_aarch64.pkg`（双击按系统安装向导直接装入「应用程序」），或下载 `Lectio_0.3.9_aarch64.dmg`（打开后将左侧 `Lectio` 拖入右侧 `Applications`）。
+- **macOS（2020 年及更早 Intel 芯片）**：推荐下载 `Lectio_0.3.9_x64.pkg`（支持 macOS 11 Big Sur 及以上，双击按向导直接安装），或下载 `Lectio_0.3.9_x64.dmg` 拖入「应用程序」。
 
 > [!IMPORTANT]
 > **首次打开的系统安全放行提示**（当前安装包暂未附加商业签名证书）：
@@ -593,7 +593,11 @@ workspace/
 
 ### 版本记录
 
-- **`v0.3.8`**（当前版本）
+- **`v0.3.9`**（当前版本）
+  - **讲义编辑器模块化工作区重构**：将编辑页拆分为独立的 `PPT 舞台`、`文稿编辑`、`AI 备课助手`、`页面导航` 与 `整章生成` 面板，彻底取消悬浮抽屉对 PPT 与底部翻页/试听栏的遮挡；
+  - **可视化排版预设与拖拽吸附换位**：顶栏新增「工作区排版」菜单（内置专注双栏 / AI 左三栏 / AI 右三栏 / 上下提词器 4 套带线框预览的预设，并支持保存个人排版与一键复位），支持按住任意面板顶栏拖拽吸附至左/右/最右/下方槽位、全缝隙调宽调高与单区专注放大；
+  - **页面面板与跨页细节统一**：讲义编辑页「页面 / 生成 / AI」三面板严格等宽并升级为双列 16:9 高清缩略图网格，编辑态 AI 空态精简聚焦本页改稿，并与课件页的左侧导览胶囊统一为完全一致的尺寸和位置。
+- **`v0.3.8`**
   - **修复 macOS 应用内更新重启无反应**：将更新包解包与替换移入后台线程执行，彻底消除 `.pkg` 安装版授权弹窗引发的主线程死锁，替换后先释放单实例锁再平滑重启，并补充安装超时防转圈提示；
   - **界面「云感极简」层次升级**：优化浅色/深色双主题的画布与浮卡色差，以柔和漫射阴影替代生硬平切线，普通按钮改用无重框轻实心色块，并将概览页指标、生成与输出区统一升级为柔云浮卡。
 - **`v0.3.7`**
@@ -638,7 +642,7 @@ workspace/
 
 如遇文档未涵盖的问题或有功能建议，欢迎联系项目维护团队或指导老师；反馈时请附上：
 
-1. **软件版本号**（在「设置 → 关于」查看，如 `v0.3.8`）；
+1. **软件版本号**（在「设置 → 关于」查看，如 `v0.3.9`）；
 2. **问题现象与报错截图**；
 3. 若涉及任务失败，请附带 `<数据目录>\.work\jobs\<任务ID>.log` 末尾日志。
 

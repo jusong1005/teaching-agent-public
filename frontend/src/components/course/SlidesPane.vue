@@ -1430,12 +1430,12 @@ onBeforeUnmount(() => {
 
 .guide-dock-col {
   flex: 0 0 auto;
-  width: 70px;
+  width: 64px;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  padding: 16px 0 16px 12px;
+  padding: 0 4px 0 8px;
   z-index: 25;
 }
 
@@ -1444,22 +1444,22 @@ onBeforeUnmount(() => {
   flex-direction: column;
   align-items: center;
   gap: 6px;
-  padding: 8px 6px;
-  border: 1px solid var(--border);
-  border-radius: 16px;
+  padding: 7px 5px;
+  border: 1px solid var(--dock-border);
+  border-radius: 15px;
   background: var(--bg-dock);
   backdrop-filter: blur(10px);
-  box-shadow: 0 10px 28px rgba(17, 24, 21, 0.08), 0 1px 3px rgba(17, 24, 21, 0.05);
+  box-shadow: var(--shadow-1);
 }
 
-:global(.dark) .guide-dock {
+:global([data-theme='dark']) .guide-dock {
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(255, 255, 255, 0.05);
 }
 
 .dock-item {
   position: relative;
-  width: 48px;
-  height: 50px;
+  width: 44px;
+  height: 46px;
   padding: 0;
   border: 0;
   border-radius: 11px;
@@ -1512,8 +1512,8 @@ onBeforeUnmount(() => {
 
 .dock-dot {
   position: absolute;
-  top: 7px;
-  right: 8px;
+  top: 6px;
+  right: 7px;
   width: 7px;
   height: 7px;
   border-radius: 50%;

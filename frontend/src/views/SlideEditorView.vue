@@ -19,11 +19,35 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 
 import AppIcon from '@/components/AppIcon.vue'
 import AiAssistantDrawer from '@/components/assistant/AiAssistantDrawer.vue'
+import WorkspaceLayoutMenu from '@/components/editor/WorkspaceLayoutMenu.vue'
 import ReadingsDialog from '@/components/ReadingsDialog.vue'
 import VoiceCloneDialog from '@/components/VoiceCloneDialog.vue'
 import VoicePreviewButton from '@/components/VoicePreviewButton.vue'
 import { rememberPage } from '@/components/course/SlidesPane.vue'
 import { ApiError, api, fileUrl, type ClonedVoice, type RewriteTarget, type SectionLevel, type StartJobPayload } from '@/api/client'
+import {
+  PANEL_META,
+  allowedDropZonesFor,
+  applyBuiltInPreset,
+  applySavedPreset,
+  createDefaultWorkspace,
+  dockPanelTo,
+  findPanelSlot,
+  isPanelVisible,
+  loadCustomPresets,
+  loadWorkspaceState,
+  normalizeWorkspace,
+  saveCustomPresets,
+  saveWorkspaceState,
+  swapAiSide,
+  togglePanel,
+  type AuxPanelId,
+  type BuiltInPreset,
+  type DockZone,
+  type SavedWorkspacePreset,
+  type WorkspaceLayoutState,
+  type WorkspacePanelId,
+} from '@/lib/editorWorkspace'
 import { chapterNumberOf, formatCount, formatDuration, sectionLevelLabel, stripSectionPrefix } from '@/lib/format'
 import { knowledgeLabel, pointsOfPage, sectionOfPage } from '@/lib/knowledge'
 import { parseNoteBlocks } from '@/lib/notes'
@@ -32,13 +56,11 @@ import { createWheelPager, stopScrollableCardWheel as onCardWheel } from '@/lib/
 import { useAssistantStore } from '@/stores/assistant'
 import { useLiveStore } from '@/stores/live'
 import { useProviderStore } from '@/stores/providers'
-import { useUiStore } from '@/stores/ui'
 import { normalizeVoiceInput, pickVoice, voiceDisplayName, voiceEngine } from '@/lib/voices'
 
 const live = useLiveStore()
 const assistant = useAssistantStore()
 const providerStore = useProviderStore()
-const ui = useUiStore()
 const route = useRoute()
 const router = useRouter()
 
@@ -97,7 +119,7 @@ function goWorkspace(targetTab: WorkspaceTab) {
 
 function askCurrentPageWithAi(mode: 'ask' | 'rewrite' = 'ask') {
   if (!courseId.value || !pageNo.value) {
-    openDrawer('ai')
+    setPanelOpen('ai', true)
     return
   }
   const topic = currentRow.value?.topic?.trim() || ''
@@ -115,7 +137,7 @@ function askCurrentPageWithAi(mode: 'ask' | 'rewrite' = 'ask') {
     },
     { mode, ...(mode === 'rewrite' ? { target } : {}) },
   )
-  activeDrawer.value = 'ai'
+  setPanelOpen('ai', true)
 }
 
 /* ------------------------------------------------------------ 划词局部 AI 精修（讲义 / 讲稿通用） */
@@ -338,98 +360,444 @@ function onPageAudioTime(event: Event) {
 
 watch([courseId, pageNo], () => stopPageAudio())
 
-/* -------------------------------------------------- 讲义栏宽度（可拖动）
+/* -------------------------------------------------- 模块化工作区引擎（4 独立面板 + 预设 + 拖拽吸附 + 单区放大） */
 
- * 老师的要求：「PPT 预览与右边讲义之间的线能拖」。所以右列宽度是一个可调值：
- *   - 拖动分隔线改宽（鼠标）；
- *   - 分隔线可聚焦，← → 也能调（键盘）；
- *   - 宽度记在 localStorage，下次打开还是这个宽。
- * 上界同时受窗口限制（最多占 62%），免得把 PPT 挤没。
- */
-const NOTES_MIN = 300
-const NOTES_KEY = 'ta.editor.notesWidth'
-const notesWidth = ref(Math.max(NOTES_MIN, Number(localStorage.getItem(NOTES_KEY)) || 460))
-const dragging = ref(false)
+const editorPageEl = ref<HTMLElement | null>(null)
+const containerWidth = ref(1360)
+let resizeObserver: ResizeObserver | null = null
 
-/** 左侧悬浮引导条与唯一悬浮卡片抽屉（默认全收起：页面 / 生成 / AI） */
-type EditorDrawer = 'pages' | 'gen' | 'ai'
-const activeDrawer = ref<EditorDrawer | null>(assistant.open ? 'ai' : null)
+const ws = ref<WorkspaceLayoutState>(loadWorkspaceState())
+const customPresets = ref<SavedWorkspacePreset[]>(loadCustomPresets())
+const maximizedPanel = ref<WorkspacePanelId | null>(null)
+const activeSplitter = ref<DockZone | null>(null)
 
-function openDrawer(kind: EditorDrawer) {
-  if (activeDrawer.value === kind) {
-    closeDrawer()
-    return
+// 首次进入若外部已打开 AI 助手（如 Ctrl+J），同步展开 AI 工作区
+if (assistant.open && !isPanelVisible(ws.value, 'ai')) {
+  ws.value = togglePanel(ws.value, 'ai', true)
+}
+
+function commitWorkspace(next: WorkspaceLayoutState) {
+  ws.value = normalizeWorkspace(next)
+  saveWorkspaceState(ws.value)
+  // 若最大化中的面板被关掉，自动退出最大化
+  if (maximizedPanel.value && maximizedPanel.value !== 'stage' && !isPanelVisible(ws.value, maximizedPanel.value)) {
+    maximizedPanel.value = null
   }
-  activeDrawer.value = kind
-  if (kind === 'ai') {
-    if (!assistant.open) assistant.setOpen(true)
-  } else if (assistant.open) {
-    assistant.setOpen(false)
+  // 保持全局 assistant.open 状态与 AI 工作区一致
+  const aiOn = isPanelVisible(ws.value, 'ai')
+  if (assistant.open !== aiOn) assistant.setOpen(aiOn)
+}
+
+function isVisible(panel: WorkspacePanelId): boolean {
+  return isPanelVisible(ws.value, panel)
+}
+
+function setPanelOpen(panel: AuxPanelId, forceOpen?: boolean) {
+  if (maximizedPanel.value && maximizedPanel.value !== panel && forceOpen !== false) {
+    maximizedPanel.value = null
   }
-  if (kind === 'pages') {
+  const next = togglePanel(ws.value, panel, forceOpen)
+  commitWorkspace(next)
+  if (panel === 'pages' && isPanelVisible(next, 'pages')) {
     void nextTick(() => document.querySelector('.thumbs .thumb.on')?.scrollIntoView({ block: 'nearest' }))
   }
 }
 
-function closeDrawer() {
-  const wasAi = activeDrawer.value === 'ai'
-  activeDrawer.value = null
-  if (wasAi && assistant.open) assistant.setOpen(false)
+function onApplyBuiltInPreset(id: BuiltInPreset['id']) {
+  maximizedPanel.value = null
+  const next = applyBuiltInPreset(ws.value, id)
+  // 根据预设微调默认宽以保证 PPT 与单行顶栏最佳观感
+  if (id === 'focus') {
+    next.widths.right = Math.max(next.widths.right, 440)
+  } else if (id === 'studio-left' || id === 'studio-right') {
+    next.widths.right = Math.min(next.widths.right, 356)
+    next.widths.left = Math.min(next.widths.left, 314)
+    next.widths.right2 = Math.min(next.widths.right2, 314)
+  }
+  commitWorkspace(next)
+}
+
+function onApplyCustomPreset(preset: SavedWorkspacePreset) {
+  maximizedPanel.value = null
+  commitWorkspace(applySavedPreset(ws.value, preset))
+}
+
+function onSaveCustomPreset(name: string) {
+  const created: SavedWorkspacePreset = {
+    id: `custom-${Date.now()}`,
+    name,
+    left: ws.value.left,
+    right: ws.value.right,
+    right2: ws.value.right2,
+    bottom: ws.value.bottom,
+    widths: { ...ws.value.widths },
+  }
+  customPresets.value = [...customPresets.value.slice(0, 7), created]
+  saveCustomPresets(customPresets.value)
+  ElMessage.success(`已保存排版预设「${name}」`)
+}
+
+function onDeleteCustomPreset(id: string) {
+  customPresets.value = customPresets.value.filter((p) => p.id !== id)
+  saveCustomPresets(customPresets.value)
+}
+
+function onSwapAiSide() {
+  maximizedPanel.value = null
+  commitWorkspace(swapAiSide(ws.value))
+}
+
+function onResetWorkspace() {
+  maximizedPanel.value = null
+  commitWorkspace(createDefaultWorkspace())
+  ElMessage.success('已恢复默认工作区排版')
+}
+
+function toggleMaximize(panel: WorkspacePanelId) {
+  maximizedPanel.value = maximizedPanel.value === panel ? null : panel
+}
+
+function onPanelHeaderDblClick(panel: WorkspacePanelId, event: MouseEvent) {
+  const target = event.target as HTMLElement | null
+  if (target?.closest('button, input, a, select')) return
+  toggleMaximize(panel)
 }
 
 watch(
   () => assistant.open,
   (open) => {
-    if (open) {
-      activeDrawer.value = 'ai'
-    } else if (activeDrawer.value === 'ai') {
-      activeDrawer.value = null
+    const visible = isPanelVisible(ws.value, 'ai')
+    if (open !== visible) {
+      ws.value = togglePanel(ws.value, 'ai', open)
+      saveWorkspaceState(ws.value)
     }
   },
 )
 
-function editorAvailableWidth(): number {
-  const railW = ui.showRail ? 52 : 0
-  return Math.max(360, window.innerWidth - railW - assistant.occupiedWidth)
+/* -------------------------------------------------- 动态 Grid 轨道计算 + 主画布保护 */
+
+const isNarrowViewport = computed(() => containerWidth.value <= 880)
+
+/** 计算各工作区槽位在 CSS Grid 中的精确列/行坐标与受保护后的宽度 */
+const wsGrid = computed(() => {
+  const state = ws.value
+  const maxP = maximizedPanel.value
+
+  if (maxP) {
+    return {
+      style: {
+        gridTemplateColumns: '64px minmax(0, 1fr)',
+        gridTemplateRows: 'minmax(0, 1fr)',
+      },
+      rowSpan: '1 / 2',
+      leftCol: maxP === state.left ? 2 : 0,
+      centerCol: maxP === 'stage' ? 2 : 0,
+      rightCol: maxP === state.right ? 2 : 0,
+      right2Col: maxP === state.right2 ? 2 : 0,
+      bottomRow: maxP === 'notes' && state.bottom === 'notes' ? 1 : 0,
+      leftSplitCol: 0,
+      rightSplitCol: 0,
+      right2SplitCol: 0,
+      hasBottomSplit: false,
+      notesRenderedW: containerWidth.value - 80,
+    }
+  }
+
+  // 极窄窗口（≤880px）：自动上下堆叠以保 PPT 可读
+  if (isNarrowViewport.value) {
+    const hasNotes = isPanelVisible(state, 'notes')
+    return {
+      style: {
+        gridTemplateColumns: '64px minmax(0, 1fr)',
+        gridTemplateRows: hasNotes ? 'minmax(340px, 1fr) minmax(240px, 44%)' : 'minmax(0, 1fr)',
+      },
+      rowSpan: '1 / 2',
+      leftCol: 0,
+      centerCol: 2,
+      rightCol: 0,
+      right2Col: 0,
+      bottomRow: hasNotes ? 2 : 0,
+      leftSplitCol: 0,
+      rightSplitCol: 0,
+      right2SplitCol: 0,
+      hasBottomSplit: false,
+      notesRenderedW: containerWidth.value - 80,
+    }
+  }
+
+  const avail = Math.max(540, containerWidth.value - 64 - 16)
+  const hasLeft = Boolean(state.left)
+  const hasRight = Boolean(state.right)
+  const hasRight2 = Boolean(state.right2)
+  const hasBottom = state.bottom === 'notes'
+  const sideCount = Number(hasLeft) + Number(hasRight) + Number(hasRight2)
+
+  let leftW = hasLeft ? state.widths.left : 0
+  let rightW = hasRight ? state.widths.right : 0
+  let right2W = hasRight2 ? state.widths.right2 : 0
+
+  // 三列及以上时，自动保护中间 PPT 主画布（至少保留 480px，且多栏下讲义默认不超 360px 除非用户拖宽）
+  const splitGap = sideCount * 10
+  const minStage = sideCount >= 3 ? 420 : sideCount === 2 ? 520 : 460
+  const budget = Math.max(260, avail - splitGap - minStage)
+  const sum = leftW + rightW + right2W
+  if (sum > budget && sum > 0) {
+    const ratio = budget / sum
+    if (hasLeft) leftW = Math.max(248, Math.round(leftW * ratio))
+    if (hasRight) rightW = Math.max(state.right === 'notes' ? 324 : 256, Math.round(rightW * ratio))
+    if (hasRight2) right2W = Math.max(256, Math.round(right2W * ratio))
+  }
+
+  const cols: string[] = ['64px']
+  let colIdx = 2
+  let leftCol = 0
+  let leftSplitCol = 0
+  if (hasLeft) {
+    leftCol = colIdx++
+    cols.push(`${leftW}px`)
+    leftSplitCol = colIdx++
+    cols.push('10px')
+  }
+
+  const centerCol = colIdx++
+  cols.push('minmax(0, 1fr)')
+
+  let rightSplitCol = 0
+  let rightCol = 0
+  if (hasRight) {
+    rightSplitCol = colIdx++
+    cols.push('10px')
+    rightCol = colIdx++
+    cols.push(`${rightW}px`)
+  }
+
+  let right2SplitCol = 0
+  let right2Col = 0
+  if (hasRight2) {
+    right2SplitCol = colIdx++
+    cols.push('10px')
+    right2Col = colIdx++
+    cols.push(`${right2W}px`)
+  }
+
+  const notesSlot = findPanelSlot(state, 'notes')
+  const notesRenderedW =
+    notesSlot === 'left'
+      ? leftW
+      : notesSlot === 'right'
+        ? rightW
+        : notesSlot === 'right2'
+          ? right2W
+          : avail - leftW - rightW - right2W - splitGap
+
+  return {
+    style: {
+      gridTemplateColumns: cols.join(' '),
+      gridTemplateRows: hasBottom ? `minmax(220px, 1fr) 10px ${state.widths.bottomHeight}px` : 'minmax(0, 1fr)',
+    },
+    rowSpan: hasBottom ? '1 / 4' : '1 / 2',
+    leftCol,
+    leftSplitCol,
+    centerCol,
+    rightSplitCol,
+    rightCol,
+    right2SplitCol,
+    right2Col,
+    bottomRow: hasBottom ? 3 : 0,
+    hasBottomSplit: hasBottom,
+    notesRenderedW,
+  }
+})
+
+const isNotesCompact = computed(() => !maximizedPanel.value && ws.value.bottom !== 'notes' && wsGrid.value.notesRenderedW < 458)
+
+function panelGridStyle(panel: WorkspacePanelId): Record<string, string | number> {
+  const g = wsGrid.value
+  const maxP = maximizedPanel.value
+  if (maxP) {
+    return maxP === panel ? { gridColumn: 2, gridRow: 1 } : { display: 'none' }
+  }
+  if (panel === 'stage') {
+    return { gridColumn: g.centerCol, gridRow: 1 }
+  }
+  const slot = findPanelSlot(ws.value, panel)
+  if (isNarrowViewport.value) {
+    if (panel === 'notes') return { gridColumn: 2, gridRow: 2 }
+    return {}
+  }
+  if (slot === 'left') return { gridColumn: g.leftCol, gridRow: g.rowSpan }
+  if (slot === 'right') return { gridColumn: g.rightCol, gridRow: g.rowSpan }
+  if (slot === 'right2') return { gridColumn: g.right2Col, gridRow: g.rowSpan }
+  if (slot === 'bottom') return { gridColumn: g.centerCol, gridRow: g.bottomRow }
+  return { display: 'none' }
 }
 
-function clampNotes(px: number) {
-  // 容器 ≤1200px 时 CSS 把讲义列封顶在 38cqw（给幻灯片留地方），拖动上限跟着一致
-  const avail = editorAvailableWidth()
-  const share = avail <= 1200 ? 0.38 : 0.56
-  const upper = Math.min(820, Math.round(avail * share))
-  return Math.max(NOTES_MIN, Math.min(upper, Math.round(px)))
+function isNarrowOverlayPanel(panel: AuxPanelId): boolean {
+  return isNarrowViewport.value && !maximizedPanel.value && panel !== 'notes' && isPanelVisible(ws.value, panel)
 }
 
-function rememberNotes() {
-  localStorage.setItem(NOTES_KEY, String(Math.round(notesWidth.value)))
-}
+/* -------------------------------------------------- 全缝隙拖拽调宽 / 调高 */
 
-function startDrag(event: MouseEvent) {
-  const host = (event.currentTarget as HTMLElement).parentElement
+function startSplitterDrag(zone: DockZone, event: MouseEvent) {
+  const host = editorPageEl.value
   if (!host) return
   event.preventDefault()
-  dragging.value = true
+  activeSplitter.value = zone
   const rect = host.getBoundingClientRect()
+  const startX = event.clientX
+  const startW =
+    zone === 'left'
+      ? ws.value.widths.left
+      : zone === 'right'
+        ? ws.value.widths.right
+        : zone === 'right2'
+          ? ws.value.widths.right2
+          : ws.value.widths.bottomHeight
 
   const move = (e: MouseEvent) => {
-    // 从容器右边缘反推：右列 + 分隔线的宽度
-    notesWidth.value = clampNotes(rect.right - e.clientX)
+    const nextWidths = { ...ws.value.widths }
+    if (zone === 'bottom') {
+      const upper = Math.max(220, Math.min(560, Math.round(rect.height * 0.6)))
+      nextWidths.bottomHeight = Math.max(180, Math.min(upper, Math.round(rect.bottom - e.clientY - 12)))
+    } else if (zone === 'left') {
+      nextWidths.left = Math.max(250, Math.min(460, Math.round(startW + (e.clientX - startX))))
+    } else if (zone === 'right') {
+      // 拖动 center 与 right 之间的缝隙：向左拖扩大 right
+      const delta = startX - e.clientX
+      nextWidths.right = Math.max(300, Math.min(680, Math.round(startW + delta)))
+    } else if (zone === 'right2') {
+      // 拖动 right 与 right2 之间的缝隙：向左拖扩大 right2、同步微调 right
+      const delta = startX - e.clientX
+      nextWidths.right2 = Math.max(268, Math.min(460, Math.round(startW + delta)))
+    }
+    ws.value = { ...ws.value, widths: nextWidths }
   }
+
   const up = () => {
-    dragging.value = false
+    activeSplitter.value = null
     document.removeEventListener('mousemove', move)
     document.removeEventListener('mouseup', up)
-    rememberNotes()
+    saveWorkspaceState(ws.value)
   }
   document.addEventListener('mousemove', move)
   document.addEventListener('mouseup', up)
 }
 
-/** 键盘调整（分隔线聚焦时按 ← →；左移加宽右栏，右移收窄右栏） */
-function nudgeNotes(delta: number) {
-  notesWidth.value = clampNotes(clampNotes(notesWidth.value) + delta)
-  rememberNotes()
+function nudgeSplitter(zone: DockZone, delta: number) {
+  const nextWidths = { ...ws.value.widths }
+  if (zone === 'bottom') nextWidths.bottomHeight = Math.max(180, Math.min(560, nextWidths.bottomHeight + delta))
+  else if (zone === 'left') nextWidths.left = Math.max(250, Math.min(460, nextWidths.left + delta))
+  else if (zone === 'right') nextWidths.right = Math.max(300, Math.min(680, nextWidths.right + delta))
+  else if (zone === 'right2') nextWidths.right2 = Math.max(268, Math.min(460, nextWidths.right2 + delta))
+  ws.value = { ...ws.value, widths: nextWidths }
+  saveWorkspaceState(ws.value)
+}
+
+/* -------------------------------------------------- V2 指针拖拽工作区吸附换位（Drag-to-Dock） */
+
+interface PanelDragState {
+  panel: AuxPanelId
+  sourceZone: DockZone | null
+  x: number
+  y: number
+  hoverZone: DockZone | null
+}
+
+const panelDrag = ref<PanelDragState | null>(null)
+
+const activeDropZones = computed(() => {
+  const drag = panelDrag.value
+  if (!drag) return []
+  const allowed = allowedDropZonesFor(drag.panel)
+  const out: Array<{ zone: DockZone; label: string; sub: string }> = []
+  for (const z of allowed) {
+    if (z === drag.sourceZone) continue
+    // 只有当 right 已被其他面板占据时才额外展示「最右并排」落点，避免和「右侧」重复
+    if (z === 'right2' && (!ws.value.right || ws.value.right === drag.panel)) continue
+    const occ =
+      z === 'left'
+        ? ws.value.left
+        : z === 'right'
+          ? ws.value.right
+          : z === 'right2'
+            ? ws.value.right2
+            : ws.value.bottom
+    const baseTitle =
+      z === 'left'
+        ? '停靠左侧'
+        : z === 'right'
+          ? '停靠右侧'
+          : z === 'right2'
+            ? '并排到最右侧'
+            : '停靠到 PPT 下方'
+    const sub = occ && occ !== drag.panel ? `与「${PANEL_META[occ].title}」互换` : z === 'bottom' ? '上下提词器模式' : '并排停靠 · 不遮挡画面'
+    out.push({ zone: z, label: baseTitle, sub })
+  }
+  return out
+})
+
+function hitTestDropZone(clientX: number, clientY: number): DockZone | null {
+  const els = document.querySelectorAll<HTMLElement>('[data-ws-drop-zone]')
+  for (const el of els) {
+    const r = el.getBoundingClientRect()
+    if (clientX >= r.left && clientX <= r.right && clientY >= r.top && clientY <= r.bottom) {
+      return (el.dataset.wsDropZone as DockZone) || null
+    }
+  }
+  return null
+}
+
+function beginPanelDrag(panel: AuxPanelId, event: MouseEvent) {
+  if (event.button !== 0 || maximizedPanel.value || isNarrowViewport.value) return
+  const target = event.target as HTMLElement | null
+  if (target?.closest('button, input, a, select')) return
+
+  const startX = event.clientX
+  const startY = event.clientY
+  const sourceZone = findPanelSlot(ws.value, panel)
+  let started = false
+
+  const move = (e: MouseEvent) => {
+    if (!started) {
+      if (Math.hypot(e.clientX - startX, e.clientY - startY) < 6) return
+      started = true
+      panelDrag.value = { panel, sourceZone, x: e.clientX, y: e.clientY, hoverZone: null }
+    }
+    if (panelDrag.value) {
+      panelDrag.value = {
+        ...panelDrag.value,
+        x: e.clientX,
+        y: e.clientY,
+        hoverZone: hitTestDropZone(e.clientX, e.clientY),
+      }
+    }
+  }
+
+  const cleanup = () => {
+    document.removeEventListener('mousemove', move)
+    document.removeEventListener('mouseup', up)
+    window.removeEventListener('keydown', onEscCancel)
+  }
+
+  const onEscCancel = (e: KeyboardEvent) => {
+    if (e.key === 'Escape') {
+      panelDrag.value = null
+      cleanup()
+    }
+  }
+
+  const up = () => {
+    cleanup()
+    const drag = panelDrag.value
+    panelDrag.value = null
+    if (drag?.hoverZone) {
+      commitWorkspace(dockPanelTo(ws.value, drag.panel, drag.hoverZone))
+    }
+  }
+
+  document.addEventListener('mousemove', move)
+  document.addEventListener('mouseup', up)
+  window.addEventListener('keydown', onEscCancel)
 }
 
 async function go(no: number) {
@@ -482,12 +850,25 @@ onMounted(() => {
   if (live.status === 'idle') void live.connect()
   if (!live.jobKinds.length) void live.loadJobKinds()
   void live.loadJobs()
+  // 监听编辑区实际宽度，用于动态保护 PPT 主画布不被压扁
+  if (editorPageEl.value) {
+    containerWidth.value = Math.round(editorPageEl.value.getBoundingClientRect().width) || 1360
+    if (typeof ResizeObserver !== 'undefined') {
+      resizeObserver = new ResizeObserver((entries) => {
+        const w = Math.round(entries[0]?.contentRect?.width ?? 0)
+        if (w > 0) containerWidth.value = w
+      })
+      resizeObserver.observe(editorPageEl.value)
+    }
+  }
   // Ctrl/Cmd+S 保存讲义：设置页的快捷键表把它列在「已绑定」里，所以必须真的生效
   window.addEventListener('keydown', onKeydown)
   window.addEventListener('beforeunload', onBeforeUnload)
 })
 
 onBeforeUnmount(() => {
+  resizeObserver?.disconnect()
+  resizeObserver = null
   releaseEmbeddedHost?.()
   releaseEmbeddedHost = null
   stopPageAudio()
@@ -543,10 +924,18 @@ function onKeydown(event: KeyboardEvent) {
   const typing = !!target && (['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) || target.isContentEditable)
   const mod = event.ctrlKey || event.metaKey
 
-  if (!mod && !event.altKey && !event.shiftKey && event.key === 'Escape' && activeDrawer.value && !typing && !hasOpenDialog()) {
-    event.preventDefault()
-    closeDrawer()
-    return
+  if (!mod && !event.altKey && !event.shiftKey && event.key === 'Escape' && !hasOpenDialog()) {
+    if (maximizedPanel.value) {
+      event.preventDefault()
+      maximizedPanel.value = null
+      return
+    }
+    if (!typing && (isVisible('pages') || isVisible('gen'))) {
+      event.preventDefault()
+      if (isVisible('pages')) setPanelOpen('pages', false)
+      if (isVisible('gen')) setPanelOpen('gen', false)
+      return
+    }
   }
 
   // ← / → 翻页：正在输入、弹窗打开、或焦点在分隔条上时不抢键
@@ -557,6 +946,13 @@ function onKeydown(event: KeyboardEvent) {
     return
   }
   if (!mod) return
+
+  if (!event.shiftKey && event.key.toLowerCase() === 'b') {
+    if (typing) return
+    event.preventDefault()
+    setPanelOpen('pages')
+    return
+  }
 
   if (event.key === 'Enter') {
     if (typing) return
@@ -1225,23 +1621,44 @@ async function stop() {
         <span class="chip chip--accent">编辑讲义</span>
       </div>
       <div class="ws-head-actions">
+        <WorkspaceLayoutMenu
+          :state="ws"
+          :custom-presets="customPresets"
+          @apply-preset="onApplyBuiltInPreset"
+          @apply-custom="onApplyCustomPreset"
+          @save-custom="onSaveCustomPreset"
+          @delete-custom="onDeleteCustomPreset"
+          @toggle-panel="setPanelOpen"
+          @swap-ai="onSwapAiSide"
+          @reset="onResetWorkspace"
+        />
         <el-button size="small" @click="goWorkspace('slides')">
           <AppIcon name="arrow-left" :size="13" /> 返回课件
         </el-button>
       </div>
     </header>
 
-    <div class="editor-page" :class="{ dragging }" :style="{ '--notes-w': `${notesWidth}px` }">
-      <!-- 左侧悬浮引导条：页面 / 生成 / AI（默认全收起，点击弹出紧贴引导条的悬浮卡片） -->
-      <aside class="guide-dock-col" aria-label="编辑讲义工具引导">
+    <div
+      ref="editorPageEl"
+      class="editor-page"
+      :class="{
+        dragging: Boolean(activeSplitter),
+        'dragging-y': activeSplitter === 'bottom',
+        'is-panel-dragging': Boolean(panelDrag),
+        'is-narrow': isNarrowViewport,
+      }"
+      :style="wsGrid.style"
+    >
+      <!-- 左侧贴边模块切换轨：页面 / 生成 / 文稿 / AI（4 个独立工作区，不再强制互斥） -->
+      <aside class="guide-dock-col" :style="{ gridColumn: 1, gridRow: wsGrid.rowSpan }" aria-label="编辑讲义工作区切换">
         <div class="guide-dock">
           <button
             type="button"
             class="dock-item"
-            :class="{ on: activeDrawer === 'pages' }"
-            :aria-pressed="activeDrawer === 'pages'"
-            :title="`页面缩略图列表（共 ${total} 页）`"
-            @click="openDrawer('pages')"
+            :class="{ on: isVisible('pages') }"
+            :aria-pressed="isVisible('pages')"
+            :title="`页面导航工作区（共 ${total} 页 · Ctrl+B）`"
+            @click="setPanelOpen('pages')"
           >
             <AppIcon name="layout-grid" :size="17" />
             <span>页面</span>
@@ -1250,23 +1667,35 @@ async function stop() {
           <button
             type="button"
             class="dock-item"
-            :class="{ on: activeDrawer === 'gen' }"
-            :aria-pressed="activeDrawer === 'gen'"
+            :class="{ on: isVisible('gen') }"
+            :aria-pressed="isVisible('gen')"
             :title="genDockTitle"
-            @click="openDrawer('gen')"
+            @click="setPanelOpen('gen')"
           >
             <AppIcon name="sliders" :size="17" />
             <span>生成</span>
             <span v-if="running || hasPendingParams" class="dock-dot" :class="{ live: Boolean(running) }" />
           </button>
+          <button
+            type="button"
+            class="dock-item"
+            :class="{ on: isVisible('notes') }"
+            :aria-pressed="isVisible('notes')"
+            title="显示或收起文稿编辑工作区"
+            @click="setPanelOpen('notes')"
+          >
+            <AppIcon name="file" :size="17" />
+            <span>文稿</span>
+            <span v-if="live.notesDirty || live.scriptDirty" class="dock-dot" title="有未保存修改" />
+          </button>
           <span class="dock-div" aria-hidden="true" />
           <button
             type="button"
             class="dock-item dock-item--ai"
-            :class="{ on: activeDrawer === 'ai' }"
-            :aria-pressed="activeDrawer === 'ai'"
-            title="AI 备课助手（快捷键 Ctrl+J）"
-            @click="openDrawer('ai')"
+            :class="{ on: isVisible('ai') }"
+            :aria-pressed="isVisible('ai')"
+            title="AI 备课助手工作区（Ctrl+J）"
+            @click="setPanelOpen('ai')"
           >
             <AppIcon name="sparkles" :size="17" />
             <span>AI</span>
@@ -1274,104 +1703,144 @@ async function stop() {
         </div>
       </aside>
 
-      <!-- 左侧唯一悬浮卡片抽屉（零挤压 PPT，且完全不遮挡右侧讲义编辑区） -->
-      <aside
-        v-if="activeDrawer"
-        class="ed-float-drawer"
-        :class="`ed-float-drawer--${activeDrawer}`"
-        :aria-label="activeDrawer === 'pages' ? '幻灯片列表' : activeDrawer === 'gen' ? '整章生成与参数' : 'AI 备课助手'"
+      <!-- 独立工作区 1：页面缩略图导航（可拖拽停靠左/右、双击放大） -->
+      <section
+        v-if="isVisible('pages')"
+        class="ws-panel ws-panel--pages"
+        :class="{
+          'is-narrow-overlay': isNarrowOverlayPanel('pages'),
+          'is-being-dragged': panelDrag?.panel === 'pages',
+        }"
+        :style="panelGridStyle('pages')"
+        aria-label="页面导航工作区"
       >
-        <!-- 页面抽屉 -->
-        <template v-if="activeDrawer === 'pages'">
-          <div class="rail-head">
-            <span class="panel-label">幻灯片</span>
-            <span class="mono num count">{{ total }}</span>
-            <button
-              v-if="reviewPageCount"
-              type="button"
-              class="rail-rv-filter num"
-              :class="{ on: reviewOnly }"
-              :aria-pressed="reviewOnly"
-              :title="reviewOnly ? '点击显示全部幻灯片' : `只看 ${reviewPageCount} 页待复核幻灯片`"
-              @click="reviewOnly = !reviewOnly"
-            >
-              <AppIcon name="triangle-alert" :size="11" />
-              <span>待复核 {{ reviewPageCount }}</span>
-            </button>
-            <span class="spacer" />
-            <button
-              type="button"
-              class="rail-collapse"
-              title="收起幻灯片列表（Esc）"
-              aria-label="收起幻灯片列表"
-              @click="closeDrawer"
-            >
-              <AppIcon name="x" :size="14" />
-            </button>
-          </div>
-          <div class="thumbs">
-            <p v-if="!total" class="rail-empty muted">暂无页面</p>
-            <template v-for="(g, gi) in groups" :key="`${gi}-${g.section}`">
-              <div v-if="g.section" class="group" :title="g.section">{{ g.section }}</div>
+        <div
+          class="rail-head ws-drag-head"
+          title="按住可拖拽至左侧或右侧停靠 · 双击专注放大"
+          @mousedown="beginPanelDrag('pages', $event)"
+          @dblclick="onPanelHeaderDblClick('pages', $event)"
+        >
+          <span class="ws-grip" aria-hidden="true"><AppIcon name="grip" :size="13" /></span>
+          <span class="panel-label">幻灯片</span>
+          <span class="mono num count">{{ total }}</span>
+          <button
+            v-if="reviewPageCount"
+            type="button"
+            class="rail-rv-filter num"
+            :class="{ on: reviewOnly }"
+            :aria-pressed="reviewOnly"
+            :title="reviewOnly ? '点击显示全部幻灯片' : `只看 ${reviewPageCount} 页待复核幻灯片`"
+            @click="reviewOnly = !reviewOnly"
+          >
+            <AppIcon name="triangle-alert" :size="11" />
+            <span>待复核 {{ reviewPageCount }}</span>
+          </button>
+          <span class="spacer" />
+          <button
+            type="button"
+            class="rail-collapse"
+            :title="maximizedPanel === 'pages' ? '还原工作区（Esc）' : '放大此工作区'"
+            @click="toggleMaximize('pages')"
+          >
+            <AppIcon :name="maximizedPanel === 'pages' ? 'minimize' : 'maximize'" :size="13" />
+          </button>
+          <button
+            type="button"
+            class="rail-collapse"
+            title="收起页面导航（Ctrl+B）"
+            aria-label="收起页面导航"
+            @click="setPanelOpen('pages', false)"
+          >
+            <AppIcon name="x" :size="14" />
+          </button>
+        </div>
+        <div class="thumbs" :class="{ 'thumbs--gallery': maximizedPanel === 'pages' }">
+          <p v-if="!total" class="rail-empty muted">暂无页面</p>
+          <section v-for="(g, gi) in groups" :key="`${gi}-${g.section}`" class="thumb-sec">
+            <div v-if="g.section" class="group" :title="g.section">{{ g.section }}</div>
+            <div class="thumb-grid">
               <button
                 v-for="row in g.pages"
                 :key="row.index"
                 type="button"
                 class="thumb"
                 :class="{ on: row.index === pageNo, 'has-review': (row.review?.length ?? 0) > 0 }"
+                :title="row.topic || `第 ${row.index} 页`"
                 @click="go(row.index)"
               >
-                <span class="no num">{{ String(row.index).padStart(2, '0') }}</span>
-                <span class="sheet">
+                <div class="thumb-media">
                   <img
                     v-if="row.imageUrl"
                     class="thumb-img"
                     :src="fileUrl(row.imageUrl)"
                     :alt="`第 ${row.index} 页`"
-                    :title="row.topic || `第 ${row.index} 页`"
                     loading="lazy"
                     decoding="async"
                   />
-                  <template v-else>
-                    <b :title="row.topic || `第 ${row.index} 页`">{{ row.topic || `第 ${row.index} 页` }}</b>
-                    <i class="line" />
-                    <i class="line short" />
-                  </template>
-                </span>
-                <span class="badges">
-                  <span
-                    v-if="row.review?.length"
-                    class="badge-rv num"
-                    :title="row.review.map((f) => `${f.kind}：${f.detail}`).join('\n')"
-                  >
-                    复核{{ row.review.length > 1 ? row.review.length : '' }}
+                  <div v-else class="thumb-ph">
+                    <b>{{ row.topic || `第 ${row.index} 页` }}</b>
+                  </div>
+                  <span class="no num">{{ String(row.index).padStart(2, '0') }}</span>
+                  <span v-if="row.review?.length || row.usedVision || row.severe" class="badges">
+                    <span
+                      v-if="row.review?.length"
+                      class="badge-rv num"
+                      :title="row.review.map((f) => `${f.kind}：${f.detail}`).join('\n')"
+                    >
+                      复核{{ row.review.length > 1 ? row.review.length : '' }}
+                    </span>
+                    <span v-if="row.usedVision" class="badge-ico" title="已使用视觉模型解析">
+                      <AppIcon name="eye" :size="10" />
+                    </span>
+                    <span v-if="row.severe" class="dot warn" title="超出字数上限 10% 以上" />
                   </span>
-                  <span v-if="row.usedVision" class="badge-ico" title="已使用视觉模型解析">
-                    <AppIcon name="eye" :size="11" />
-                  </span>
-                  <span v-if="row.severe" class="dot warn" title="超出字数上限 10% 以上" />
-                </span>
+                </div>
+                <div class="thumb-cap">{{ row.topic || `第 ${row.index} 页` }}</div>
               </button>
-            </template>
-          </div>
-        </template>
+            </div>
+          </section>
+        </div>
+      </section>
 
-        <!-- 整章生成与参数抽屉（原 PPT 底部大面板完整收纳至此） -->
-        <template v-else-if="activeDrawer === 'gen'">
-          <div class="rail-head">
-            <span class="gen-drawer-title">整章生成与参数</span>
-            <span class="spacer" />
-            <button
-              type="button"
-              class="rail-collapse"
-              title="收起生成设置（Esc）"
-              aria-label="收起生成设置"
-              @click="closeDrawer"
-            >
-              <AppIcon name="x" :size="14" />
-            </button>
-          </div>
-          <div class="gen-drawer-body">
+      <!-- 独立工作区 2：整章生成与参数（可拖拽停靠左/右、双击放大） -->
+      <section
+        v-if="isVisible('gen')"
+        class="ws-panel ws-panel--gen"
+        :class="{
+          'is-narrow-overlay': isNarrowOverlayPanel('gen'),
+          'is-being-dragged': panelDrag?.panel === 'gen',
+        }"
+        :style="panelGridStyle('gen')"
+        aria-label="整章生成与参数工作区"
+      >
+        <div
+          class="rail-head ws-drag-head"
+          title="按住可拖拽至左侧或右侧停靠 · 双击专注放大"
+          @mousedown="beginPanelDrag('gen', $event)"
+          @dblclick="onPanelHeaderDblClick('gen', $event)"
+        >
+          <span class="ws-grip" aria-hidden="true"><AppIcon name="grip" :size="13" /></span>
+          <span class="gen-drawer-title">整章生成与参数</span>
+          <span class="spacer" />
+          <button
+            type="button"
+            class="rail-collapse"
+            :title="maximizedPanel === 'gen' ? '还原工作区（Esc）' : '放大此工作区'"
+            @click="toggleMaximize('gen')"
+          >
+            <AppIcon :name="maximizedPanel === 'gen' ? 'minimize' : 'maximize'" :size="13" />
+          </button>
+          <button
+            type="button"
+            class="rail-collapse"
+            title="收起生成设置"
+            aria-label="收起生成设置"
+            @click="setPanelOpen('gen', false)"
+          >
+            <AppIcon name="x" :size="14" />
+          </button>
+        </div>
+        <div class="gen-drawer-body">
             <section class="gen-card">
               <div class="gen-card-head">
                 <span>批量任务</span>
@@ -1548,15 +2017,37 @@ async function stop() {
                 </template>
               </p>
             </section>
-          </div>
-        </template>
+        </div>
+      </section>
 
-        <!-- AI 备课助手抽屉 -->
-        <AiAssistantDrawer v-else-if="activeDrawer === 'ai'" embedded @close="closeDrawer" />
-      </aside>
+      <!-- 独立工作区 3：AI 备课助手（可拖拽停靠左侧/右侧/最右栏、双击顶栏放大） -->
+      <section
+        v-if="isVisible('ai')"
+        class="ws-panel ws-panel--ai"
+        :class="{
+          'is-narrow-overlay': isNarrowOverlayPanel('ai'),
+          'is-being-dragged': panelDrag?.panel === 'ai',
+        }"
+        :style="panelGridStyle('ai')"
+        aria-label="AI 备课助手工作区"
+      >
+        <AiAssistantDrawer
+          embedded
+          context="editor"
+          draggable-panel
+          :maximized="maximizedPanel === 'ai'"
+          @drag-start="beginPanelDrag('ai', $event)"
+          @toggle-maximize="toggleMaximize('ai')"
+          @close="setPanelOpen('ai', false)"
+        />
+      </section>
 
-    <!-- 中：超大完整幻灯片 + 动态任务进度条 + 合并极简单行底栏 -->
-    <main class="stage-col">
+      <!-- 独立工作区 4（核心画布）：超大完整幻灯片 + 动态任务进度条 + 极简单行底栏 -->
+      <main
+        class="stage-col"
+        :class="{ 'is-max': maximizedPanel === 'stage' }"
+        :style="panelGridStyle('stage')"
+      >
       <div class="stage" @wheel="onStageWheel">
         <!-- 没有逐页数据：合并文本抽取与画面渲染为一个免费入口，完成后即可直接看 PPT -->
         <div v-if="!total" class="no-data">
@@ -1671,9 +2162,9 @@ async function stop() {
           <button
             type="button"
             class="pg-num num"
-            :class="{ on: activeDrawer === 'pages' }"
-            title="点击打开或收起幻灯片列表"
-            @click="openDrawer('pages')"
+            :class="{ on: isVisible('pages') }"
+            title="点击打开或收起页面导航工作区（Ctrl+B）"
+            @click="setPanelOpen('pages')"
           >
             <b>{{ pageNo }}</b><span class="muted"> / {{ total }}</span>
           </button>
@@ -1721,40 +2212,113 @@ async function stop() {
           >
             {{ page.severe ? '超出 10%+' : page.over ? '略超' : '正常' }}
           </span>
+          <button
+            type="button"
+            class="sf-max-btn"
+            :title="maximizedPanel === 'stage' ? '还原全部工作区（Esc）' : '放大幻灯片舞台专注查看'"
+            :aria-label="maximizedPanel === 'stage' ? '还原工作区' : '放大幻灯片舞台'"
+            @click="toggleMaximize('stage')"
+          >
+            <AppIcon :name="maximizedPanel === 'stage' ? 'minimize' : 'maximize'" :size="13" />
+          </button>
         </div>
       </div>
     </main>
 
-    <!-- 可拖动的分隔线：拖它改讲义宽度（键盘 ← → 也行） -->
+    <!-- 动态可拖拽缝隙分隔线（左 / 右 / 最右 / 下方） -->
     <div
+      v-if="wsGrid.leftSplitCol"
       class="splitter"
-      :class="{ on: dragging }"
+      :class="{ on: activeSplitter === 'left' }"
+      :style="{ gridColumn: wsGrid.leftSplitCol, gridRow: wsGrid.rowSpan }"
       role="separator"
       aria-orientation="vertical"
-      :aria-valuenow="Math.round(notesWidth)"
-      :aria-valuemin="NOTES_MIN"
       tabindex="0"
-      title="调整讲义宽度"
-      @mousedown="startDrag"
-      @keydown.left.prevent="nudgeNotes(40)"
-      @keydown.right.prevent="nudgeNotes(-40)"
+      title="左右拖动调整左侧工作区宽度"
+      @mousedown="startSplitterDrag('left', $event)"
+      @keydown.left.prevent="nudgeSplitter('left', -36)"
+      @keydown.right.prevent="nudgeSplitter('left', 36)"
     >
-      <span class="grip"></span>
+      <span class="grip" />
     </div>
 
-    <!-- 右：讲义（可编辑，占满高度）。没有页时说明"还没有讲义"，别给一个空编辑框 -->
-    <aside class="notes-col">
+    <div
+      v-if="wsGrid.rightSplitCol"
+      class="splitter"
+      :class="{ on: activeSplitter === 'right' }"
+      :style="{ gridColumn: wsGrid.rightSplitCol, gridRow: wsGrid.rowSpan }"
+      role="separator"
+      aria-orientation="vertical"
+      tabindex="0"
+      title="左右拖动调整右侧工作区宽度"
+      @mousedown="startSplitterDrag('right', $event)"
+      @keydown.left.prevent="nudgeSplitter('right', 36)"
+      @keydown.right.prevent="nudgeSplitter('right', -36)"
+    >
+      <span class="grip" />
+    </div>
+
+    <div
+      v-if="wsGrid.right2SplitCol"
+      class="splitter"
+      :class="{ on: activeSplitter === 'right2' }"
+      :style="{ gridColumn: wsGrid.right2SplitCol, gridRow: wsGrid.rowSpan }"
+      role="separator"
+      aria-orientation="vertical"
+      tabindex="0"
+      title="左右拖动调整最右工作区宽度"
+      @mousedown="startSplitterDrag('right2', $event)"
+      @keydown.left.prevent="nudgeSplitter('right2', 36)"
+      @keydown.right.prevent="nudgeSplitter('right2', -36)"
+    >
+      <span class="grip" />
+    </div>
+
+    <div
+      v-if="wsGrid.hasBottomSplit"
+      class="splitter horizontal"
+      :class="{ on: activeSplitter === 'bottom' }"
+      :style="{ gridColumn: wsGrid.centerCol, gridRow: 2 }"
+      role="separator"
+      aria-orientation="horizontal"
+      tabindex="0"
+      title="上下拖动调整底部文稿高度"
+      @mousedown="startSplitterDrag('bottom', $event)"
+      @keydown.up.prevent="nudgeSplitter('bottom', 32)"
+      @keydown.down.prevent="nudgeSplitter('bottom', -32)"
+    >
+      <span class="grip" />
+    </div>
+
+    <!-- 独立工作区 5：文稿编辑（讲义 / 讲稿 / 字幕 / 原文，可拖至右 / 下 / 左，支持双击放大） -->
+    <aside
+      v-if="isVisible('notes')"
+      class="notes-col ws-panel ws-panel--notes"
+      :class="{
+        'notes-compact': isNotesCompact,
+        'notes-stacked': ws.bottom === 'notes' && !maximizedPanel,
+        'is-being-dragged': panelDrag?.panel === 'notes',
+      }"
+      :style="panelGridStyle('notes')"
+      aria-label="文稿编辑工作区"
+    >
       <div v-if="!total && !page" class="notes-empty">
         <span class="notes-empty-ico"><AppIcon name="file" :size="22" /></span>
         <p>暂无讲义</p>
       </div>
       <template v-else>
-        <div class="ed-head">
+        <div
+          class="ed-head ws-drag-head"
+          title="按住可拖拽至右侧、左侧或 PPT 下方停靠 · 双击专注放大"
+          @mousedown="beginPanelDrag('notes', $event)"
+          @dblclick="onPanelHeaderDblClick('notes', $event)"
+        >
+          <span class="ws-grip" aria-hidden="true"><AppIcon name="grip" :size="13" /></span>
           <div class="ed-tabs" role="tablist" aria-label="本页内容">
             <button type="button" role="tab" :aria-selected="tab === 'notes'" class="ed-tab" :class="{ on: tab === 'notes' }" @click="tab = 'notes'">讲义</button>
             <button type="button" role="tab" :aria-selected="tab === 'speech'" class="ed-tab" :class="{ on: tab === 'speech' }" @click="tab = 'speech'">讲稿</button>
             <button type="button" role="tab" :aria-selected="tab === 'subtitle'" class="ed-tab" :class="{ on: tab === 'subtitle' }" @click="tab = 'subtitle'">字幕</button>
-            <button type="button" role="tab" :aria-selected="tab === 'raw'" class="ed-tab" :class="{ on: tab === 'raw' }" @click="tab = 'raw'">课件原文</button>
+            <button type="button" role="tab" :aria-selected="tab === 'raw'" class="ed-tab" :class="{ on: tab === 'raw' }" @click="tab = 'raw'"><span class="ed-raw-prefix">课件</span>原文</button>
           </div>
           <span class="spacer" />
           <button
@@ -1765,12 +2329,22 @@ async function stop() {
             @click="askCurrentPageWithAi('rewrite')"
           >
             <AppIcon name="wand" :size="12" />
-            <span>AI 改写本页</span>
+            <span class="ed-ai-full">AI 改写本页</span>
+            <span class="ed-ai-short">AI 改写</span>
           </button>
           <div v-if="tab === 'notes'" class="ed-mode" role="group" aria-label="讲义视图">
             <button type="button" :class="{ on: !notesPreview }" :aria-pressed="!notesPreview" @click="notesPreview = false">编辑</button>
             <button type="button" :class="{ on: notesPreview }" :aria-pressed="notesPreview" @click="notesPreview = true">预览</button>
           </div>
+          <button
+            type="button"
+            class="ed-head-ico"
+            :title="maximizedPanel === 'notes' ? '还原工作区（Esc）' : '放大文稿编辑区（双击顶栏）'"
+            :aria-label="maximizedPanel === 'notes' ? '还原工作区' : '放大文稿编辑区'"
+            @click="toggleMaximize('notes')"
+          >
+            <AppIcon :name="maximizedPanel === 'notes' ? 'minimize' : 'maximize'" :size="13" />
+          </button>
         </div>
 
         <template v-if="tab === 'notes'">
@@ -2059,6 +2633,41 @@ async function stop() {
       </template>
     </aside>
 
+    <!-- V2 拖拽面板停靠落点高亮层（松手即吸附换位，按 Esc 取消） -->
+    <div v-if="panelDrag" class="ws-drop-overlay" aria-hidden="true">
+      <div
+        v-for="dz in activeDropZones"
+        :key="dz.zone"
+        class="ws-drop-zone"
+        :class="[
+          `ws-drop-zone--${dz.zone}`,
+          {
+            hot: panelDrag.hoverZone === dz.zone,
+            'has-right2': activeDropZones.some((d) => d.zone === 'right2'),
+          },
+        ]"
+        :data-ws-drop-zone="dz.zone"
+      >
+        <div class="ws-drop-card">
+          <AppIcon
+            :name="dz.zone === 'left' ? 'panel' : dz.zone === 'bottom' ? 'panel-bottom' : 'panel-right'"
+            :size="18"
+          />
+          <strong>{{ dz.label }}</strong>
+          <span>{{ dz.sub }}</span>
+        </div>
+      </div>
+
+      <!-- 跟随光标的拖拽浮标 -->
+      <div
+        class="ws-drag-ghost"
+        :style="{ left: `${panelDrag.x + 14}px`, top: `${panelDrag.y + 14}px` }"
+      >
+        <AppIcon :name="PANEL_META[panelDrag.panel].icon" :size="13" />
+        <span>{{ PANEL_META[panelDrag.panel].title }}</span>
+      </div>
+    </div>
+
     </div>
 
     <ReadingsDialog v-if="live.currentId" v-model="readingsOpen" :course-id="live.currentId" :voice="voice" @saved="onReadingsSaved" />
@@ -2221,18 +2830,22 @@ async function stop() {
   color: var(--accent-btn-text);
 }
 
-/* 左侧悬浮引导条 + 超大 PPT 舞台 + 可拖拽分隔线 + 宽敞讲义编辑器 */
+/* 模块化工作区网格：由 wsGrid 动态分配列/行轨道与防挤压保护 */
 .editor-page {
   position: relative;
   flex: 1;
   display: grid;
-  grid-template-columns: 70px minmax(0, 1fr) 12px var(--notes-w, 460px);
   gap: 0;
-  padding: var(--sp-3) var(--sp-4) var(--sp-3) 0;
+  padding: var(--sp-3) var(--sp-3) var(--sp-3) 0;
   min-height: 0;
   min-width: 0;
   overflow: hidden;
   background: var(--bg-app);
+}
+
+.editor-page.is-narrow {
+  row-gap: var(--sp-3);
+  overflow: auto;
 }
 
 /* 拖动中：别把界面文字一起选中 */
@@ -2241,14 +2854,23 @@ async function stop() {
   cursor: col-resize;
 }
 
-/* ---------------------------------------------------------------- 左侧悬浮引导胶囊（与课件页同构） */
+.editor-page.dragging-y {
+  cursor: row-resize;
+}
+
+.editor-page.is-panel-dragging {
+  user-select: none;
+  cursor: grabbing;
+}
+
+/* ---------------------------------------------------------------- 左侧贴边模块切换轨（与课件页完全等大等位） */
 
 .guide-dock-col {
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  padding: 12px 0 12px 10px;
+  padding: 0 4px 0 8px;
   z-index: 35;
 }
 
@@ -2257,22 +2879,22 @@ async function stop() {
   flex-direction: column;
   align-items: center;
   gap: 6px;
-  padding: 8px 6px;
-  border: 1px solid var(--border);
-  border-radius: 16px;
+  padding: 7px 5px;
+  border: 1px solid var(--dock-border);
+  border-radius: 15px;
   background: var(--bg-dock);
   backdrop-filter: blur(10px);
-  box-shadow: 0 10px 28px rgba(17, 24, 21, 0.08), 0 1px 3px rgba(17, 24, 21, 0.05);
+  box-shadow: var(--shadow-1);
 }
 
-:global(.dark) .guide-dock {
+:global([data-theme='dark']) .guide-dock {
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(255, 255, 255, 0.05);
 }
 
 .dock-item {
   position: relative;
-  width: 48px;
-  height: 50px;
+  width: 44px;
+  height: 46px;
   padding: 0;
   border: 0;
   border-radius: 11px;
@@ -2325,8 +2947,8 @@ async function stop() {
 
 .dock-dot {
   position: absolute;
-  top: 7px;
-  right: 8px;
+  top: 6px;
+  right: 7px;
   width: 7px;
   height: 7px;
   border-radius: 50%;
@@ -2338,31 +2960,201 @@ async function stop() {
   background: var(--accent-fill);
 }
 
-/* ---------------------------------------------------------------- 左侧悬浮卡片抽屉（页面 / 生成 / AI） */
+/* ---------------------------------------------------------------- 统一模块化工作区卡片外壳（页面 / 生成 / AI / 文稿） */
 
-.ed-float-drawer {
+.ws-panel {
+  position: relative;
+  z-index: 10;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--r-card);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-1);
+  overflow: hidden;
+  transition: opacity var(--dur-fast), box-shadow var(--dur-fast);
+}
+
+.ws-panel.is-being-dragged {
+  opacity: 0.52;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 45%, transparent);
+}
+
+.ws-panel.is-narrow-overlay {
   position: absolute;
   top: 12px;
   bottom: 12px;
-  left: 76px;
-  z-index: 30;
-  width: min(360px, calc(100cqw - 96px));
+  left: 66px;
+  width: min(340px, calc(100cqw - 78px));
+  z-index: 35;
+  box-shadow: var(--shadow-pop);
+}
+
+:global([data-theme='dark']) .ws-panel {
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.42), 0 0 0 1px rgba(255, 255, 255, 0.05);
+}
+
+/* 可拖拽面板顶栏与拖柄 */
+.ws-drag-head {
+  cursor: grab;
+  user-select: none;
+}
+
+.ws-drag-head:active {
+  cursor: grabbing;
+}
+
+.ws-grip {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  color: var(--text-3);
+  opacity: 0.55;
+  margin-left: -2px;
+  transition: opacity var(--dur-fast), color var(--dur-fast);
+}
+
+.ws-drag-head:hover .ws-grip {
+  opacity: 1;
+  color: var(--text-2);
+}
+
+.sf-max-btn,
+.ed-head-ico {
+  flex: 0 0 auto;
+  width: 24px;
+  height: 24px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-chip);
+  background: transparent;
+  color: var(--text-3);
+  cursor: pointer;
+  transition: background-color var(--dur-fast), color var(--dur-fast);
+}
+
+.sf-max-btn:hover,
+.ed-head-ico:hover {
+  background: var(--bg-subtle);
+  color: var(--text-1);
+}
+
+/* ---------------------------------------------------------------- V2 拖拽工作区停靠落点高亮层 */
+
+.ws-drop-overlay {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  bottom: 12px;
+  left: 66px;
+  z-index: 80;
+  pointer-events: none;
+}
+
+.ws-drop-zone {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 2px dashed color-mix(in srgb, var(--accent) 42%, var(--border-strong));
+  border-radius: var(--r-card);
+  background: color-mix(in srgb, var(--accent-weak) 56%, rgba(255, 255, 255, 0.62));
+  backdrop-filter: blur(4px);
+  transition: background-color 120ms var(--ease), border-color 120ms var(--ease), transform 120ms var(--ease), box-shadow 120ms var(--ease);
+}
+
+:global([data-theme='dark']) .ws-drop-zone {
+  background: color-mix(in srgb, var(--accent-weak) 60%, rgba(16, 20, 26, 0.72));
+}
+
+.ws-drop-zone.hot {
+  border-style: solid;
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent-soft) 72%, rgba(255, 255, 255, 0.72));
+  box-shadow: 0 12px 32px -6px rgba(24, 121, 91, 0.28);
+  transform: scale(1.008);
+}
+
+:global([data-theme='dark']) .ws-drop-zone.hot {
+  background: color-mix(in srgb, var(--accent-soft) 72%, rgba(16, 24, 22, 0.85));
+}
+
+.ws-drop-zone--left {
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 24%;
+}
+
+.ws-drop-zone--right {
+  top: 0;
+  bottom: 0;
+  right: 0;
+  width: 24%;
+}
+
+.ws-drop-zone--right.has-right2 {
+  right: 21%;
+  width: 20%;
+}
+
+.ws-drop-zone--right2 {
+  top: 0;
+  bottom: 0;
+  right: 0;
+  width: 19.5%;
+}
+
+.ws-drop-zone--bottom {
+  left: 26%;
+  right: 26%;
+  bottom: 0;
+  height: 34%;
+}
+
+.ws-drop-card {
   display: flex;
   flex-direction: column;
-  min-height: 0;
-  border: 1px solid var(--border-strong);
-  border-radius: var(--r-card);
+  align-items: center;
+  gap: 4px;
+  padding: 12px 16px;
+  border-radius: var(--r-panel);
   background: var(--bg-surface);
-  box-shadow: 0 18px 46px rgba(17, 24, 21, 0.16), 0 2px 8px rgba(17, 24, 21, 0.06);
-  overflow: hidden;
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-2);
+  color: var(--accent);
+  text-align: center;
 }
 
-.ed-float-drawer--pages {
-  width: min(296px, calc(100cqw - 96px));
+.ws-drop-card strong {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-1);
 }
 
-:global(.dark) .ed-float-drawer {
-  box-shadow: 0 20px 52px rgba(0, 0, 0, 0.56), 0 0 0 1px rgba(255, 255, 255, 0.06);
+.ws-drop-card span {
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.ws-drag-ghost {
+  position: fixed;
+  z-index: 120;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: var(--r-pill);
+  background: var(--accent-btn-bg);
+  color: var(--accent-btn-text);
+  font-size: 12px;
+  font-weight: 600;
+  box-shadow: var(--shadow-pop);
+  pointer-events: none;
 }
 
 .gen-drawer-title {
@@ -2595,6 +3387,21 @@ async function stop() {
   transform: scaleY(1.14);
 }
 
+.splitter.horizontal {
+  cursor: row-resize;
+}
+
+.splitter.horizontal .grip {
+  width: 48px;
+  height: 4px;
+}
+
+.splitter.horizontal:hover .grip,
+.splitter.horizontal:focus-visible .grip,
+.splitter.horizontal.on .grip {
+  transform: scaleX(1.14);
+}
+
 .splitter:focus-visible {
   box-shadow: inset 0 0 0 2px var(--accent-weak);
   border-radius: var(--r-xs);
@@ -2706,163 +3513,174 @@ async function stop() {
   flex: 1;
   min-height: 0;
   overflow: auto;
-  padding: 6px 8px 16px;
+  padding: 10px 10px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.thumb-sec {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
 }
 
 .group {
   position: sticky;
-  top: 0;
+  top: -10px;
   z-index: 2;
-  margin: 8px 0 4px;
-  padding: 4px 6px;
+  padding: 5px 4px;
   border-bottom: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
-  border-radius: var(--r-xs) var(--r-xs) 0 0;
   background: color-mix(in srgb, var(--bg-surface) 94%, transparent);
   backdrop-filter: blur(6px);
   color: var(--text-2);
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 700;
-  letter-spacing: 0.02em;
-  line-height: 1.4;
+  letter-spacing: 0.01em;
+  line-height: 1.35;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.group:first-child {
-  margin-top: 0;
+.thumb-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.thumbs--gallery .thumb-grid {
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  gap: 12px;
 }
 
 .thumb {
   position: relative;
   display: flex;
-  align-items: center;
-  gap: 8px;
+  flex-direction: column;
   width: 100%;
-  margin-bottom: 4px;
-  padding: 6px 8px;
-  border: 1px solid var(--border);
-  border-radius: var(--r-btn);
+  padding: 0;
+  border: 1.5px solid var(--border);
+  border-radius: 10px;
   background: var(--bg-surface);
+  box-shadow: var(--shadow-1);
+  overflow: hidden;
   text-align: left;
   cursor: pointer;
-  transition: border-color var(--dur-fast), background-color var(--dur-fast), box-shadow var(--dur-fast);
+  transition: border-color var(--dur-fast), box-shadow var(--dur-fast), transform var(--dur-fast);
 }
 
 .thumb:hover {
   border-color: var(--border-strong);
-  background: var(--bg-elevated);
+  transform: translateY(-1px);
 }
 
 .thumb.on {
   border-color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 10%, var(--bg-surface));
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 24%, transparent);
-}
-
-.thumb.on::before {
-  content: '';
-  position: absolute;
-  left: 0;
-  top: 6px;
-  bottom: 6px;
-  width: 3px;
-  border-radius: 0 2px 2px 0;
-  background: var(--accent);
-}
-
-.thumb .no {
-  flex: 0 0 18px;
-  text-align: right;
-  color: var(--text-3);
-  font-size: 11px;
-  font-weight: 600;
-}
-
-.thumb.on .no {
-  color: var(--accent);
-  font-weight: 700;
-}
-
-.thumb .sheet {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-
-/* 真缩略图：按 4:3 显示（和课件一致），左边对齐；标题走 title 悬停看全 */
-.thumb .thumb-img {
-  display: block;
-  width: 68px;
-  height: 51px;
-  object-fit: contain;
-  object-position: left center;
-  border: 1px solid var(--border);
-  border-radius: var(--r-xs);
-  background: #fff;
-  box-shadow: var(--shadow-1);
-}
-
-.thumb.on .thumb-img {
-  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
-}
-
-.thumb .sheet b {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--text-1);
-  font-size: var(--fs-sm);
-  font-weight: 600;
-}
-
-.thumb .line {
-  display: block;
-  height: 3px;
-  border-radius: 2px;
-  background: var(--border);
-}
-
-.thumb .line.short {
-  width: 60%;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 22%, transparent);
 }
 
 .thumb.has-review:not(.on) {
-  border-color: color-mix(in srgb, var(--warn-fill) 42%, var(--border));
-  background: color-mix(in srgb, var(--warn-weak) 45%, var(--bg-surface));
+  border-color: color-mix(in srgb, var(--warn-fill) 55%, var(--border));
+}
+
+.thumb-media {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  background: #ffffff;
+  overflow: hidden;
+}
+
+.thumb-img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  background: #ffffff;
+}
+
+.thumb-ph {
+  width: 100%;
+  height: 100%;
+  padding: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-elevated);
+  text-align: center;
+}
+
+.thumb-ph b {
+  color: var(--text-2);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.35;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.thumb .no {
+  position: absolute;
+  left: 5px;
+  top: 5px;
+  min-width: 20px;
+  padding: 1px 5px;
+  border-radius: var(--r-xs);
+  background: rgba(15, 23, 42, 0.72);
+  color: #ffffff;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 14px;
+  text-align: center;
+}
+
+.thumb.on .no {
+  background: var(--accent);
+}
+
+.thumb.has-review:not(.on) .no {
+  background: var(--warn-fill);
+  color: #2b1d07;
 }
 
 .thumb .badges {
-  flex: 0 0 auto;
-  display: flex;
-  flex-direction: column;
-  align-items: flex-end;
-  gap: 4px;
-  color: var(--text-3);
+  position: absolute;
+  right: 5px;
+  top: 5px;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
 }
 
 .thumb .badge-rv {
   padding: 1px 5px;
   border-radius: var(--r-xs);
-  background: var(--warn-weak);
-  color: var(--warn);
-  font-size: 10px;
+  background: var(--warn-fill);
+  color: #2b1d07;
+  font-size: 9.5px;
   font-weight: 700;
-  line-height: 15px;
+  line-height: 14px;
   white-space: nowrap;
 }
 
 .thumb .badge-ico {
-  display: inline-flex;
-  color: var(--text-3);
+  width: 17px;
+  height: 17px;
+  border-radius: var(--r-xs);
+  display: grid;
+  place-items: center;
+  background: rgba(15, 23, 42, 0.62);
+  color: #ffffff;
 }
 
 .thumb .dot {
   width: 7px;
   height: 7px;
   border-radius: 50%;
+  box-shadow: 0 0 0 1.5px #ffffff;
 }
 
 .thumb .dot.warn {
@@ -2871,6 +3689,24 @@ async function stop() {
 
 .thumb .dot.danger {
   background: var(--danger-fill);
+}
+
+.thumb-cap {
+  padding: 5px 7px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text-2);
+  font-size: 11px;
+  line-height: 1.35;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.thumb.on .thumb-cap {
+  color: var(--text-1);
+  font-weight: 600;
+  background: color-mix(in srgb, var(--accent-weak) 45%, var(--bg-surface));
 }
 
 .rail-empty {
@@ -2890,14 +3726,14 @@ async function stop() {
   min-height: 0;
 }
 
-/* 影院画廊舞台：**整页可见**——深沉画廊底色衬出 4:3 白底 PPT，等比缩放不裁不滚，与「课件」页舞台同构 */
+/* 影院画廊舞台：**整页可见**——深沉画廊底色衬出白底 PPT，等比缩放不裁不滚，与「课件」页舞台同构 */
 .stage {
   flex: 1;
   min-height: 0;
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: var(--sp-4) var(--sp-5);
+  padding: 12px 14px;
   border: 1px solid color-mix(in srgb, var(--border-strong) 45%, #000);
   border-radius: var(--r-card);
   background-color: var(--bg-stage);
@@ -3855,15 +4691,71 @@ async function stop() {
   padding: 16px;
 }
 
-/* 容器宽度 ≤1200px：把讲义列限制在容器宽度的 38% 给幻灯片留足空间。 */
-@container editor-shell (max-width: 1200px) {
-  .editor-page {
-    grid-template-columns: 70px minmax(0, 1fr) 12px min(var(--notes-w, 460px), 38cqw);
-  }
+.ed-ai-short {
+  display: none;
 }
 
-/* 容器更窄（≤880px）才上下排：讲义挪到下面占满宽度，分隔线不适用。 */
-@container editor-shell (max-width: 880px) {
+/* 紧凑文稿列（宽 < 415px 时自动激活）：保证顶栏与底栏按钮单行不折行 */
+.notes-col.notes-compact .ed-head {
+  padding: 7px 7px;
+  gap: 3px;
+  flex-wrap: nowrap;
+}
+
+.notes-col.notes-compact .ed-tab {
+  padding: 3px 5px;
+  font-size: 11.5px;
+}
+
+.notes-col.notes-compact .ed-raw-prefix {
+  display: none;
+}
+
+.notes-col.notes-compact .ed-ai-btn {
+  padding: 3px 6px;
+  font-size: 11px;
+}
+
+.notes-col.notes-compact .ed-ai-full {
+  display: none;
+}
+
+.notes-col.notes-compact .ed-ai-short {
+  display: inline;
+}
+
+.notes-col.notes-compact .ed-mode button {
+  padding: 3px 5px;
+  font-size: 11px;
+}
+
+.notes-col.notes-compact .editor-area {
+  padding: 14px 15px;
+}
+
+.notes-col.notes-compact .ed-foot {
+  padding: 8px 10px;
+  gap: 6px;
+}
+
+.notes-col.notes-compact .ed-foot :deep(.el-button--small) {
+  padding: 5px 8px;
+}
+
+.notes-col.notes-stacked .ed-head {
+  padding: 7px 12px;
+}
+
+.notes-col.notes-stacked .editor-area {
+  padding: 12px 18px;
+  line-height: 1.78;
+}
+
+.notes-col.notes-stacked .ed-foot {
+  padding: 7px 14px;
+}
+
+@container editor-shell (max-width: 860px) {
   .ws-head {
     flex-wrap: wrap;
     row-gap: 8px;
@@ -3875,21 +4767,6 @@ async function stop() {
 
   .ws-head-actions {
     flex: 0 0 auto;
-  }
-
-  .editor-page {
-    grid-template-columns: 64px minmax(0, 1fr);
-    grid-template-rows: minmax(420px, 1fr) minmax(240px, 42%);
-    row-gap: var(--sp-3);
-    overflow: auto;
-  }
-
-  .splitter {
-    display: none;
-  }
-
-  .notes-col {
-    grid-column: 2 / -1;
   }
 }
 

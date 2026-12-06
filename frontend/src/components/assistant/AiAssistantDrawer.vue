@@ -26,11 +26,34 @@ const props = withDefaults(
   defineProps<{
     /** 内嵌到课件页 / 编辑讲义页的左侧单抽屉中：占满容器，不显示右侧拖拽条与停靠切换 */
     embedded?: boolean
+    /** 场景提示：editor（编辑讲义页）使用更紧凑、聚焦本页改稿的空态卡片 */
+    context?: 'default' | 'editor'
+    /** 作为独立工作区模块时启用顶栏拖拽换位与一键放大 */
+    draggablePanel?: boolean
+    maximized?: boolean
   }>(),
-  { embedded: false },
+  { embedded: false, context: 'default', draggablePanel: false, maximized: false },
 )
 
-const emit = defineEmits<{ close: [] }>()
+const emit = defineEmits<{
+  close: []
+  'drag-start': [event: MouseEvent]
+  'toggle-maximize': []
+}>()
+
+function onHeadMouseDown(event: MouseEvent) {
+  if (!props.draggablePanel) return
+  const target = event.target as HTMLElement | null
+  if (target?.closest('button, input, a, select')) return
+  emit('drag-start', event)
+}
+
+function onHeadDblClick(event: MouseEvent) {
+  if (!props.draggablePanel) return
+  const target = event.target as HTMLElement | null
+  if (target?.closest('button, input, a, select')) return
+  emit('toggle-maximize')
+}
 
 const assistant = useAssistantStore()
 const live = useLiveStore()
@@ -101,6 +124,13 @@ const currentGroupId = computed(() => {
 
 const currentChapterId = computed(() => live.currentId || '')
 const currentPageNo = computed(() => live.page?.index || 0)
+const currentPageTopic = computed(() => {
+  const row = live.detail?.pageRows?.find((r) => r.index === currentPageNo.value)
+  return (row?.topic || live.page?.topic || '').trim()
+})
+const currentChapterTitle = computed(() =>
+  (live.currentCourse?.title || currentChapterId.value).replace(/\.(pptx?|pdf)$/i, ''),
+)
 
 const historyScope = computed(() => currentGroupId.value || currentChapterId.value || '__global')
 
@@ -293,14 +323,28 @@ function sendNow() {
 function useStarter(
   mode: AssistantMode,
   prompt: string,
-  opts?: { preset?: ExerciseStylePreset | ''; target?: RewriteTarget },
+  opts?: { preset?: ExerciseStylePreset | ''; target?: RewriteTarget; preferCurrentPage?: boolean },
 ) {
   assistant.setMode(mode)
   if (opts?.preset !== undefined) assistant.exercisePresetOverride = opts.preset
   if (opts?.target) assistant.setRewriteTarget(opts.target)
-  const firstPoint = assistant.catalog?.points[0]
-  if (firstPoint && !assistant.draftMentions.length) {
-    assistant.addMention(firstPoint)
+  if (!assistant.draftMentions.length) {
+    if (opts?.preferCurrentPage && currentChapterId.value && currentPageNo.value) {
+      const topic = currentPageTopic.value
+      assistant.addMention({
+        id: `page:${currentChapterId.value}:${currentPageNo.value}`,
+        kind: 'page',
+        label: topic ? `第 ${currentPageNo.value} 页 · ${topic.slice(0, 22)}` : `第 ${currentPageNo.value} 页`,
+        sub: currentChapterTitle.value,
+        chapterId: currentChapterId.value,
+        chapterTitle: currentChapterTitle.value,
+        page: currentPageNo.value,
+        topic,
+      })
+    } else {
+      const firstPoint = assistant.catalog?.points[0]
+      if (firstPoint) assistant.addMention(firstPoint)
+    }
   }
   assistant.draftText = prompt
   assistant.focusToken += 1
@@ -673,8 +717,17 @@ function renderMarkdown(raw: string): string {
     <div v-if="!props.embedded" class="ai-resizer" title="左右拖动调整面板宽度" @mousedown="startResize" />
 
     <!-- 顶栏 -->
-    <header class="ai-head">
+    <header
+      class="ai-head"
+      :class="{ 'is-draggable': props.draggablePanel }"
+      :title="props.draggablePanel ? '按住顶栏可拖拽换位 · 双击放大专注' : undefined"
+      @mousedown="onHeadMouseDown"
+      @dblclick="onHeadDblClick"
+    >
       <div class="ai-head-left">
+        <span v-if="props.draggablePanel" class="ai-drag-grip" aria-hidden="true">
+          <AppIcon name="grip" :size="13" />
+        </span>
         <span class="ai-badge" aria-hidden="true">
           <AppIcon name="sparkles" :size="14" />
         </span>
@@ -714,6 +767,16 @@ function renderMarkdown(raw: string): string {
           @click="onClearHistory"
         >
           <AppIcon name="trash" :size="14" />
+        </button>
+        <button
+          v-if="props.draggablePanel"
+          type="button"
+          class="icon-btn"
+          :title="props.maximized ? '还原工作区（Esc）' : '放大此工作区（双击顶栏）'"
+          :aria-label="props.maximized ? '还原工作区' : '放大 AI 助手'"
+          @click="emit('toggle-maximize')"
+        >
+          <AppIcon :name="props.maximized ? 'minimize' : 'maximize'" :size="13" />
         </button>
         <button
           type="button"
@@ -769,62 +832,117 @@ function renderMarkdown(raw: string): string {
       <div
         v-if="!assistant.messages.length && !assistant.streaming && !assistant.generatingExercises && !assistant.rewriting"
         class="ai-empty"
+        :class="{ 'ai-empty--editor': props.context === 'editor' }"
       >
-        <div class="ai-empty-hero">
-          <AppIcon name="sparkles" :size="20" class="hero-ico" />
-          <h3>用 <code>@</code> 精准引用知识点，自由共创备课</h3>
-          <p class="muted">
-            可同时引用多个知识点、课件页、章节或已有习题，自由追问、直接改写讲稿/讲义并写回，或按自定义难度生成可一键入库的草稿题。
-          </p>
-        </div>
-        <div class="ai-starters">
-          <button
-            type="button"
-            class="starter-card"
-            @click="
-              useStarter('rewrite', '把这几页口播讲稿讲得更详细透彻一些，补充一个直观例子，保持自然口语。', {
-                target: 'script',
-              })
-            "
-          >
-            <span class="st-tag">改写讲稿 · 预览并写回</span>
-            <span class="st-txt">@知识点 逐页改写口播讲稿，对比确认后一键应用到磁盘</span>
-          </button>
-          <button
-            type="button"
-            class="starter-card"
-            @click="
-              useStarter(
-                'exercise',
-                '帮我生成一些跟这个知识点相关的更难的题目，主要是面向研究生的，侧重原理推导与综合分析。',
-                { preset: 'graduate' },
-              )
-            "
-          >
-            <span class="st-tag">出题草稿 · 研究生拔高</span>
-            <span class="st-txt">@知识点 生成面向研究生的更难题目（可一键加入题库）</span>
-          </button>
-          <button
-            type="button"
-            class="starter-card"
-            @click="
-              useStarter('exercise', '帮我围绕这个知识点出 5 道更接地气、偏实际应用和工程场景的题目，少考死记硬背。', {
-                preset: 'practical',
-              })
-            "
-          >
-            <span class="st-tag">出题草稿 · 接地气实用</span>
-            <span class="st-txt">@知识点 结合工程/生活实际场景命制实用型习题</span>
-          </button>
-          <button
-            type="button"
-            class="starter-card"
-            @click="useStarter('ask', '帮我剖析这个知识点学生最容易混淆的地方，并补充 2 个适合课堂互动的真实案例。')"
-          >
-            <span class="st-tag">自由提问 · 教学深化</span>
-            <span class="st-txt">@知识点 剖析教学重难点与易错点，补充课堂案例</span>
-          </button>
-        </div>
+        <template v-if="props.context === 'editor'">
+          <div class="ai-empty-hero ai-empty-hero--editor">
+            <span v-if="currentPageNo" class="editor-page-pill">
+              <AppIcon name="sparkles" :size="12" />
+              <span class="editor-page-pill-txt">
+                第 {{ currentPageNo }} 页<template v-if="currentPageTopic"> · {{ currentPageTopic }}</template>
+              </span>
+            </span>
+            <h3>用 <code>@</code> 引用本页或知识点协同改稿</h3>
+            <p class="muted">改写结果可对比原文后一键写回讲义或口播讲稿</p>
+          </div>
+          <div class="ai-starters">
+            <button
+              type="button"
+              class="starter-card"
+              @click="
+                useStarter('rewrite', '把本页课件讲义扩充得更透彻，补充一个贴切案例并优化承上启下的过渡。', {
+                  target: 'notes',
+                  preferCurrentPage: true,
+                })
+              "
+            >
+              <span class="st-tag">改写本页讲义 · 补充实例与过渡</span>
+              <span class="st-txt">@本页 扩充讲义要点、补课堂案例，对比后一键写回</span>
+            </button>
+            <button
+              type="button"
+              class="starter-card"
+              @click="
+                useStarter('rewrite', '把本页口播讲稿润色得更自然顺口，贴近课堂现场口吻，篇幅与原时长大致相当。', {
+                  target: 'script',
+                  preferCurrentPage: true,
+                })
+              "
+            >
+              <span class="st-tag">润色口播讲稿 · 更自然顺口</span>
+              <span class="st-txt">@本页 优化口播节奏与衔接，保留核心知识点</span>
+            </button>
+            <button
+              type="button"
+              class="starter-card"
+              @click="
+                useStarter('ask', '帮我剖析本页内容学生最容易混淆的地方，并补充 1~2 个适合课堂互动的提问或案例。', {
+                  preferCurrentPage: true,
+                })
+              "
+            >
+              <span class="st-tag">教学深化 · 剖析学生易混淆点</span>
+              <span class="st-txt">@本页 梳理教学重难点、易错点与课堂互动设计</span>
+            </button>
+          </div>
+        </template>
+        <template v-else>
+          <div class="ai-empty-hero">
+            <AppIcon name="sparkles" :size="20" class="hero-ico" />
+            <h3>用 <code>@</code> 精准引用知识点，自由共创备课</h3>
+            <p class="muted">
+              可同时引用多个知识点、课件页、章节或已有习题，自由追问、直接改写讲稿/讲义并写回，或按自定义难度生成可一键入库的草稿题。
+            </p>
+          </div>
+          <div class="ai-starters">
+            <button
+              type="button"
+              class="starter-card"
+              @click="
+                useStarter('rewrite', '把这几页口播讲稿讲得更详细透彻一些，补充一个直观例子，保持自然口语。', {
+                  target: 'script',
+                })
+              "
+            >
+              <span class="st-tag">改写讲稿 · 预览并写回</span>
+              <span class="st-txt">@知识点 逐页改写口播讲稿，对比确认后一键应用到磁盘</span>
+            </button>
+            <button
+              type="button"
+              class="starter-card"
+              @click="
+                useStarter(
+                  'exercise',
+                  '帮我生成一些跟这个知识点相关的更难的题目，主要是面向研究生的，侧重原理推导与综合分析。',
+                  { preset: 'graduate' },
+                )
+              "
+            >
+              <span class="st-tag">出题草稿 · 研究生拔高</span>
+              <span class="st-txt">@知识点 生成面向研究生的更难题目（可一键加入题库）</span>
+            </button>
+            <button
+              type="button"
+              class="starter-card"
+              @click="
+                useStarter('exercise', '帮我围绕这个知识点出 5 道更接地气、偏实际应用和工程场景的题目，少考死记硬背。', {
+                  preset: 'practical',
+                })
+              "
+            >
+              <span class="st-tag">出题草稿 · 接地气实用</span>
+              <span class="st-txt">@知识点 结合工程/生活实际场景命制实用型习题</span>
+            </button>
+            <button
+              type="button"
+              class="starter-card"
+              @click="useStarter('ask', '帮我剖析这个知识点学生最容易混淆的地方，并补充 2 个适合课堂互动的真实案例。')"
+            >
+              <span class="st-tag">自由提问 · 教学深化</span>
+              <span class="st-txt">@知识点 剖析教学重难点与易错点，补充课堂案例</span>
+            </button>
+          </div>
+        </template>
       </div>
 
       <template v-for="msg in assistant.messages" :key="msg.id">
@@ -1415,6 +1533,29 @@ function renderMarkdown(raw: string): string {
   background: var(--bg-surface);
 }
 
+.ai-head.is-draggable {
+  cursor: grab;
+  user-select: none;
+}
+
+.ai-head.is-draggable:active {
+  cursor: grabbing;
+}
+
+.ai-drag-grip {
+  display: inline-flex;
+  align-items: center;
+  color: var(--text-3);
+  opacity: 0.6;
+  margin-right: -3px;
+  transition: opacity var(--dur-fast), color var(--dur-fast);
+}
+
+.ai-head.is-draggable:hover .ai-drag-grip {
+  opacity: 1;
+  color: var(--text-2);
+}
+
 .ai-head-left {
   display: flex;
   align-items: center;
@@ -1539,6 +1680,35 @@ function renderMarkdown(raw: string): string {
 .ai-empty-hero {
   text-align: center;
   padding: 6px 8px;
+}
+
+.ai-empty--editor {
+  gap: 10px;
+  padding: 4px 0;
+}
+
+.ai-empty-hero--editor {
+  padding: 4px 4px 2px;
+}
+
+.editor-page-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  margin-bottom: 8px;
+  padding: 3px 10px;
+  border-radius: var(--r-pill);
+  background: var(--accent-weak);
+  color: var(--accent);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.editor-page-pill-txt {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .hero-ico {

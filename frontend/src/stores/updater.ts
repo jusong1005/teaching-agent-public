@@ -1,6 +1,6 @@
 import { computed, h, ref } from 'vue'
 import { defineStore } from 'pinia'
-import { ElButton, ElMessage, ElNotification } from 'element-plus'
+import { ElButton, ElMessage, ElNotification, type NotificationHandle } from 'element-plus'
 
 import {
   RELEASES_URL,
@@ -9,6 +9,7 @@ import {
   openExternal,
   type AppUpdateHandle,
 } from '@/lib/desktop'
+import { useLiveStore } from '@/stores/live'
 
 export type UpdateStatus =
   | 'idle'
@@ -72,9 +73,15 @@ export const useUpdaterStore = defineStore('updater', () => {
   const lastCheckedOk = ref(false)
 
   let activeHandle: AppUpdateHandle | null = null
+  let readyNotification: NotificationHandle | null = null
   let retryTimer: number | undefined
   let silentRetryIndex = 0
   let lastAttemptAt = 0
+
+  function closeReadyNotification() {
+    readyNotification?.close()
+    readyNotification = null
+  }
 
   function clearRetryTimer() {
     if (retryTimer !== undefined) {
@@ -112,6 +119,9 @@ export const useUpdaterStore = defineStore('updater', () => {
   /** 顶部全局醒目更新横幅：有未跳过更新且本次启动未手动收起时显示 */
   const showBanner = computed(() => showBadge.value && !bannerDismissed.value)
 
+  /** 标题栏紧凑更新胶囊：仅在用户手动收起顶部横幅后接力展示，避免与横幅上下同时叠出两个大按钮 */
+  const showTitlebarChip = computed(() => showBadge.value && !showBanner.value)
+
   const percent = computed(() => {
     if (status.value === 'ready' || status.value === 'installing') return 100
     if (!totalBytes.value || totalBytes.value <= 0) return 0
@@ -128,6 +138,7 @@ export const useUpdaterStore = defineStore('updater', () => {
   })
 
   async function replaceHandle(next: AppUpdateHandle | null) {
+    closeReadyNotification()
     const prev = activeHandle
     activeHandle = next
     if (prev && prev !== next) {
@@ -248,12 +259,22 @@ export const useUpdaterStore = defineStore('updater', () => {
       bannerDismissed.value = false
       if (!dialogOpen.value) {
         const ver = version.value
-        ElNotification({
+        const runningCount = useLiveStore().runningJobs.length
+        closeReadyNotification()
+        readyNotification = ElNotification({
           type: 'success',
           title: `Lectio v${ver} 已下载就绪`,
           duration: 0,
+          onClose: () => {
+            readyNotification = null
+          },
           message: h('div', { style: 'display:flex;flex-direction:column;gap:8px;' }, [
-            h('span', '安装包已通过签名校验，重启后约 3～5 秒完成覆盖升级。'),
+            h(
+              'span',
+              runningCount > 0
+                ? `当前有 ${runningCount} 个生成任务正在运行，建议完成后再重启安装。`
+                : '安装包已通过签名校验，重启后约 3～5 秒完成覆盖升级。',
+            ),
             h('div', { style: 'display:flex;gap:8px;' }, [
               h(
                 ElButton,
@@ -261,10 +282,10 @@ export const useUpdaterStore = defineStore('updater', () => {
                   size: 'small',
                   type: 'primary',
                   onClick: () => {
-                    dialogOpen.value = true
+                    requestInstall()
                   },
                 },
-                () => '立即重启安装',
+                () => (runningCount > 0 ? '查看并安装' : '立即重启安装'),
               ),
             ]),
           ]),
@@ -278,10 +299,27 @@ export const useUpdaterStore = defineStore('updater', () => {
     }
   }
 
+  /**
+   * 统一响应所有「立即重启安装」入口：
+   * - 无后台任务在跑时直接关闭提示并执行重启安装，不再二次弹窗；
+   * - 仅在当前有生成任务运行时打开详情弹窗提醒用户确认，避免误中断任务。
+   */
+  function requestInstall() {
+    if (!activeHandle || status.value !== 'ready') return
+    closeReadyNotification()
+    if (useLiveStore().runningJobs.length > 0) {
+      dialogOpen.value = true
+      return
+    }
+    void startInstall()
+  }
+
   async function startInstall() {
     if (!activeHandle || status.value !== 'ready') return
+    closeReadyNotification()
     status.value = 'installing'
     error.value = ''
+    ElMessage.info('正在重启并安装更新…')
     try {
       await activeHandle.install()
       // 正常情况下 Windows NSIS / macOS request_restart 会立即退出当前进程；
@@ -334,11 +372,13 @@ export const useUpdaterStore = defineStore('updater', () => {
     hasUpdate,
     showBadge,
     showBanner,
+    showTitlebarChip,
     percent,
     consumeJustUpdated,
     checkUpdate,
     ensureCheckedSoon,
     startDownload,
+    requestInstall,
     startInstall,
     dismissBanner,
     skipCurrentVersion,

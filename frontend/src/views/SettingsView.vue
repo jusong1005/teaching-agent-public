@@ -911,9 +911,16 @@ const editorShortcuts = [
                       v-if="updater.hasUpdate"
                       size="small"
                       type="primary"
-                      @click="updater.dialogOpen = true"
+                      :loading="updater.status === 'installing'"
+                      @click="updater.status === 'ready' ? updater.requestInstall() : (updater.dialogOpen = true)"
                     >
-                      {{ updater.status === 'ready' ? `重启安装 v${updater.version}` : `发现新版本 v${updater.version}` }}
+                      {{
+                        updater.status === 'installing'
+                          ? '正在重启安装…'
+                          : updater.status === 'ready'
+                            ? `重启安装 v${updater.version}`
+                            : `发现新版本 v${updater.version}`
+                      }}
                     </el-button>
                     <el-button
                       v-else

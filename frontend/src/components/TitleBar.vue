@@ -71,6 +71,14 @@ const where = computed(() => {
   }
   return (route.meta.title as string) ?? ''
 })
+
+function onUpdateChipClick() {
+  if (updater.status === 'ready') {
+    updater.requestInstall()
+  } else if (updater.status !== 'installing') {
+    updater.dialogOpen = true
+  }
+}
 </script>
 
 <template>
@@ -153,18 +161,28 @@ const where = computed(() => {
     </button>
 
     <button
-      v-if="updater.showBadge"
+      v-if="updater.showTitlebarChip"
       type="button"
       class="chip update-chip"
-      :class="{ 'is-ready': updater.status === 'ready' }"
-      :title="`发现新版本 v${updater.version}，点击查看更新详情`"
-      @click="updater.dialogOpen = true"
+      :class="{ 'is-ready': updater.status === 'ready' || updater.status === 'installing' }"
+      :disabled="updater.status === 'installing'"
+      :title="
+        updater.status === 'installing'
+          ? '正在重启并安装更新…'
+          : updater.status === 'ready'
+            ? running.length
+              ? `新版本 v${updater.version} 已就绪（当前有任务运行中，点击查看并安装）`
+              : `新版本 v${updater.version} 已就绪，点击立即重启安装`
+            : `发现新版本 v${updater.version}，点击查看更新详情`
+      "
+      @click="onUpdateChipClick"
     >
       <span v-if="updater.status === 'available'" class="upd-dot" aria-hidden="true" />
-      <AppIcon v-if="updater.status === 'downloading'" name="loader" :size="12" class="spin" />
+      <AppIcon v-if="updater.status === 'downloading' || updater.status === 'installing'" name="loader" :size="12" class="spin" />
       <AppIcon v-else-if="updater.status === 'ready'" name="rocket" :size="12" />
       <AppIcon v-else name="download" :size="12" />
       <span v-if="updater.status === 'downloading'">更新 {{ updater.percent }}%</span>
+      <span v-else-if="updater.status === 'installing'">正在重启…</span>
       <span v-else-if="updater.status === 'ready'">重启安装 v{{ updater.version }}</span>
       <span v-else>更新 v{{ updater.version }}</span>
     </button>
@@ -179,7 +197,6 @@ const where = computed(() => {
       @click="router.push('/settings')"
     >
       <AppIcon name="settings" :size="15" />
-      <span v-if="updater.showBadge" class="tb-upd-dot" aria-hidden="true" />
     </button>
 
     <div v-if="isDesktop && !isMac" class="win-controls">

@@ -530,7 +530,6 @@ const running = computed(() => live.runningJobs.length)
           @click="open('/settings')"
         >
           <AppIcon name="settings" :size="16" />
-          <span v-if="updater.showBadge" class="strip-upd-dot" aria-hidden="true" />
         </button>
       </div>
     </div>

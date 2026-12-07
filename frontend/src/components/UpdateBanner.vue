@@ -15,11 +15,7 @@ const live = useLiveStore()
 const hasRunningJobs = computed(() => live.runningJobs.length > 0)
 
 function onReadyAction() {
-  if (hasRunningJobs.value) {
-    updater.dialogOpen = true
-  } else {
-    void updater.startInstall()
-  }
+  updater.requestInstall()
 }
 </script>
 
@@ -91,7 +87,13 @@ function onReadyAction() {
             @click="onReadyAction"
           >
             <AppIcon v-if="updater.status !== 'installing'" name="rocket" :size="12" style="margin-right: 4px" />
-            {{ hasRunningJobs ? '查看并安装' : '立即重启安装' }}
+            {{
+              updater.status === 'installing'
+                ? '正在重启安装…'
+                : hasRunningJobs
+                  ? '查看并安装'
+                  : '立即重启安装'
+            }}
           </el-button>
         </template>
       </div>

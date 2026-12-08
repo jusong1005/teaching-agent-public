@@ -120,7 +120,7 @@ def encode_mp3(pcm: bytes, ffmpeg: str, bitrate: str = MP3_BITRATE) -> bytes:
     proc = subprocess.run(
         [ffmpeg, "-nostdin", "-v", "error", "-f", "s16le", "-ar", str(SAMPLE_RATE), "-ac", "1",
          "-i", "pipe:0", "-c:a", "libmp3lame", "-b:a", bitrate, "-ar", str(SAMPLE_RATE), "-f", "mp3", "pipe:1"],
-        input=pcm, capture_output=True, check=False,
+        input=pcm, capture_output=True, check=False, timeout=60,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if proc.returncode != 0 or not proc.stdout:
         raise RuntimeError("ffmpeg 编 MP3 失败：" + proc.stderr.decode("utf-8", "ignore")[-200:])
@@ -132,7 +132,7 @@ def to_pcm(audio: bytes, ffmpeg: str) -> bytes:
     proc = subprocess.run(
         [ffmpeg, "-nostdin", "-v", "error", "-i", "pipe:0",
          "-f", "s16le", "-ar", str(SAMPLE_RATE), "-ac", "1", "pipe:1"],
-        input=audio, capture_output=True, check=False,
+        input=audio, capture_output=True, check=False, timeout=60,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if proc.returncode != 0:
         raise RuntimeError("ffmpeg 解码音频失败：" + proc.stderr.decode("utf-8", "ignore")[-200:])

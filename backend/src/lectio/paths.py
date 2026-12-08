@@ -102,7 +102,7 @@ def default_work_dir(ppt: str | Path | None, chapter: int = 1) -> Path:
     这样导入时读到的、预检和生成时写的是同一个目录。
     """
     if ppt and Path(ppt).suffix.lower() in (".ppt", ".pptx", ".pdf"):
-        name = re.sub(r'[\\/:*?"<>|]+', "_", Path(ppt).stem).strip(" .")[:60] or "courseware"
+        name = re.sub(r'[\\/:*?"<>|\'\x00-\x1f]+', "_", Path(ppt).stem).strip(" .")[:60] or "courseware"
         return DEFAULT_WORK_DIR / "import" / name
     return DEFAULT_WORK_DIR / f"ch{chapter}"
 
@@ -153,18 +153,40 @@ def relocate(p: str | Path) -> Path:
     path = Path(p)
     if not str(p) or not path.is_absolute():
         return path
+    root_resolved = REPO_ROOT.resolve()
     try:
-        path.relative_to(REPO_ROOT)
+        resolved = path.resolve()
+        resolved.relative_to(root_resolved)
         return path
-    except ValueError:
+    except (OSError, ValueError):
         pass
     parts = path.parts
     for i, part in enumerate(parts):
         if part in WORKSPACE_DIRS:
-            candidate = REPO_ROOT.joinpath(*parts[i:])
+            tail = parts[i:]
+            if ".." in tail:
+                continue
+            candidate = REPO_ROOT.joinpath(*tail)
+            try:
+                candidate.resolve().relative_to(root_resolved)
+            except (OSError, ValueError):
+                continue
             if candidate.exists():
                 return candidate
     return path
+
+
+def relocate_within_root(p: str | Path) -> Path | None:
+    """换算路径并强校验其最终落在 `REPO_ROOT` 内，越界返回 `None`。"""
+    if not str(p or "").strip():
+        return None
+    moved = relocate(p)
+    try:
+        resolved = moved.resolve()
+        resolved.relative_to(REPO_ROOT.resolve())
+        return moved
+    except (OSError, ValueError):
+        return None
 
 
 def relocated_str(p: str) -> str:

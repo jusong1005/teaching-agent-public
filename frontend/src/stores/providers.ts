@@ -42,6 +42,7 @@ import {
 } from '@/lib/voices'
 
 const STORE_KEY = 'ta.providers'
+let pushQueue: Promise<unknown> = Promise.resolve()
 
 /** 本地只留界面自己的状态（预设、启用、测试结果）与尾号；Key 在后端 */
 type Roles = { text: string; vision: string; tts: string }
@@ -438,50 +439,55 @@ export const useProviderStore = defineStore('providers', {
       this.persistLocal()
     },
 
-    /** 把服务商的非机密信息交给后端（生成任务读的是那边） */
-    async push(): Promise<boolean> {
-      try {
-        const saved = await api.saveProviders({
-          providers: this.items.map((p) => ({
-            id: p.id,
-            name: p.name,
-            baseUrl: p.baseUrl,
-            textModel: p.textModel,
-            visionModel: p.visionModel,
-            ttsModel: p.ttsModel ?? '',
-            thinking: p.thinking ?? 'auto',
-          })),
-          roles: this.roles,
-        })
-        this.backend = 'ok'
-        this.syncError = ''
-        this.secretStore = saved.secretStore
-        for (const s of saved.providers) {
-          const local = this.items.find((p) => p.id === s.id)
-          if (local) {
-            local.keySet = s.hasKey
-            local.keyTail = s.keyTail || undefined
+    /** 把服务商的非机密信息交给后端（串行排队，避免快速连续修改乱序覆写） */
+    push(): Promise<boolean> {
+      const run = async (): Promise<boolean> => {
+        try {
+          const saved = await api.saveProviders({
+            providers: this.items.map((p) => ({
+              id: p.id,
+              name: p.name,
+              baseUrl: p.baseUrl,
+              textModel: p.textModel,
+              visionModel: p.visionModel,
+              ttsModel: p.ttsModel ?? '',
+              thinking: p.thinking ?? 'auto',
+            })),
+            roles: this.roles,
+          })
+          this.backend = 'ok'
+          this.syncError = ''
+          this.secretStore = saved.secretStore
+          for (const s of saved.providers) {
+            const local = this.items.find((p) => p.id === s.id)
+            if (local) {
+              local.keySet = s.hasKey
+              local.keyTail = s.keyTail || undefined
+            }
           }
-        }
-        if (Array.isArray(saved.clonedVoices)) {
-        this.clonedVoices = saved.clonedVoices
-        setClonedVoiceNames(this.clonedVoices)
-      }
-      if (saved.defaultVoices) {
-          this.defaultVoices = {
-            qwen: pickVoice('qwen', saved.defaultVoices.qwen),
-            deepseek: pickVoice('deepseek', saved.defaultVoices.deepseek),
-            openai: pickVoice('openai', saved.defaultVoices.openai),
-            edge: pickVoice('edge', saved.defaultVoices.edge),
+          if (Array.isArray(saved.clonedVoices)) {
+            this.clonedVoices = saved.clonedVoices
+            setClonedVoiceNames(this.clonedVoices)
           }
+          if (saved.defaultVoices) {
+            this.defaultVoices = {
+              qwen: pickVoice('qwen', saved.defaultVoices.qwen),
+              deepseek: pickVoice('deepseek', saved.defaultVoices.deepseek),
+              openai: pickVoice('openai', saved.defaultVoices.openai),
+              edge: pickVoice('edge', saved.defaultVoices.edge),
+            }
+          }
+          this.persistLocal()
+          return true
+        } catch (error) {
+          this.backend = error instanceof ApiError && error.status ? 'ok' : 'offline'
+          this.syncError = messageOf(error)
+          return false
         }
-        this.persistLocal()
-        return true
-      } catch (error) {
-        this.backend = error instanceof ApiError && error.status ? 'ok' : 'offline'
-        this.syncError = messageOf(error)
-        return false
       }
+      const next = pushQueue.then(run, run)
+      pushQueue = next.catch(() => false)
+      return next
     },
 
     persistLocal() {
@@ -491,7 +497,6 @@ export const useProviderStore = defineStore('providers', {
           presetId: p.presetId,
           name: p.name,
           baseUrl: p.baseUrl,
-          keyTail: p.keyTail,
           textModel: p.textModel,
           visionModel: p.visionModel,
           ttsModel: p.ttsModel,

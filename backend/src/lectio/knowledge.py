@@ -546,6 +546,51 @@ def _write(directory: Path, payload: dict[str, Any]) -> None:
     os.replace(tmp, target)
 
 
+_POINT_EXTRA_KEYS = ("tags", "classify", "goal", "ideology", "prerequisites", "related")
+
+
+def _preserve_point_extras(sections: Any, prev_sections: Any) -> Any:
+    """普通编辑只改名称/简介/页码时，保留既有知识点的四维属性、思政与前置/关联关系。"""
+    if not isinstance(sections, list) or not isinstance(prev_sections, list):
+        return sections
+    by_sec_title: dict[tuple[str, str], dict[str, Any]] = {}
+    by_title: dict[str, dict[str, Any]] = {}
+    for sec in prev_sections:
+        if not isinstance(sec, dict):
+            continue
+        st = str(sec.get("title") or "").strip()
+        for pt in sec.get("points") or []:
+            if not isinstance(pt, dict):
+                continue
+            tt = str(pt.get("title") or "").strip()
+            if tt:
+                by_sec_title[(st, tt)] = pt
+                by_title.setdefault(tt, pt)
+    out = []
+    for sec in sections:
+        if not isinstance(sec, dict):
+            out.append(sec)
+            continue
+        st = str(sec.get("title") or "").strip()
+        pts = []
+        for pt in sec.get("points") or []:
+            if not isinstance(pt, dict):
+                pts.append(pt)
+                continue
+            tt = str(pt.get("title") or "").strip()
+            old = by_sec_title.get((st, tt)) or by_title.get(tt)
+            if old:
+                merged = dict(pt)
+                for k in _POINT_EXTRA_KEYS:
+                    if k not in merged and k in old:
+                        merged[k] = old[k]
+                pts.append(merged)
+            else:
+                pts.append(pt)
+        out.append({**sec, "points": pts})
+    return out
+
+
 def save(
     directory: Path,
     sections: Any,
@@ -562,7 +607,7 @@ def save(
         "source": "edited",
         "model": previous.get("model", ""),
         "generatedAt": previous.get("generatedAt", ""),
-        "sections": normalize(sections, total),
+        "sections": normalize(_preserve_point_extras(sections, previous.get("sections")), total),
     }
     if pm:
         payload["problemMap"] = pm
@@ -843,9 +888,9 @@ def enrich(client: LLMClient, model: str, directory: Path, note_pages: Sequence[
             "points": new_pts,
         })
 
-    problem_map = _clean_problem_map(parsed.get("problemMap"))
-    ability_targets = _clean_ability_targets(parsed.get("abilityTargets"))
     previous = _read_saved(directory) or {}
+    problem_map = _clean_problem_map(parsed.get("problemMap")) or _clean_problem_map(previous.get("problemMap"))
+    ability_targets = _clean_ability_targets(parsed.get("abilityTargets")) or _clean_ability_targets(previous.get("abilityTargets"))
     payload: dict[str, Any] = {
         "version": VERSION,
         "source": previous.get("source") or "model",

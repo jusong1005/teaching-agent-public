@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sys
 import threading
 import time
@@ -15,7 +16,7 @@ import urllib.error
 import urllib.request
 from typing import Any, Callable, Iterator
 
-from . import cost as cost_mod
+from . import cost as cost_mod, net
 from .config import DEFAULT_BASE_URL, DEFAULT_MAX_RETRIES, DEFAULT_TIMEOUT
 from .models import CallRecord
 
@@ -120,8 +121,14 @@ class LLMClient:
         #: 读图走另一家服务商时才有值（`chat_with_image` 用）；空 = 和文本同一家
         self.vision_api_key = vision_api_key or ""
         self.vision_base_url = (vision_base_url or "").rstrip("/")
-        #: 这次运行最多花多少（元，估算）。None = 不设上限
-        self.budget_cny = budget_cny if budget_cny and budget_cny > 0 else None
+        #: 这次运行最多花多少（元，估算）。None = 不设上限（拒绝 NaN / Inf）
+        if budget_cny is not None:
+            if isinstance(budget_cny, bool) or not math.isfinite(float(budget_cny)):
+                raise ValueError(f"budget_cny 必须是有限数值，收到 {budget_cny!r}")
+            val = float(budget_cny)
+            self.budget_cny = val if val > 0 else None
+        else:
+            self.budget_cny = None
         self.pricing = pricing or {}
         #: 每次调用完立刻回调（写账本）。回调出错不影响生成
         self.recorder = recorder
@@ -256,8 +263,8 @@ class LLMClient:
             )
             t0 = time.time()
             try:
-                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
+                with net.safe_urlopen(req, timeout=self.timeout) as resp:
+                    data = json.loads(net.read_limited(resp, net.DEFAULT_MAX_JSON_BYTES, "模型响应").decode("utf-8"))
                 choice = (data.get("choices") or [{}])[0]
                 text = ((choice.get("message") or {}).get("content") or "")
                 usage = data.get("usage") or {}
@@ -285,11 +292,7 @@ class LLMClient:
             except ApiError:
                 raise
             except urllib.error.HTTPError as e:
-                detail = ""
-                try:
-                    detail = e.read().decode("utf-8", "ignore")[:400]
-                except Exception:
-                    pass
+                detail = net.redact_secrets(net.read_error_body(e).decode("utf-8", "ignore"))[:400]
                 last_err = ApiError(f"HTTP {e.code}: {detail}")
                 # 400/401/403/404/422 都是配置问题，重试没意义，直接抛
                 if e.code in NO_RETRY_CODES:
@@ -333,8 +336,12 @@ class LLMClient:
         got_text = False
         try:
             resp = self._open_stream(payload)
+            stream_bytes = 0
             with resp:
                 for raw in resp:
+                    stream_bytes += len(raw)
+                    if stream_bytes > net.DEFAULT_MAX_JSON_BYTES:
+                        raise ApiError("流式响应体积超出上限")
                     line = raw.decode("utf-8", "ignore").strip()
                     if not line.startswith("data:"):
                         continue
@@ -353,11 +360,7 @@ class LLMClient:
                             got_text = True
                             yield piece
         except urllib.error.HTTPError as e:
-            detail = ""
-            try:
-                detail = e.read().decode("utf-8", "ignore")[:400]
-            except Exception:
-                pass
+            detail = net.redact_secrets(net.read_error_body(e).decode("utf-8", "ignore"))[:400]
             err = ApiError(f"HTTP {e.code}: {detail}")
             self._log(model, False, time.time() - t0, error=str(err))
             raise err from None
@@ -379,7 +382,7 @@ class LLMClient:
                 headers={"Content-Type": "application/json", "Accept": "text/event-stream",
                          "Authorization": f"Bearer {self.api_key}"},
                 method="POST")
-            return urllib.request.urlopen(req, timeout=self.timeout)
+            return net.safe_urlopen(req, timeout=self.timeout)
 
         try:
             return send(payload)

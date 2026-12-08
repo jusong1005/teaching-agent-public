@@ -195,8 +195,8 @@ fn change(app: &AppHandle, target: &Path) -> Result<String, String> {
     });
     let mut new_root = if outcome.is_ok() { target.clone() } else { root.clone() };
 
-    // ④ 同一个端口重新起本机服务：前端的地址不变，整页重载就能接着用
-    let mut started = start_at(&exe, &new_root, port);
+    // ④ 同一个端口重新起本机服务：前端的地址与令牌不变，整页重载就能接着用
+    let mut started = start_at(&exe, &new_root, port, &state.api_token);
     if started.is_none() && outcome.is_ok() {
         // 本机服务在新位置一起来就退出（2026-11-16 实测：打包版没开 UTF-8 模式时，路径里有 ✅ 就是这样）。
         // 先搬数据再改设置：搬不回去时数据和设置都还指着新位置，至少是一致的
@@ -212,7 +212,7 @@ fn change(app: &AppHandle, target: &Path) -> Result<String, String> {
         outcome = Err(match back {
             Ok(()) => {
                 new_root = root.clone();
-                started = start_at(&exe, &root, port);
+                started = start_at(&exe, &root, port, &state.api_token);
                 "本机服务在新位置起不来，已退回原来的数据目录".into()
             }
             Err(e) => {
@@ -238,10 +238,10 @@ fn change(app: &AppHandle, target: &Path) -> Result<String, String> {
 }
 
 /// 在 `root` 上起本机服务、等它就绪；一起来就退出（或者根本起不来）时是 None
-fn start_at(exe: &Path, root: &Path, port: u16) -> Option<(Child, Launch)> {
+fn start_at(exe: &Path, root: &Path, port: u16, token: &str) -> Option<(Child, Launch)> {
     let launch = Launch::Bundled { exe: exe.to_path_buf(), root: root.to_path_buf() };
-    match spawn_backend(&launch, port) {
-        Ok(mut child) => wait_ready(port, &mut child).then_some((child, launch)),
+    match spawn_backend(&launch, port, token) {
+        Ok(mut child) => wait_ready(port, &mut child, token).then_some((child, launch)),
         Err(e) => {
             log::error!("本机服务没能启动：{e}");
             None

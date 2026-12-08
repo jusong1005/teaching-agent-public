@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /** 全局搜索（Ctrl+K）：页面、课程、当前课程的各页。回车跳转，Esc 关闭。 */
 import { computed, nextTick, ref, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { NavigationFailureType, isNavigationFailure, useRouter } from 'vue-router'
 
 import AppIcon from '@/components/AppIcon.vue'
 import { stripSectionPrefix } from '@/lib/format'
@@ -49,9 +49,10 @@ const all = computed<Hit[]>(() => {
         icon: 'library',
         label: g.name,
         hint: `课程 · ${g.chapters.length} 章`,
-        run: () => {
+        run: async () => {
+          const nav = await router.push('/courses')
+          if (isNavigationFailure(nav, NavigationFailureType.aborted)) return
           void live.selectGroup(g.id)
-          void router.push('/courses')
         },
       })
     }
@@ -62,9 +63,10 @@ const all = computed<Hit[]>(() => {
         icon: 'book',
         label: c.summary.title.replace(/\.(pptx?|pdf)$/i, ''),
         hint: `${g.name} · ${c.summary.pages} 页`,
-        run: () => {
+        run: async () => {
+          const nav = await router.push('/courses?tab=slides')
+          if (isNavigationFailure(nav, NavigationFailureType.aborted)) return
           void live.selectCourse(c.id)
-          void router.push('/courses?tab=slides')
         },
       })
     }

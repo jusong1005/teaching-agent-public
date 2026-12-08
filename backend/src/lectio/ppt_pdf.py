@@ -1620,10 +1620,12 @@ def _render_sp_tree(
     *,
     skip_placeholders: bool = False,
     seen_decorations: set[tuple] | None = None,
+    depth: int = 0,
 ) -> None:
-    if sp_tree is None:
+    if sp_tree is None or depth > 16:
         return
 
+    max_dim = max(canvas.width, canvas.height) * 2
     for el in sp_tree:
         tag = el.tag.rsplit("}", 1)[-1]
         if tag in ("nvGrpSpPr", "grpSpPr"):
@@ -1636,6 +1638,7 @@ def _render_sp_tree(
                 fonts, emu_to_px, pt_to_px, child_tf,
                 skip_placeholders=skip_placeholders,
                 seen_decorations=seen_decorations,
+                depth=depth + 1,
             )
             continue
 
@@ -1655,8 +1658,8 @@ def _render_sp_tree(
         mx, my, mw, mh = tf.map_box(*raw_box)
         px_x = int(round(mx * emu_to_px))
         px_y = int(round(my * emu_to_px))
-        px_w = max(0, int(round(mw * emu_to_px)))
-        px_h = max(0, int(round(mh * emu_to_px)))
+        px_w = max(0, min(max_dim, int(round(mw * emu_to_px))))
+        px_h = max(0, min(max_dim, int(round(mh * emu_to_px))))
         box = (px_x, px_y, px_w, px_h)
 
         sp_pr = el.find("p:spPr", NS)

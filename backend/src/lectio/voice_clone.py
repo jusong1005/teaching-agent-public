@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlparse
 
-from . import providers, store, tts_qwen
+from . import net, providers, store, tts_qwen
 from .tts_sentence import SAMPLE_RATE, TtsHttpError, find_encoder
 
 SETTING_KEY = "cloned_voices"
@@ -54,10 +54,9 @@ _ALLOWED_EXTS = frozenset({".wav", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".fl
 
 
 def customization_url(base_url: str) -> str:
-    """从百炼服务商地址（OpenAI 兼容地址或 SpeechSynthesizer 地址）派生声音复刻接口地址。"""
-    parsed = urlparse(str(base_url or "").strip())
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        raise ValueError("百炼服务商地址无效")
+    """从百炼服务商地址派生声音复刻接口地址（非本机仅允许 HTTPS）。"""
+    clean = net.validate_http_url(base_url, require_https_non_loopback=True)
+    parsed = urlparse(clean)
     return f"{parsed.scheme}://{parsed.netloc}{CUSTOMIZATION_PATH}"
 
 
@@ -117,13 +116,10 @@ def _http_post_json(
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", "replace")
+        with net.safe_urlopen(req, timeout=timeout) as resp:
+            raw = net.read_limited(resp, net.DEFAULT_MAX_JSON_BYTES, "声音复刻响应").decode("utf-8", "replace")
     except urllib.error.HTTPError as e:
-        try:
-            err_raw = e.read()[:500].decode("utf-8", "ignore")
-        except Exception:
-            err_raw = ""
+        err_raw = net.redact_secrets(net.read_error_body(e)[:500].decode("utf-8", "ignore"))
         try:
             err_data = json.loads(err_raw)
             code = str(err_data.get("code") or "").strip()
@@ -198,21 +194,26 @@ def normalize_sample_audio(
         in_path = Path(tmpdir) / f"sample{safe_ext}"
         out_path = Path(tmpdir) / "sample_24k.wav"
         in_path.write_bytes(raw_bytes)
-        proc = subprocess.run(
-            [
-                encoder, "-nostdin", "-y", "-v", "error",
-                "-i", str(in_path),
-                "-vn", "-ac", "1", "-ar", str(SAMPLE_RATE),
-                "-c:a", "pcm_s16le", "-f", "wav",
-                str(out_path),
-            ],
-            capture_output=True,
-            check=False,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
+        try:
+            proc = subprocess.run(
+                [
+                    encoder, "-nostdin", "-y", "-v", "error",
+                    "-protocol_whitelist", "file",
+                    "-i", str(in_path),
+                    "-t", str(int(MAX_AUDIO_SECONDS) + 5),
+                    "-vn", "-ac", "1", "-ar", str(SAMPLE_RATE),
+                    "-c:a", "pcm_s16le", "-f", "wav",
+                    str(out_path),
+                ],
+                capture_output=True,
+                check=False,
+                timeout=30,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except subprocess.TimeoutExpired:
+            raise ValueError("音频转码超时，请上传较短的 10～20 秒清晰人声片段") from None
         if proc.returncode != 0 or not out_path.is_file() or out_path.stat().st_size <= 44:
-            err = proc.stderr.decode("utf-8", "ignore")[-200:].strip()
-            raise ValueError(f"音频解码失败，请确认文件未损坏且包含人声轨道{f'（{err}）' if err else ''}")
+            raise ValueError("音频解码失败，请确认文件未损坏且包含人声轨道")
         wav_bytes = out_path.read_bytes()
 
     try:

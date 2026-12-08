@@ -109,6 +109,9 @@ pub fn set_export_dir<R: Runtime>(app: AppHandle<R>, state: State<'_, ExportDir>
     if let Ok(mut slot) = state.0.lock() {
         *slot = Some(dir.clone());
     }
+    if let Ok(mut waiting) = WAITING_FOR_DIR.lock() {
+        waiting.clear();
+    }
     Ok(dir.to_string_lossy().into_owned())
 }
 
@@ -127,13 +130,34 @@ fn unique_path(dir: &Path, name: &str) -> PathBuf {
             return next;
         }
     }
-    candidate
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    dir.join(format!("{stem}-{ms}{ext}"))
 }
 
-/// 挂在主窗口上的下载处理：改落盘位置、开始与结束各发一个事件
+fn is_allowed_download_url<R: Runtime>(app: &AppHandle<R>, url: &tauri::Url) -> bool {
+    if url.scheme() != "http" || url.host_str() != Some("127.0.0.1") {
+        return false;
+    }
+    let expected_port = app
+        .try_state::<crate::Backend>()
+        .and_then(|b| b.plan.lock().ok().and_then(|p| p.as_ref().map(|(_, port)| *port)));
+    match (expected_port, url.port()) {
+        (Some(exp), Some(got)) => exp == got,
+        _ => false,
+    }
+}
+
+/// 挂在主窗口上的下载处理：仅允许本机后端导出地址，改落盘位置并通知前端
 pub fn on_download<R: Runtime>(webview: Webview<R>, event: DownloadEvent<'_>) -> bool {
     match event {
         DownloadEvent::Requested { url, destination } => {
+            if !is_allowed_download_url(webview.app_handle(), &url) {
+                log::warn!("拦截非本机后端来源的下载请求：{url}");
+                return false;
+            }
             // WebView2 已经按 Content-Disposition 定好了文件名（中文名也对），只换目录
             let name = destination
                 .file_name()
@@ -143,6 +167,9 @@ pub fn on_download<R: Runtime>(webview: Webview<R>, event: DownloadEvent<'_>) ->
             let Some(dir) = chosen else {
                 // 还没选过导出位置：先不下，让前端问老师（选好后前端会重新发起这次下载）
                 if let Ok(mut waiting) = WAITING_FOR_DIR.lock() {
+                    if waiting.len() >= 64 {
+                        waiting.remove(0);
+                    }
                     waiting.push(url.to_string());
                 }
                 let _ = webview.emit(

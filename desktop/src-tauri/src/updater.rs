@@ -56,10 +56,17 @@ pub enum DownloadProgressEvent {
     Finished,
 }
 
+const OFFICIAL_CHECK_ENDPOINT: &str =
+    "https://github.com/jusong1005/teaching-agent-public/releases/latest/download/latest.json";
+const ALLOWED_RELEASE_PATH_PREFIX: &str = "/jusong1005/teaching-agent-public/releases/";
+
 /// 根据 `latest.json` 提供的原始安装包地址，构造带国内镜像兜底的下载候选列表。
-/// 若原地址是 `https://github.com/...`，按 `gh-proxy.org` → `github.com` → `v6.gh-proxy.com` 依次尝试。
+/// 仅允许官方仓库 HTTPS Release 路径，拒绝任意第三方或非 HTTPS 下载源。
 pub fn download_candidates(original: &Url) -> Vec<Url> {
-    if original.scheme() == "https" && original.host_str() == Some("github.com") {
+    if original.scheme() == "https"
+        && original.host_str() == Some("github.com")
+        && original.path().starts_with(ALLOWED_RELEASE_PATH_PREFIX)
+    {
         let mut list = Vec::with_capacity(3);
         if let Ok(u) = Url::parse(&format!("{GITHUB_MIRROR_PRIMARY}{original}")) {
             list.push(u);
@@ -70,7 +77,7 @@ pub fn download_candidates(original: &Url) -> Vec<Url> {
         }
         return list;
     }
-    vec![original.clone()]
+    Vec::new()
 }
 
 /// 并发探测所有更新源：首个返回有效结果（发现新版或确认已是最新）的源立即胜出。
@@ -110,9 +117,15 @@ pub async fn check_app_update(
     drop(tx);
 
     let mut errors: Vec<String> = Vec::new();
+    let mut saw_mirror_none = false;
     while let Some((src, outcome)) = rx.recv().await {
         match outcome {
             Ok(Some(update)) => {
+                if download_candidates(&update.download_url).is_empty() {
+                    log::warn!("忽略指向非官方下载源的更新清单（{src} → {}）", update.download_url);
+                    errors.push(format!("{src}: 非官方下载地址"));
+                    continue;
+                }
                 for handle in &handles {
                     handle.abort();
                 }
@@ -133,20 +146,32 @@ pub async fn check_app_update(
                 return Ok(Some(info));
             }
             Ok(None) => {
-                for handle in &handles {
-                    handle.abort();
+                if src == OFFICIAL_CHECK_ENDPOINT {
+                    for handle in &handles {
+                        handle.abort();
+                    }
+                    log::info!("官方更新源确认当前已是最新版本");
+                    if let Ok(mut slot) = state.0.lock() {
+                        *slot = None;
+                    }
+                    return Ok(None);
                 }
-                log::info!("更新检测命中（{src}）：当前已是最新版本");
-                if let Ok(mut slot) = state.0.lock() {
-                    *slot = None;
-                }
-                return Ok(None);
+                // 第三方镜像返回“已是最新”时不提前中止官方源，防止缓存滞后或恶意镜像冻结更新
+                saw_mirror_none = true;
+                log::info!("镜像源（{src}）报告已是最新，继续等待官方源确认");
             }
             Err(err) => {
                 log::warn!("更新源探测失败（{src}）：{err}");
                 errors.push(format!("{src}: {err}"));
             }
         }
+    }
+
+    if saw_mirror_none {
+        if let Ok(mut slot) = state.0.lock() {
+            *slot = None;
+        }
+        return Ok(None);
     }
 
     Err(errors.last().cloned().unwrap_or_else(|| "所有更新源均不可达".into()))
@@ -166,6 +191,9 @@ pub async fn download_app_update(
     };
 
     let candidates = download_candidates(&base_update.download_url);
+    if candidates.is_empty() {
+        return Err("拒绝下载非官方仓库来源的更新包".into());
+    }
     let mut last_err = String::from("下载失败");
 
     for (idx, url) in candidates.iter().enumerate() {
@@ -319,9 +347,13 @@ mod tests {
     }
 
     #[test]
-    fn non_github_download_url_stays_as_is() {
-        let orig = Url::parse("https://cdn.example.com/Lectio_0.3.6.exe").unwrap();
-        let candidates = download_candidates(&orig);
-        assert_eq!(candidates, vec![orig]);
+    fn non_github_or_http_download_url_is_rejected() {
+        let foreign = Url::parse("https://cdn.example.com/Lectio_0.3.6.exe").unwrap();
+        assert!(download_candidates(&foreign).is_empty());
+        let insecure = Url::parse(
+            "http://github.com/jusong1005/teaching-agent-public/releases/download/v0.3.6/Lectio_0.3.6_x64-setup.exe",
+        )
+        .unwrap();
+        assert!(download_candidates(&insecure).is_empty());
     }
 }

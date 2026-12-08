@@ -212,7 +212,7 @@ def export(directory: Path, kind: str = "notes", fmt: str = "docx") -> tuple[str
     title, pages = collect(directory, kind)
     if not pages:
         raise LookupError(f"这门课还没有{KINDS[kind][0]}")
-    safe = re.sub(r'[\\/:*?"<>|]+', "_", title).strip() or "课程"
+    safe = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", title).strip(" .") or "课程"
     name = f"{safe} {KINDS[kind][0]}.{fmt}"
     data: Any = (build_docx(title, pages, kind) if fmt == "docx"
                  else build_markdown(title, pages, kind).encode("utf-8"))

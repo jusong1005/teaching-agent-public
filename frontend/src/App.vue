@@ -153,6 +153,17 @@ async function confirmClose(): Promise<boolean> {
     ElMessage.warning('正在更改数据目录，完成后再关闭')
     return false
   }
+  if (live.notesDirty || live.scriptDirty) {
+    try {
+      await ElMessageBox.confirm(
+        '当前页面有未保存的讲义或讲稿修改，直接关闭会丢失这些改动。',
+        '有未保存的修改',
+        { confirmButtonText: '放弃修改并关闭', cancelButtonText: '返回保存', type: 'warning' },
+      )
+    } catch {
+      return false
+    }
+  }
   const running = live.runningJobs
   if (!running.length) return true
   const names = running.map((j) => `${j.courseId} · ${j.title}`).join('、')

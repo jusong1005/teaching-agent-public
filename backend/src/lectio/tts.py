@@ -381,7 +381,7 @@ def apply_pronunciation(text: str, table: dict[str, str]) -> str:
     for key in sorted(table, key=len, reverse=True):
         value = table[key]
         if key.isascii():
-            out = re.sub(rf"(?<![A-Za-z]){re.escape(key)}(?![A-Za-z])", value, out)
+            out = re.sub(rf"(?<![A-Za-z]){re.escape(key)}(?![A-Za-z])", lambda _m: value, out)
         else:
             out = out.replace(key, value)
     return out
@@ -1154,7 +1154,7 @@ def run_tts(
 
     report.pages.sort(key=lambda p: p.page)
     report.seconds = time.time() - t0
-    _save_manifest(manifest_path, report, old)
+    _save_manifest(manifest_path, report, old, keep_old=only_pages is not None)
     if budget_hit is not None:
         raise budget_hit
     return report
@@ -1186,11 +1186,12 @@ def _load_manifest(path: Path) -> dict[str, Any]:
         return {}
 
 
-def _save_manifest(path: Path, report: AudioReport, old: dict[str, Any]) -> None:
-    """写清单。失败的页不写进去，下次重跑会重试。"""
-    items: dict[str, Any] = {}
+def _save_manifest(path: Path, report: AudioReport, old: dict[str, Any], *, keep_old: bool = False) -> None:
+    """写清单。局部重合成时保留其余历史页条目，失败的页不写进去。"""
+    items: dict[str, Any] = {str(k): v for k, v in old.items() if isinstance(v, dict)} if keep_old else {}
     for p in report.pages:
         if p.error:
+            items.pop(str(p.page), None)
             continue
         item: dict[str, Any] = {
             "seconds": round(p.seconds, 2),

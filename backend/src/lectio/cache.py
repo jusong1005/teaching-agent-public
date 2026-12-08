@@ -120,13 +120,19 @@ class Cache:
     # ------------------------------------------------------------ 保存
 
     def save(self) -> None:
-        """原子写盘。"""
+        """原子写盘（唯一临时文件名，避免并发冲突）。"""
+        import uuid
+
         self.work_dir.mkdir(parents=True, exist_ok=True)
         self.data["saved_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
-        tmp = self.path.with_suffix(".json.tmp")
-        tmp.write_text(
-            json.dumps(self.data, ensure_ascii=False, indent=1), encoding="utf-8")
-        os.replace(tmp, self.path)
+        tmp = self.path.with_name(f"{self.path.name}.{uuid.uuid4().hex[:8]}.tmp")
+        try:
+            tmp.write_text(
+                json.dumps(self.data, ensure_ascii=False, indent=1), encoding="utf-8")
+            os.replace(tmp, self.path)
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
 
     # ------------------------------------------------------------ 页面读写
 

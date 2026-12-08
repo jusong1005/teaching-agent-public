@@ -7,16 +7,18 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "目标 Release 标签（如 v0.3.10；留空则仅构建产物不上传 Release）"
+        description: "目标 Release 标签（如 v0.3.11；留空则仅构建产物不上传 Release）"
         required: false
-        default: "v0.3.10"
+        default: "v0.3.11"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-macos:
     name: macOS (${{ matrix.arch_label }})
+    permissions:
+      contents: read
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -40,6 +42,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js 20
         uses: actions/setup-node@v4
@@ -63,16 +67,17 @@ jobs:
           workspaces: "desktop/src-tauri -> target"
           key: ${{ matrix.rust_target }}
 
-      - name: Install frontend & desktop CLI dependencies
+      - name: Install frontend & desktop CLI dependencies & build frontend
         run: |
           cd frontend
           npm install
+          npm run build
           cd ../desktop
           npm install
 
       - name: Run Python backend unit tests on macOS
         run: |
-          pip install -r backend/requirements.txt
+          pip install -r desktop/backend-requirements.lock
           python -m unittest backend/tests/test_state_and_providers.py backend/tests/test_updater_manifest.py backend/tests/test_ppt_pdf_builtin.py
 
       - name: Build bundled Python backend (PyInstaller)
@@ -84,13 +89,14 @@ jobs:
         working-directory: desktop
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           python sign.py config
+          NO_FRONTEND_CMD='{"build":{"beforeBuildCommand":""}}'
           if [ -f ".build/sign.conf.json" ]; then
-            npx tauri build --bundles app --target "${{ matrix.rust_target }}" --config src-tauri/tauri.release.conf.json --config .build/sign.conf.json
+            npx tauri build --bundles app --target "${{ matrix.rust_target }}" --config src-tauri/tauri.release.conf.json --config .build/sign.conf.json --config "${NO_FRONTEND_CMD}"
           else
-            npx tauri build --bundles app --target "${{ matrix.rust_target }}" --config src-tauri/tauri.release.conf.json
+            npx tauri build --bundles app --target "${{ matrix.rust_target }}" --config src-tauri/tauri.release.conf.json --config "${NO_FRONTEND_CMD}"
           fi
 
       - name: Build guided DMG & direct-install PKG + collect updater bundle
@@ -115,11 +121,15 @@ jobs:
   publish-macos:
     name: Upload macOS DMGs & Merge latest.json
     needs: build-macos
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Download macOS build artifacts
         uses: actions/download-artifact@v4
@@ -170,15 +180,21 @@ jobs:
           readme_notes = sign_mod.extract_readme_notes(ver, Path("README.md"))
           default_notes = readme_notes or f"Lectio {tag} 版本更新，详见 GitHub Releases 发布说明。"
           latest_path = staging / "latest.json"
+          now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
           if latest_path.is_file():
               manifest = json.loads(latest_path.read_text(encoding="utf-8"))
+              existing_ver = str(manifest.get("version") or "").lstrip("v")
+              if existing_ver and existing_ver != ver:
+                  raise SystemExit(f"latest.json 版本（{existing_ver}）与目标发布标签（{ver}）不一致，已中止合并")
+              manifest["version"] = ver
+              manifest.setdefault("pub_date", now_iso)
               if readme_notes and ("详见 GitHub Releases" in str(manifest.get("notes") or "") or not str(manifest.get("notes") or "").strip()):
                   manifest["notes"] = readme_notes
           else:
               manifest = {
                   "version": ver,
                   "notes": default_notes,
-                  "pub_date": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                  "pub_date": now_iso,
                   "platforms": {},
               }
 
@@ -186,6 +202,9 @@ jobs:
           added = 0
           for meta_file in sorted(Path("artifacts").rglob("updater-*.json")):
               meta = json.loads(meta_file.read_text(encoding="utf-8"))
+              meta_ver = str(meta.get("version") or "").lstrip("v")
+              if meta_ver and meta_ver != ver:
+                  raise SystemExit(f"{meta_file.name} 版本（{meta_ver}）与目标标签（{ver}）不一致")
               platforms[meta["platform"]] = {
                   "signature": meta["signature"],
                   "url": f"https://github.com/{repo}/releases/download/{tag}/{meta['file']}",

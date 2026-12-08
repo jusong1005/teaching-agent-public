@@ -77,9 +77,24 @@ def extract_chapter_from_zip(zip_path: Path, chapter: int, out_dir: Path) -> Pat
                 f"在 {Path(zip_path).name} 中找不到第 {chapter} 章。\n现有条目：{available}")
 
         name, info = target
+        max_chapter_bytes = 500 * 1024 * 1024
+        if info.file_size > max_chapter_bytes:
+            raise ValueError(f"章节课件「{Path(name).name}」解压后超过 500 MB 上限")
         ppt_path = out_dir / Path(name).name
         if not ppt_path.exists():
-            ppt_path.write_bytes(z.read(info))
+            written = 0
+            tmp = ppt_path.with_suffix(ppt_path.suffix + ".tmp")
+            try:
+                with z.open(info) as src, tmp.open("wb") as dst:
+                    while chunk := src.read(1024 * 1024):
+                        written += len(chunk)
+                        if written > max_chapter_bytes:
+                            raise ValueError(f"章节课件「{Path(name).name}」解压体积超过 500 MB 上限")
+                        dst.write(chunk)
+                tmp.replace(ppt_path)
+            except Exception:
+                tmp.unlink(missing_ok=True)
+                raise
 
     return ppt_path
 

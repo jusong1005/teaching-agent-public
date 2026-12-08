@@ -35,6 +35,11 @@ export interface CourseGroup {
 export const UNASSIGNED = '__unassigned'
 const CURRENT_GROUP_KEY = 'ta.currentGroup'
 
+let jobsInFlight: Promise<void> | null = null
+let finishTimer: number | null = null
+let pageReq = 0
+let histReq = 0
+
 function readStored(key: string): string {
   try {
     return localStorage.getItem(key) ?? ''
@@ -379,28 +384,40 @@ export const useLiveStore = defineStore('live', {
       }
     },
 
-    /** 拉任务列表。谁拉到「有任务刚收尾」都会刷新产物（见 `afterJobsFinished`），不管是哪个轮询先看到的 */
+    /** 拉任务列表。单飞去重 + 渲染收尾防抖，避免批量渲染每完一份触发全量刷新风暴 */
     async loadJobs() {
       if (this.status !== 'online') return
-      try {
-        const wasRunning = new Set(this.jobs.filter((job) => job.status === 'running').map((job) => job.id))
-        const prevDone = new Set(this.jobs.filter((job) => job.status !== 'running').map((job) => job.id))
-        const wasPending = this.pendingRenders
-        const wasPendingCourses = new Set(this.pendingRenderCourses)
-        const data = await api.jobs()
-        this.jobs = data.jobs
-        this.pendingRenders = data.pendingRenders ?? 0
-        this.pendingRenderCourses = data.pendingRenderCourses ?? []
-        const finishedRunning = this.jobs.some((job) => wasRunning.has(job.id) && job.status !== 'running')
-        // 极快渲染（如 PDF / 少页 PPT）可能在两次轮询之间起跑并结束，wasRunning 没抓到也要触发刷新
-        const renderDropped =
-          (wasPending > 0 && this.pendingRenders < wasPending) ||
-          [...wasPendingCourses].some((cid) => !this.pendingRenderCourses.includes(cid)) ||
-          (wasPending > 0 && this.jobs.some((job) => job.kind === 'render' && job.status !== 'running' && !prevDone.has(job.id)))
-        if (finishedRunning || renderDropped) void this.afterJobsFinished()
-      } catch {
-        /* 任务列表拿不到不影响看产物 */
-      }
+      if (jobsInFlight) return jobsInFlight
+      jobsInFlight = (async () => {
+        try {
+          const wasRunning = new Set(this.jobs.filter((job) => job.status === 'running').map((job) => job.id))
+          const prevDone = new Set(this.jobs.filter((job) => job.status !== 'running').map((job) => job.id))
+          const wasPending = this.pendingRenders
+          const wasPendingCourses = new Set(this.pendingRenderCourses)
+          const data = await api.jobs()
+          this.jobs = data.jobs
+          this.pendingRenders = data.pendingRenders ?? 0
+          this.pendingRenderCourses = data.pendingRenderCourses ?? []
+          const finishedRunning = this.jobs.some((job) => wasRunning.has(job.id) && job.status !== 'running')
+          // 极快渲染（如 PDF / 少页 PPT）可能在两次轮询之间起跑并结束，wasRunning 没抓到也要触发刷新
+          const renderDropped =
+            (wasPending > 0 && this.pendingRenders < wasPending) ||
+            [...wasPendingCourses].some((cid) => !this.pendingRenderCourses.includes(cid)) ||
+            (wasPending > 0 && this.jobs.some((job) => job.kind === 'render' && job.status !== 'running' && !prevDone.has(job.id)))
+          if (finishedRunning || renderDropped) {
+            if (finishTimer) window.clearTimeout(finishTimer)
+            finishTimer = window.setTimeout(() => {
+              finishTimer = null
+              void this.afterJobsFinished()
+            }, 500)
+          }
+        } catch {
+          /* 任务列表拿不到不影响看产物 */
+        } finally {
+          jobsInFlight = null
+        }
+      })()
+      return jobsInFlight
     },
 
     /** 发起真实任务。返回 job；跑起来之后由界面轮询 loadJobs 看进度。 */
@@ -496,8 +513,14 @@ export const useLiveStore = defineStore('live', {
     },
 
     async selectCourse(id: string) {
+      pageReq += 1
+      histReq += 1
       this.currentId = id
-      localStorage.setItem(CURRENT_COURSE_KEY, id)
+      try {
+        localStorage.setItem(CURRENT_COURSE_KEY, id)
+      } catch {
+        /* ignore */
+      }
       // 从别处（标题栏、搜索、任务页）换到另一门课程里的章：当前课程跟着换
       const group = this.groupOf(id)
       if (group && group.id !== this.currentGroup?.id) {
@@ -511,6 +534,14 @@ export const useLiveStore = defineStore('live', {
       this.detail = null
       this.detailLoading = true
       this.page = null
+      this.notesDraft = ''
+      this.notesDirty = false
+      this.scriptDraft = ''
+      this.scriptDirty = false
+      this.history = null
+      this.scriptHistory = null
+      this.lastSaved = null
+      this.scriptSaved = null
       this.speechRate = null
       try {
         const detail = await api.course(id)
@@ -570,38 +601,42 @@ export const useLiveStore = defineStore('live', {
 
     /** 按页码取真实的一页：讲义、讲稿、幻灯片图、音频、字幕都在里面 */
     async selectPage(index: number) {
-      if (!this.currentId) return
+      const courseId = this.currentId
+      if (!courseId) return
+      const req = ++pageReq
       this.pageLoading = true
       try {
-        this.page = await api.page(this.currentId, index)
-        this.notesDraft = this.page.noteFile || this.page.note || ''
+        const loaded = await api.page(courseId, index)
+        if (req !== pageReq || this.currentId !== courseId) return
+        this.page = loaded
+        this.notesDraft = loaded.noteFile || loaded.note || ''
         this.notesDirty = false
         this.lastSaved = null
-        this.scriptDraft = this.page.speechFile || this.page.script || ''
+        this.scriptDraft = loaded.speechFile || loaded.script || ''
         this.scriptDirty = false
         this.scriptSaved = null
         void this.loadHistory(index)
       } catch (error) {
+        if (req !== pageReq || this.currentId !== courseId) return
         this.error = error instanceof ApiError ? error.message : String(error)
         this.page = null
       } finally {
-        this.pageLoading = false
+        if (req === pageReq) this.pageLoading = false
       }
     },
 
     async loadHistory(index?: number) {
+      const courseId = this.currentId
       const target = index ?? this.page?.index
-      if (!this.currentId || !target) return
-      try {
-        this.history = await api.notesHistory(this.currentId, target)
-      } catch {
-        this.history = null
-      }
-      try {
-        this.scriptHistory = await api.scriptHistory(this.currentId, target)
-      } catch {
-        this.scriptHistory = null
-      }
+      if (!courseId || !target) return
+      const req = ++histReq
+      const [notesHist, scriptHist] = await Promise.all([
+        api.notesHistory(courseId, target).catch(() => null),
+        api.scriptHistory(courseId, target).catch(() => null),
+      ])
+      if (req !== histReq || this.currentId !== courseId || (this.page && this.page.index !== target)) return
+      this.history = notesHist
+      this.scriptHistory = scriptHist
     },
 
     /**
@@ -609,22 +644,35 @@ export const useLiveStore = defineStore('live', {
      * 字数 / 时长 / 是否超预算 / 下游哪些环节过期。保存后不重读整页，避免抽屉闪一下。
      */
     async saveNotes(syncScript = false): Promise<NotesWriteResult | null> {
+      const courseId = this.currentId
       const page = this.page
-      if (!this.currentId || !page) return null
+      if (!courseId || !page) return null
+      const snap = this.notesDraft
       this.saving = true
       try {
-        const result = await api.saveNotes(this.currentId, page.index, { text: this.notesDraft, syncScript })
-        this.notesDirty = false
+        const result = await api.saveNotes(courseId, page.index, { text: snap, syncScript })
+        const samePage = this.currentId === courseId && this.page?.index === page.index
+        if (!samePage) {
+          void Promise.all([this.loadCourses(), this.reloadDetail()])
+          return result
+        }
+        const editedDuringSave = this.notesDraft !== snap
+        if (!editedDuringSave) this.notesDirty = false
         if (result.scriptSync?.synced) {
-          // 讲稿被重写了：重读这一页，讲稿页签、字数、时长一起更新
+          const curNotes = this.notesDraft
+          // 讲稿被重写了：重读这一页，讲稿页签、字数、时长一起更新，同时保留在途期间的讲义输入
           await this.selectPage(page.index)
+          if (editedDuringSave && this.currentId === courseId && this.page?.index === page.index) {
+            this.notesDraft = curNotes
+            this.notesDirty = true
+          }
           this.lastSaved = result
           void Promise.all([this.loadCourses(), this.reloadDetail()])
           return result
         }
         this.lastSaved = result
         if (this.page) {
-          this.page.noteFile = this.notesDraft
+          this.page.noteFile = snap
           // 仅保存讲义（未同步讲稿）时只更新讲义字数 notesChars，不能把讲义字数覆盖到讲稿字数 chars / speechChars 上
           this.page.notesChars = result.chars
         }
@@ -642,23 +690,39 @@ export const useLiveStore = defineStore('live', {
 
     /** 保存讲稿（或从历史版本还原）。后端会同步时长表、报告与缓存，这里重读这一页。 */
     async saveScript(restore?: string): Promise<ScriptWriteResult | null> {
+      const courseId = this.currentId
       const page = this.page
-      if (!this.currentId || !page) return null
+      if (!courseId || !page) return null
+      const snap = this.scriptDraft
       this.saving = true
       try {
-        const payload = restore ? { restore } : { text: this.scriptDraft }
-        const result = await api.saveScript(this.currentId, page.index, payload)
+        const payload = restore ? { restore } : { text: snap }
+        const result = await api.saveScript(courseId, page.index, payload)
+        const samePage = this.currentId === courseId && this.page?.index === page.index
+        if (!samePage) {
+          void Promise.all([this.loadCourses(), this.reloadDetail()])
+          return result
+        }
+        const editedDuringSave = !restore && this.scriptDraft !== snap
         if (!result.unchanged) {
           const notes = this.notesDraft
           const notesDirty = this.notesDirty
+          const curScript = this.scriptDraft
           await this.selectPage(page.index)
-          if (notesDirty) {
-            this.notesDraft = notes
-            this.notesDirty = true
+          if (this.currentId === courseId && this.page?.index === page.index) {
+            if (notesDirty) {
+              this.notesDraft = notes
+              this.notesDirty = true
+            }
+            if (editedDuringSave) {
+              this.scriptDraft = curScript
+              this.scriptDirty = true
+            }
           }
           void Promise.all([this.loadCourses(), this.reloadDetail()])
+        } else if (!editedDuringSave) {
+          this.scriptDirty = false
         }
-        this.scriptDirty = false
         this.scriptSaved = result
         return result
       } catch (error) {
@@ -688,14 +752,23 @@ export const useLiveStore = defineStore('live', {
 
     /** 从历史版本还原（会把当前版本先备份，所以还原本身也可撤销） */
     async restoreNotes(name: string) {
-      if (!this.currentId || !this.page) return null
+      const courseId = this.currentId
+      if (!courseId || !this.page) return null
       const index = this.page.index
       this.saving = true
       try {
-        const result = await api.saveNotes(this.currentId, index, { restore: name })
+        const result = await api.saveNotes(courseId, index, { restore: name })
         this.saving = false
-        await this.selectPage(index)
-        this.lastSaved = result
+        if (this.currentId === courseId && this.page?.index === index) {
+          const script = this.scriptDraft
+          const scriptDirty = this.scriptDirty
+          await this.selectPage(index)
+          if (scriptDirty && this.currentId === courseId && this.page?.index === index) {
+            this.scriptDraft = script
+            this.scriptDirty = true
+          }
+          this.lastSaved = result
+        }
         void Promise.all([this.loadCourses(), this.reloadDetail()])
         return result
       } catch (error) {

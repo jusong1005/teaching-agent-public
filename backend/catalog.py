@@ -56,9 +56,14 @@ def chapter_number(chapter_id: str) -> int | None:
     return int(lead.group(1)) if lead else None
 
 
-def chapter_sort_key(chapter_id: str) -> tuple[int, int, str]:
+def chapter_sort_key(chapter_id: str) -> tuple[int, tuple[int, ...], str]:
     number = chapter_number(chapter_id)
-    return (0, number, chapter_id) if number is not None else (1, 0, chapter_id)
+    if number is None:
+        return (1, (), chapter_id)
+    # 识别 1.2 / 1.10 这类多段节号，避免 1.10 排在 1.2 前面
+    lead_multi = re.match(r"\s*([0-9]+(?:\.[0-9]+)+)(?![0-9])", chapter_id)
+    parts = tuple(int(p) for p in lead_multi.group(1).split(".")) if lead_multi else (number,)
+    return (0, parts, chapter_id)
 
 
 def _load() -> dict[str, Any]:

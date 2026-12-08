@@ -17,6 +17,7 @@ import urllib.request
 from typing import Any, Callable
 
 from .tts import SynthFn
+from . import net
 from .tts_sentence import (  # noqa: F401  老测试和调用方从这里取
     KEEP_MARGIN,
     LEAD_IN,
@@ -71,13 +72,10 @@ def _post(api_key: str, url: str, text: str, voice: str, timeout: float) -> byte
     req = urllib.request.Request(url, data=body, method="POST", headers={
         "Authorization": f"Bearer {api_key}", "Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.read()
+        with net.safe_urlopen(req, timeout=timeout) as resp:
+            return net.read_limited(resp, net.DEFAULT_MAX_AUDIO_BYTES, "DeepSeek 语音合成响应")
     except urllib.error.HTTPError as e:
-        try:
-            detail = e.read()[:300].decode("utf-8", "ignore")
-        except Exception:
-            detail = ""
+        detail = net.redact_secrets(net.read_error_body(e)[:300].decode("utf-8", "ignore"))
         raise TtsHttpError(e.code, f"DeepSeek 语音合成 HTTP {e.code}：{detail}".strip()) from None
 
 

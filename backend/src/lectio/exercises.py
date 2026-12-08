@@ -241,7 +241,76 @@ def check_explanation_clean(
     return None
 
 
+_SAFE_AST_NODES = (
+    ast.Module, ast.Assign, ast.AugAssign, ast.Expr, ast.If, ast.For, ast.While,
+    ast.Break, ast.Continue, ast.Pass, ast.FunctionDef, ast.Return, ast.arguments, ast.arg,
+    ast.Constant, ast.Name, ast.Load, ast.Store,
+    ast.BinOp, ast.UnaryOp, ast.BoolOp, ast.Compare, ast.IfExp,
+    ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Mod, ast.Pow,
+    ast.BitAnd, ast.BitOr, ast.BitXor, ast.LShift, ast.RShift,
+    ast.UAdd, ast.USub, ast.Not, ast.Invert, ast.And, ast.Or,
+    ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.In, ast.NotIn, ast.Is, ast.IsNot,
+    ast.List, ast.Tuple, ast.Set, ast.Dict, ast.Subscript, ast.Slice,
+    ast.Call, ast.keyword, ast.Attribute, ast.JoinedStr, ast.FormattedValue,
+    ast.ListComp, ast.SetComp, ast.DictComp, ast.comprehension,
+)
+_SAFE_BUILTIN_NAMES = frozenset({
+    "print", "abs", "all", "any", "bin", "bool", "chr", "dict", "divmod",
+    "enumerate", "float", "frozenset", "hex", "int", "len", "list",
+    "max", "min", "oct", "ord", "pow", "range", "reversed", "round",
+    "set", "sorted", "str", "sum", "tuple", "zip",
+})
+_SAFE_STR_METHODS = frozenset({
+    "lower", "upper", "title", "capitalize", "swapcase", "strip", "lstrip", "rstrip",
+    "split", "rsplit", "splitlines", "join", "replace", "find", "rfind", "index",
+    "rindex", "count", "startswith", "endswith", "isdigit", "isalpha", "isalnum",
+    "isspace", "islower", "isupper", "zfill", "center", "ljust", "rjust",
+})
+_SAFE_LIST_METHODS = frozenset({
+    "append", "extend", "insert", "pop", "remove", "reverse", "sort", "clear", "copy", "count", "index",
+})
+_SAFE_DICT_METHODS = frozenset({
+    "get", "keys", "values", "items", "pop", "update", "setdefault", "clear", "copy",
+})
+_SAFE_SET_METHODS = frozenset({
+    "add", "remove", "discard", "pop", "clear", "copy", "union", "intersection",
+    "difference", "symmetric_difference", "issubset", "issuperset",
+})
+_SAFE_TUPLE_METHODS = frozenset({"count", "index"})
+_ALL_SAFE_METHODS = (
+    _SAFE_STR_METHODS | _SAFE_LIST_METHODS | _SAFE_DICT_METHODS | _SAFE_SET_METHODS | _SAFE_TUPLE_METHODS
+)
+
+_MAX_AST_NODES = 250
+_MAX_EVAL_STEPS = 2000
+_MAX_EVAL_DEPTH = 16
+_MAX_EVAL_CONTAINER = 2048
+_MAX_EVAL_OUTPUT = 1024
+_MAX_EVAL_INT_BITS = 4096
+
+
+class _EvalAbort(Exception):
+    pass
+
+
+class _EvalBreak(Exception):
+    pass
+
+
+class _EvalContinue(Exception):
+    pass
+
+
+class _EvalReturn(Exception):
+    def __init__(self, value: Any) -> None:
+        super().__init__()
+        self.value = value
+
+
 def _is_safe_pure_python(code: str) -> tuple[bool, bool]:
+    """严格 AST 节点与符号白名单校验：禁止导入、双下划线属性、危险内建与动态调用。"""
+    if not code or len(code) > 4000:
+        return False, False
     try:
         tree = ast.parse(code)
     except SyntaxError:
@@ -249,17 +318,33 @@ def _is_safe_pure_python(code: str) -> tuple[bool, bool]:
     if not tree.body:
         return False, False
     has_print = False
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.Import, ast.ImportFrom)):
+    nodes = list(ast.walk(tree))
+    if len(nodes) > _MAX_AST_NODES:
+        return False, False
+    for node in nodes:
+        if not isinstance(node, _SAFE_AST_NODES):
             return False, False
+        if isinstance(node, ast.Name) and node.id.startswith("__"):
+            return False, False
+        if isinstance(node, ast.Name) and node.id in _FORBIDDEN_EVAL_CALLS:
+            return False, False
+        if isinstance(node, ast.Attribute):
+            if node.attr.startswith("_") or node.attr not in _ALL_SAFE_METHODS:
+                return False, False
+        if isinstance(node, ast.FunctionDef):
+            if node.decorator_list or node.name.startswith("_"):
+                return False, False
         if isinstance(node, ast.Call):
             fn = node.func
             if isinstance(fn, ast.Name):
-                if fn.id in _FORBIDDEN_EVAL_CALLS:
+                if fn.id in _FORBIDDEN_EVAL_CALLS or fn.id.startswith("__"):
                     return False, False
                 if fn.id == "print":
                     has_print = True
-            elif isinstance(fn, ast.Attribute) and fn.attr.startswith("__"):
+            elif isinstance(fn, ast.Attribute):
+                if fn.attr.startswith("_") or fn.attr not in _ALL_SAFE_METHODS:
+                    return False, False
+            else:
                 return False, False
     return True, has_print
 
@@ -279,7 +364,7 @@ def _extract_verifiable_python(stem: str) -> str | None:
 
     lines = [line.rstrip() for line in stem.splitlines()]
     if len(lines) >= 2:
-        for start in range(1, len(lines)):
+        for start in range(1, min(len(lines), 40)):
             tail = "\n".join(lines[start:]).strip()
             if tail:
                 safe, has_print = _is_safe_pure_python(tail)
@@ -305,30 +390,482 @@ def _extract_verifiable_python(stem: str) -> str | None:
     return None
 
 
+class _SafeAstEvaluator:
+    """纯内存受限 Python 教学代码求值器：不派生子进程、不访问操作系统、强制步数与体积上限。"""
+
+    def __init__(self) -> None:
+        self.steps = 0
+        self.depth = 0
+        self.output: list[str] = []
+        self.output_len = 0
+        self.functions: dict[str, ast.FunctionDef] = {}
+
+    def _tick(self) -> None:
+        self.steps += 1
+        if self.steps > _MAX_EVAL_STEPS:
+            raise _EvalAbort("steps")
+
+    def _check_val(self, val: Any) -> Any:
+        if isinstance(val, int) and not isinstance(val, bool):
+            if val.bit_length() > _MAX_EVAL_INT_BITS:
+                raise _EvalAbort("int_overflow")
+        elif isinstance(val, (str, bytes)):
+            if len(val) > _MAX_EVAL_CONTAINER:
+                raise _EvalAbort("str_too_long")
+        elif isinstance(val, (list, tuple, set, frozenset, dict)):
+            if len(val) > _MAX_EVAL_CONTAINER:
+                raise _EvalAbort("container_too_large")
+        return val
+
+    def _safe_range(self, *args: Any) -> range:
+        if not 1 <= len(args) <= 3 or not all(isinstance(a, int) and not isinstance(a, bool) for a in args):
+            raise _EvalAbort("bad_range")
+        r = range(*args)
+        if len(r) > _MAX_EVAL_CONTAINER:
+            raise _EvalAbort("range_too_large")
+        return r
+
+    def _safe_pow(self, a: Any, b: Any, mod: Any = None) -> Any:
+        if isinstance(b, (int, float)) and abs(b) > 512:
+            raise _EvalAbort("pow_exp")
+        if isinstance(a, int) and isinstance(b, int) and b >= 0 and mod is None:
+            if a.bit_length() * b > _MAX_EVAL_INT_BITS:
+                raise _EvalAbort("pow_bits")
+        res = pow(a, b) if mod is None else pow(a, b, mod)
+        return self._check_val(res)
+
+    def _safe_print(self, *args: Any, sep: str = " ", end: str = "\n") -> None:
+        if not isinstance(sep, str) or not isinstance(end, str):
+            raise _EvalAbort("bad_print")
+        piece = sep.join(str(a) for a in args) + end
+        self.output_len += len(piece)
+        if self.output_len > _MAX_EVAL_OUTPUT:
+            raise _EvalAbort("output_limit")
+        self.output.append(piece)
+
+    def _call_builtin(self, name: str, args: list[Any], kwargs: dict[str, Any]) -> Any:
+        if name == "print":
+            if set(kwargs) - {"sep", "end"}:
+                raise _EvalAbort("print_kw")
+            self._safe_print(*args, **kwargs)
+            return None
+        if name == "range":
+            if kwargs:
+                raise _EvalAbort("range_kw")
+            return self._safe_range(*args)
+        if name == "pow":
+            if kwargs:
+                raise _EvalAbort("pow_kw")
+            return self._safe_pow(*args)
+        if name == "sorted":
+            if set(kwargs) - {"reverse"}:
+                raise _EvalAbort("sorted_kw")
+            if len(args) != 1:
+                raise _EvalAbort("sorted_args")
+            return self._check_val(sorted(args[0], reverse=bool(kwargs.get("reverse", False))))
+        if kwargs:
+            raise _EvalAbort("builtin_kw")
+        builtin_map: dict[str, Any] = {
+            "abs": abs, "all": all, "any": any, "bin": bin, "bool": bool, "chr": chr,
+            "dict": dict, "divmod": divmod, "enumerate": lambda it, start=0: list(enumerate(it, start)),
+            "float": float, "frozenset": frozenset, "hex": hex, "int": int, "len": len,
+            "list": list, "max": max, "min": min, "oct": oct, "ord": ord,
+            "reversed": lambda it: list(reversed(it)), "round": round, "set": set,
+            "str": str, "sum": sum, "tuple": tuple, "zip": lambda *its: list(zip(*its)),
+        }
+        fn = builtin_map.get(name)
+        if fn is None:
+            raise _EvalAbort(f"disallowed_builtin:{name}")
+        return self._check_val(fn(*args))
+
+    def _call_method(self, receiver: Any, method: str, args: list[Any], kwargs: dict[str, Any]) -> Any:
+        if isinstance(receiver, str) and method in _SAFE_STR_METHODS:
+            if kwargs:
+                raise _EvalAbort("str_kw")
+            if method == "join" and args:
+                items = list(args[0])
+                if len(items) > _MAX_EVAL_CONTAINER:
+                    raise _EvalAbort("join_limit")
+                args = [items]
+            return self._check_val(getattr(str, method)(receiver, *args))
+        if isinstance(receiver, list) and method in _SAFE_LIST_METHODS:
+            if method == "sort":
+                if set(kwargs) - {"reverse"} or args:
+                    raise _EvalAbort("sort_kw")
+                receiver.sort(reverse=bool(kwargs.get("reverse", False)))
+                return None
+            if kwargs:
+                raise _EvalAbort("list_kw")
+            res = getattr(list, method)(receiver, *args)
+            self._check_val(receiver)
+            return self._check_val(res)
+        if isinstance(receiver, dict) and method in _SAFE_DICT_METHODS:
+            if kwargs:
+                raise _EvalAbort("dict_kw")
+            res = getattr(dict, method)(receiver, *args)
+            self._check_val(receiver)
+            return self._check_val(res)
+        if isinstance(receiver, set) and method in _SAFE_SET_METHODS:
+            if kwargs:
+                raise _EvalAbort("set_kw")
+            res = getattr(set, method)(receiver, *args)
+            self._check_val(receiver)
+            return self._check_val(res)
+        if isinstance(receiver, tuple) and method in _SAFE_TUPLE_METHODS:
+            if kwargs:
+                raise _EvalAbort("tuple_kw")
+            return self._check_val(getattr(tuple, method)(receiver, *args))
+        raise _EvalAbort(f"disallowed_method:{type(receiver).__name__}.{method}")
+
+    def _assign_target(self, target: ast.AST, value: Any, env: dict[str, Any]) -> None:
+        if isinstance(target, ast.Name):
+            if target.id.startswith("__") or target.id in _FORBIDDEN_EVAL_CALLS:
+                raise _EvalAbort("bad_target")
+            env[target.id] = self._check_val(value)
+            return
+        if isinstance(target, (ast.Tuple, ast.List)):
+            seq = list(value)
+            if len(seq) != len(target.elts):
+                raise _EvalAbort("unpack_mismatch")
+            for sub_t, sub_v in zip(target.elts, seq):
+                self._assign_target(sub_t, sub_v, env)
+            return
+        if isinstance(target, ast.Subscript):
+            container = self.eval_expr(target.value, env)
+            key = self.eval_slice(target.slice, env)
+            if isinstance(container, (list, dict)):
+                container[key] = self._check_val(value)
+                self._check_val(container)
+                return
+        raise _EvalAbort("unsupported_target")
+
+    def _apply_binop(self, op: ast.operator, left: Any, right: Any) -> Any:
+        if isinstance(op, ast.Add):
+            if isinstance(left, (str, list, tuple)) and isinstance(right, (str, list, tuple)):
+                if len(left) + len(right) > _MAX_EVAL_CONTAINER:
+                    raise _EvalAbort("concat_limit")
+            return self._check_val(left + right)
+        if isinstance(op, ast.Sub):
+            return self._check_val(left - right)
+        if isinstance(op, ast.Mult):
+            if isinstance(left, (str, list, tuple)) and isinstance(right, int):
+                if len(left) * max(0, right) > _MAX_EVAL_CONTAINER:
+                    raise _EvalAbort("repeat_limit")
+            elif isinstance(right, (str, list, tuple)) and isinstance(left, int):
+                if len(right) * max(0, left) > _MAX_EVAL_CONTAINER:
+                    raise _EvalAbort("repeat_limit")
+            return self._check_val(left * right)
+        if isinstance(op, ast.Div):
+            return self._check_val(left / right)
+        if isinstance(op, ast.FloorDiv):
+            return self._check_val(left // right)
+        if isinstance(op, ast.Mod):
+            if isinstance(left, str):
+                raise _EvalAbort("str_mod_disallowed")
+            return self._check_val(left % right)
+        if isinstance(op, ast.Pow):
+            return self._safe_pow(left, right)
+        if isinstance(op, ast.BitAnd):
+            return self._check_val(left & right)
+        if isinstance(op, ast.BitOr):
+            return self._check_val(left | right)
+        if isinstance(op, ast.BitXor):
+            return self._check_val(left ^ right)
+        if isinstance(op, ast.LShift):
+            if isinstance(right, int) and (right < 0 or right > 512):
+                raise _EvalAbort("lshift_limit")
+            return self._check_val(left << right)
+        if isinstance(op, ast.RShift):
+            return self._check_val(left >> right)
+        raise _EvalAbort("unsupported_binop")
+
+    def eval_slice(self, node: ast.AST, env: dict[str, Any]) -> Any:
+        if isinstance(node, ast.Slice):
+            lower = None if node.lower is None else self.eval_expr(node.lower, env)
+            upper = None if node.upper is None else self.eval_expr(node.upper, env)
+            step = None if node.step is None else self.eval_expr(node.step, env)
+            return slice(lower, upper, step)
+        return self.eval_expr(node, env)
+
+    def _iter_comp(self, gens: list[ast.comprehension], idx: int, env: dict[str, Any]):
+        if idx >= len(gens):
+            yield env
+            return
+        gen = gens[idx]
+        if gen.is_async:
+            raise _EvalAbort("async_comp")
+        iterable = self.eval_expr(gen.iter, env)
+        count = 0
+        for item in iterable:
+            self._tick()
+            count += 1
+            if count > _MAX_EVAL_CONTAINER:
+                raise _EvalAbort("comp_limit")
+            child = dict(env)
+            self._assign_target(gen.target, item, child)
+            if all(bool(self.eval_expr(cond, child)) for cond in gen.ifs):
+                yield from self._iter_comp(gens, idx + 1, child)
+
+    def eval_expr(self, node: ast.AST, env: dict[str, Any]) -> Any:
+        self._tick()
+        if isinstance(node, ast.Constant):
+            if isinstance(node.value, (int, float, str, bool, type(None))):
+                return self._check_val(node.value)
+            raise _EvalAbort("const_type")
+        if isinstance(node, ast.Name):
+            if node.id in env:
+                return env[node.id]
+            raise _EvalAbort(f"undef:{node.id}")
+        if isinstance(node, ast.List):
+            return self._check_val([self.eval_expr(e, env) for e in node.elts])
+        if isinstance(node, ast.Tuple):
+            return self._check_val(tuple(self.eval_expr(e, env) for e in node.elts))
+        if isinstance(node, ast.Set):
+            return self._check_val({self.eval_expr(e, env) for e in node.elts})
+        if isinstance(node, ast.Dict):
+            if any(k is None for k in node.keys):
+                raise _EvalAbort("dict_unpack")
+            return self._check_val({self.eval_expr(k, env): self.eval_expr(v, env) for k, v in zip(node.keys, node.values)})
+        if isinstance(node, ast.UnaryOp):
+            operand = self.eval_expr(node.operand, env)
+            if isinstance(node.op, ast.UAdd):
+                return self._check_val(+operand)
+            if isinstance(node.op, ast.USub):
+                return self._check_val(-operand)
+            if isinstance(node.op, ast.Not):
+                return not operand
+            if isinstance(node.op, ast.Invert):
+                return self._check_val(~operand)
+            raise _EvalAbort("unary")
+        if isinstance(node, ast.BinOp):
+            left = self.eval_expr(node.left, env)
+            right = self.eval_expr(node.right, env)
+            return self._apply_binop(node.op, left, right)
+        if isinstance(node, ast.BoolOp):
+            if isinstance(node.op, ast.And):
+                val: Any = True
+                for v in node.values:
+                    val = self.eval_expr(v, env)
+                    if not val:
+                        return val
+                return val
+            if isinstance(node.op, ast.Or):
+                val = False
+                for v in node.values:
+                    val = self.eval_expr(v, env)
+                    if val:
+                        return val
+                return val
+            raise _EvalAbort("boolop")
+        if isinstance(node, ast.Compare):
+            left = self.eval_expr(node.left, env)
+            for op, comp in zip(node.ops, node.comparators):
+                right = self.eval_expr(comp, env)
+                if isinstance(op, ast.Eq):
+                    ok = left == right
+                elif isinstance(op, ast.NotEq):
+                    ok = left != right
+                elif isinstance(op, ast.Lt):
+                    ok = left < right
+                elif isinstance(op, ast.LtE):
+                    ok = left <= right
+                elif isinstance(op, ast.Gt):
+                    ok = left > right
+                elif isinstance(op, ast.GtE):
+                    ok = left >= right
+                elif isinstance(op, ast.In):
+                    ok = left in right
+                elif isinstance(op, ast.NotIn):
+                    ok = left not in right
+                elif isinstance(op, ast.Is):
+                    ok = left is right
+                elif isinstance(op, ast.IsNot):
+                    ok = left is not right
+                else:
+                    raise _EvalAbort("cmp")
+                if not ok:
+                    return False
+                left = right
+            return True
+        if isinstance(node, ast.IfExp):
+            return self.eval_expr(node.body if self.eval_expr(node.test, env) else node.orelse, env)
+        if isinstance(node, ast.Subscript):
+            container = self.eval_expr(node.value, env)
+            if not isinstance(container, (str, list, tuple, dict, range)):
+                raise _EvalAbort("subscript_type")
+            key = self.eval_slice(node.slice, env)
+            return self._check_val(container[key])
+        if isinstance(node, ast.JoinedStr):
+            parts = [str(self.eval_expr(v, env)) for v in node.values]
+            return self._check_val("".join(parts))
+        if isinstance(node, ast.FormattedValue):
+            val = self.eval_expr(node.value, env)
+            if not isinstance(val, (int, float, str, bool, type(None), list, tuple, dict, set)):
+                raise _EvalAbort("fmt_type")
+            if node.conversion == 114:
+                val = repr(val)
+            elif node.conversion == 115:
+                val = str(val)
+            elif node.conversion == 97:
+                val = ascii(val)
+            if node.format_spec is not None:
+                spec = str(self.eval_expr(node.format_spec, env))
+                if len(spec) > 24 or not re.fullmatch(r"[<>^=+-]?[0-9,#_.]*[bcdeEfFgGnosxX%]?", spec):
+                    raise _EvalAbort("fmt_spec")
+                return self._check_val(format(val, spec))
+            return self._check_val(str(val))
+        if isinstance(node, ast.ListComp):
+            return self._check_val([self.eval_expr(node.elt, sub) for sub in self._iter_comp(node.generators, 0, env)])
+        if isinstance(node, ast.SetComp):
+            return self._check_val({self.eval_expr(node.elt, sub) for sub in self._iter_comp(node.generators, 0, env)})
+        if isinstance(node, ast.DictComp):
+            return self._check_val({
+                self.eval_expr(node.key, sub): self.eval_expr(node.value, sub)
+                for sub in self._iter_comp(node.generators, 0, env)
+            })
+        if isinstance(node, ast.Call):
+            args = [self.eval_expr(a, env) for a in node.args]
+            kwargs: dict[str, Any] = {}
+            for kw in node.keywords:
+                if kw.arg is None:
+                    raise _EvalAbort("kw_unpack")
+                kwargs[kw.arg] = self.eval_expr(kw.value, env)
+            fn = node.func
+            if isinstance(fn, ast.Name):
+                if fn.id in self.functions:
+                    return self._call_user_fn(self.functions[fn.id], args, kwargs, env)
+                if fn.id in _SAFE_BUILTIN_NAMES:
+                    return self._call_builtin(fn.id, args, kwargs)
+                raise _EvalAbort(f"unknown_fn:{fn.id}")
+            if isinstance(fn, ast.Attribute):
+                receiver = self.eval_expr(fn.value, env)
+                return self._call_method(receiver, fn.attr, args, kwargs)
+            raise _EvalAbort("dynamic_call")
+        raise _EvalAbort(f"unsupported_expr:{type(node).__name__}")
+
+    def _call_user_fn(self, fn_def: ast.FunctionDef, args: list[Any], kwargs: dict[str, Any], parent_env: dict[str, Any]) -> Any:
+        self.depth += 1
+        if self.depth > _MAX_EVAL_DEPTH:
+            raise _EvalAbort("recursion_depth")
+        try:
+            a = fn_def.args
+            if a.posonlyargs or a.kwonlyargs or a.vararg or a.kwarg:
+                raise _EvalAbort("complex_sig")
+            param_names = [p.arg for p in a.args]
+            defaults = [self.eval_expr(d, parent_env) for d in a.defaults]
+            local_env: dict[str, Any] = {}
+            offset = len(param_names) - len(defaults)
+            for idx, val in enumerate(defaults):
+                local_env[param_names[offset + idx]] = val
+            if len(args) > len(param_names):
+                raise _EvalAbort("too_many_args")
+            for idx, val in enumerate(args):
+                local_env[param_names[idx]] = val
+            for k, v in kwargs.items():
+                if k not in param_names:
+                    raise _EvalAbort("bad_kwarg")
+                local_env[k] = v
+            if any(p not in local_env for p in param_names):
+                raise _EvalAbort("missing_arg")
+            try:
+                self.exec_body(fn_def.body, local_env)
+            except _EvalReturn as ret:
+                return ret.value
+            return None
+        finally:
+            self.depth -= 1
+
+    def exec_stmt(self, stmt: ast.AST, env: dict[str, Any]) -> None:
+        self._tick()
+        if isinstance(stmt, ast.Pass):
+            return
+        if isinstance(stmt, ast.Expr):
+            self.eval_expr(stmt.value, env)
+            return
+        if isinstance(stmt, ast.Assign):
+            val = self.eval_expr(stmt.value, env)
+            for tgt in stmt.targets:
+                self._assign_target(tgt, val, env)
+            return
+        if isinstance(stmt, ast.AugAssign):
+            if isinstance(stmt.target, ast.Name):
+                cur = self.eval_expr(ast.Name(id=stmt.target.id, ctx=ast.Load()), env)
+                rhs = self.eval_expr(stmt.value, env)
+                env[stmt.target.id] = self._apply_binop(stmt.op, cur, rhs)
+                return
+            if isinstance(stmt.target, ast.Subscript):
+                container = self.eval_expr(stmt.target.value, env)
+                key = self.eval_slice(stmt.target.slice, env)
+                rhs = self.eval_expr(stmt.value, env)
+                if isinstance(container, (list, dict)):
+                    container[key] = self._apply_binop(stmt.op, container[key], rhs)
+                    return
+            raise _EvalAbort("augassign")
+        if isinstance(stmt, ast.If):
+            branch = stmt.body if self.eval_expr(stmt.test, env) else stmt.orelse
+            self.exec_body(branch, env)
+            return
+        if isinstance(stmt, ast.For):
+            iterable = self.eval_expr(stmt.iter, env)
+            broke = False
+            for item in iterable:
+                self._tick()
+                self._assign_target(stmt.target, item, env)
+                try:
+                    self.exec_body(stmt.body, env)
+                except _EvalContinue:
+                    continue
+                except _EvalBreak:
+                    broke = True
+                    break
+            if not broke and stmt.orelse:
+                self.exec_body(stmt.orelse, env)
+            return
+        if isinstance(stmt, ast.While):
+            broke = False
+            while self.eval_expr(stmt.test, env):
+                self._tick()
+                try:
+                    self.exec_body(stmt.body, env)
+                except _EvalContinue:
+                    continue
+                except _EvalBreak:
+                    broke = True
+                    break
+            if not broke and stmt.orelse:
+                self.exec_body(stmt.orelse, env)
+            return
+        if isinstance(stmt, ast.Break):
+            raise _EvalBreak()
+        if isinstance(stmt, ast.Continue):
+            raise _EvalContinue()
+        if isinstance(stmt, ast.FunctionDef):
+            if self.depth > 0:
+                raise _EvalAbort("nested_fn")
+            self.functions[stmt.name] = stmt
+            return
+        if isinstance(stmt, ast.Return):
+            val = None if stmt.value is None else self.eval_expr(stmt.value, env)
+            raise _EvalReturn(val)
+        raise _EvalAbort(f"unsupported_stmt:{type(stmt).__name__}")
+
+    def exec_body(self, body: list[ast.stmt], env: dict[str, Any]) -> None:
+        for stmt in body:
+            self.exec_stmt(stmt, env)
+
+
 def _run_pure_python(code: str) -> tuple[bool, str]:
-    env = {
-        "PATH": os.environ.get("PATH", ""),
-        "SYSTEMROOT": os.environ.get("SYSTEMROOT", ""),
-        "PYTHONUTF8": "1",
-        "PYTHONIOENCODING": "utf-8",
-        "PYTHONNOUSERSITE": "1",
-    }
+    """在严格白名单 AST 求值器内运行纯教学 Python 片段，严禁派生子进程或访问系统资源。"""
+    safe, has_print = _is_safe_pure_python(code)
+    if not safe or not has_print:
+        return False, ""
     try:
-        proc = subprocess.run(
-            [sys.executable, "-I", "-B", "-c", code],
-            input="",
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=_MAX_SNIPPET_VERIFY_SECONDS,
-            env=env,
-        )
-    except (subprocess.TimeoutExpired, OSError):
+        tree = ast.parse(code)
+        evaluator = _SafeAstEvaluator()
+        evaluator.exec_body(tree.body, {})
+    except Exception:
         return False, ""
-    if proc.returncode != 0:
-        return False, ""
-    return True, proc.stdout.replace("\r\n", "\n").strip()
+    return True, "".join(evaluator.output).replace("\r\n", "\n").strip()
 
 
 def _strip_outer_quotes(text: str) -> str:
@@ -2109,11 +2646,17 @@ def xuexitong_answer(question: dict[str, Any]) -> str:
     return letters[0].upper() if letters else ""
 
 
-def export_xuexitong_rows(questions: Sequence[dict[str, Any]], catalog_name: str = "") -> list[list[str]]:
+def export_xuexitong_rows(
+    questions: Sequence[dict[str, Any]],
+    catalog_name: str = "",
+    *,
+    preserve_order: bool = False,
+) -> list[list[str]]:
     """按超星学习通官方 20 列模板导出题目行（含表头）。"""
     rows = [list(XUEXITONG_COLUMNS)]
     catalog = _xuexitong_catalog_path(catalog_name)
-    for q in _sorted_questions(questions):
+    ordered = list(questions) if preserve_order else _sorted_questions(questions)
+    for q in ordered:
         qtype = str(q.get("type") or "")
         options = q.get("options") if isinstance(q.get("options"), dict) else {}
         opt_cells = [""] * 8
@@ -2315,13 +2858,23 @@ def build_xlsx(rows: Sequence[Sequence[str]], sheet_name: str = "习题",
     return build_xlsx_sheets([(sheet_name, rows, widths)], header_fill=header_fill)
 
 
-def export_xuexitong_xlsx(questions: Sequence[dict[str, Any]], catalog_name: str = "") -> bytes:
+def export_xuexitong_xlsx(
+    questions: Sequence[dict[str, Any]],
+    catalog_name: str = "",
+    *,
+    preserve_order: bool = False,
+) -> bytes:
     """导出为超星学习通官方 20 列模板格式的 xlsx 字节流。"""
     return build_xlsx(
-        export_xuexitong_rows(questions, catalog_name=catalog_name),
+        export_xuexitong_rows(questions, catalog_name=catalog_name, preserve_order=preserve_order),
         widths=XUEXITONG_WIDTHS,
         header_fill="D9EAD3",
     )
+
+
+def _fold_blank_lines(text: str) -> str:
+    """折叠题干/答案/解析内的空行，避免学习通智能导入按 `\\n\\n` 拆块时误拆分。"""
+    return re.sub(r"\r?\n(?:\s*\r?\n)+", "\n", text).strip()
 
 
 def export_xuexitong_txt(questions: Sequence[dict[str, Any]], *, preserve_order: bool = False) -> str:
@@ -2330,21 +2883,21 @@ def export_xuexitong_txt(questions: Sequence[dict[str, Any]], *, preserve_order:
     blocks: list[str] = []
     for idx, q in enumerate(ordered, 1):
         qtype = str(q.get("type") or "")
-        stem = str(q.get("question") or "").strip()
-        exp = str(q.get("explanation") or "").strip()
+        stem = _fold_blank_lines(str(q.get("question") or ""))
+        exp = _fold_blank_lines(str(q.get("explanation") or ""))
         if qtype == "judge":
             ans_word = "对" if xuexitong_answer(q) == "A" else "错"
             lines = [f"{idx}.【判断题】{stem}（{ans_word}）", f"答案：{ans_word}"]
         elif qtype == "blank":
             lines = [f"{idx}.【填空题】{stem}", f"答案：{'；'.join(_blank_answers(q))}"]
         elif qtype == "short":
-            lines = [f"{idx}.【简答题】{stem}", f"答案：{_short_answer(q)}"]
+            lines = [f"{idx}.【简答题】{stem}", f"答案：{_fold_blank_lines(_short_answer(q))}"]
         else:
             label = TYPE_LABELS.get(qtype, "单选题")
             options = q.get("options") if isinstance(q.get("options"), dict) else {}
             lines = [f"{idx}.【{label}】{stem}"]
             for k in "abcd":
-                val = str(options.get(k) or "").strip()
+                val = _fold_blank_lines(str(options.get(k) or ""))
                 if val:
                     lines.append(f"{k.upper()}. {val}")
             ans_letters = "".join(a.upper() for a in _letters(q.get("answer")))

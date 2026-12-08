@@ -36,8 +36,24 @@ class SecretStoreUnavailable(RuntimeError):
     """这台机器上没有可用的本地加密存储。"""
 
 
+def _keyfile_override() -> str:
+    """读取显式主密钥文件路径；Windows 打包生产版禁止通过环境变量静默绕过 DPAPI。"""
+    if sys.platform == "win32" and getattr(sys, "frozen", False):
+        return ""
+    return os.environ.get("LECTIO_KEYFILE", "").strip()
+
+
 def available() -> bool:
-    return sys.platform in ("win32", "darwin") or bool(os.environ.get("LECTIO_KEYFILE", "").strip())
+    return sys.platform in ("win32", "darwin") or bool(_keyfile_override())
+
+
+def storage_backend() -> str:
+    """当前实际启用的加密后端标识（与 protect() 保持一致）。"""
+    if sys.platform == "win32" and not _keyfile_override():
+        return "dpapi"
+    if available():
+        return "keyfile"
+    return "none"
 
 
 def is_ciphertext(value: str) -> bool:
@@ -86,19 +102,45 @@ def _dpapi_crypt(data: bytes, protect_mode: bool) -> bytes:
 
 
 def _mac_keyfile_path() -> Path:
-    override = os.environ.get("LECTIO_KEYFILE", "").strip()
+    override = _keyfile_override()
     if override:
         return Path(override)
     return Path.home() / "Library" / "Application Support" / "com.lectio.desktop" / "master.key"
 
 
+def _read_existing_keyfile(target: Path) -> bytes:
+    """安全读取既有主密钥文件：POSIX 下拒绝符号链接、非当前用户属主与过宽权限，并校验严格 32 字节。"""
+    import stat
+
+    open_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(target), open_flags)
+    except OSError as exc:
+        raise OSError(f"无法安全读取主密钥文件：{target}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"主密钥路径不是普通文件：{target}")
+        if os.name == "posix":
+            if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
+                raise PermissionError(f"主密钥文件属主不匹配：{target}")
+            if st.st_mode & 0o077:
+                try:
+                    os.fchmod(fd, 0o600)
+                except OSError as exc:
+                    raise PermissionError(f"主密钥文件权限过宽（需 0600）：{target}") from exc
+        raw = os.read(fd, 64)
+    finally:
+        os.close(fd)
+    if len(raw) != 32:
+        raise ValueError(f"主密钥文件长度异常（需 32 字节）：{target}")
+    return raw
+
+
 def _load_or_create_master_key(key_path: Path | None = None) -> bytes:
     target = key_path or _mac_keyfile_path()
-    if target.is_file():
-        raw = target.read_bytes()
-        if len(raw) >= 32:
-            return raw[:32]
-        raise ValueError(f"主密钥文件已损坏：{target}")
+    if target.exists() or target.is_symlink():
+        return _read_existing_keyfile(target)
 
     parent = target.parent
     parent.mkdir(parents=True, exist_ok=True)
@@ -108,19 +150,18 @@ def _load_or_create_master_key(key_path: Path | None = None) -> bytes:
         pass
 
     fresh = os.urandom(32)
-    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(str(target), flags, 0o600)
         try:
-            os.write(fd, fresh)
+            written = 0
+            while written < len(fresh):
+                written += os.write(fd, fresh[written:])
         finally:
             os.close(fd)
         return fresh
     except FileExistsError:
-        raw = target.read_bytes()
-        if len(raw) >= 32:
-            return raw[:32]
-        raise ValueError(f"主密钥文件已损坏：{target}")
+        return _read_existing_keyfile(target)
 
 
 def _keystream(enc_key: bytes, nonce: bytes, length: int) -> bytes:
@@ -169,7 +210,7 @@ def _macbox_decrypt(blob: bytes, key_path: Path | None = None) -> bytes:
 def protect(plaintext: str) -> str:
     """明文 → `dpapi:v1:…`（Windows）或 `macbox:v1:…`（macOS）。"""
     raw = plaintext.encode("utf-8")
-    if sys.platform == "win32" and not os.environ.get("LECTIO_KEYFILE", "").strip():
+    if sys.platform == "win32" and not _keyfile_override():
         return DPAPI_PREFIX + base64.b64encode(_dpapi_crypt(raw, True)).decode("ascii")
     if available():
         return MACBOX_PREFIX + base64.b64encode(_macbox_encrypt(raw)).decode("ascii")

@@ -25,6 +25,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -117,8 +118,8 @@ _STAGE_NAMES = {"[渲染]": "渲染画面", "[TTS]": "合成音频", "[视频]":
 #: CLI 写完产物会打印绝对路径（`✅ 已写出：…\output\第5章…\文字层.md`）。
 #: 用它反推"这个任务写到哪个产物目录了"——比让界面猜标题可靠。
 _OUTPUT_RE = re.compile(r"output[\\/]([^\\/\r\n]+)[\\/][^\\/\r\n]+")
-#: 页码范围只认数字、逗号、连字符（它会进命令行）
-_PAGES_RE = re.compile(r"^\d{1,4}([,-]\d{1,4}){0,60}$")
+#: 页码范围只认 ASCII 数字、逗号、连字符（它会进命令行）
+_PAGES_RE = re.compile(r"^[0-9]{1,4}([,-][0-9]{1,4}){0,60}$", re.ASCII)
 
 #: 音色白名单：千问 3.1 语音合成音色（`qwen:` 开头）、DeepSeek 官方语音合成的两个音色，
 #: 和 edge-tts 的音色名（`zh-CN-XiaoxiaoNeural`）。
@@ -161,6 +162,16 @@ def valid_voice(voice: str) -> bool:
 EXIT_BUDGET = 4
 
 
+_SOURCES_LOCK = threading.Lock()
+
+
+def _save_sources(sources: dict[str, str]) -> None:
+    SOURCES_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = SOURCES_FILE.with_name(f"{SOURCES_FILE.name}.{uuid.uuid4().hex[:8]}.tmp")
+    tmp.write_text(json.dumps(sources, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, SOURCES_FILE)
+
+
 def _load_sources() -> dict[str, str]:
     if not SOURCES_FILE.exists():
         return {}
@@ -171,15 +182,16 @@ def _load_sources() -> dict[str, str]:
 
 
 def remember_source(course_id: str, ppt: str) -> None:
-    sources = _load_sources()
-    sources[course_id] = ppt
-    SOURCES_FILE.parent.mkdir(parents=True, exist_ok=True)
-    SOURCES_FILE.write_text(json.dumps(sources, ensure_ascii=False, indent=2), encoding="utf-8")
+    with _SOURCES_LOCK:
+        sources = _load_sources()
+        sources[course_id] = ppt
+        _save_sources(sources)
 
 
 def known_source(course_id: str) -> str | None:
     """这门课上次生成用的课件。记的是绝对路径；数据目录搬过家时换算到新位置（`paths.relocate`）。"""
-    raw = _load_sources().get(course_id)
+    with _SOURCES_LOCK:
+        raw = _load_sources().get(course_id)
     return paths.relocated_str(raw) if raw else None
 
 
@@ -192,9 +204,10 @@ def course_of_file(ppt: str) -> str:
 
 def forget_source(course_id: str) -> None:
     """删课时把「课程 → 源文件」的记录一起删掉，免得下次按旧路径去找已经移走的文件。"""
-    sources = _load_sources()
-    if sources.pop(course_id, None) is not None:
-        SOURCES_FILE.write_text(json.dumps(sources, ensure_ascii=False, indent=2), encoding="utf-8")
+    with _SOURCES_LOCK:
+        sources = _load_sources()
+        if sources.pop(course_id, None) is not None:
+            _save_sources(sources)
 
 
 def cli_command() -> list[str]:
@@ -564,10 +577,11 @@ class JobRunner:
 
     # ---------------------------------------------------------------- 查询
 
-    def list(self, limit: int = 20) -> list[dict[str, Any]]:
+    def list(self, limit: int | None = 20) -> list[dict[str, Any]]:
         with self._lock:
             jobs = sorted(self._jobs.values(), key=lambda j: (j.started_at, j.seq), reverse=True)
-        return [j.as_dict() for j in jobs[:limit]]
+        picked = jobs if limit is None else jobs[:limit]
+        return [j.as_dict() for j in picked]
 
     def get(self, job_id: str) -> Job | None:
         return self._jobs.get(job_id)
@@ -604,20 +618,24 @@ class JobRunner:
         job = Job(id=job_id, kind=kind, course_id=course_id, argv=argv, log_path=log_path, budget_cny=budget_cny)
 
         cwd = cli_cwd()
-        # 用 with 打开日志：Popen 会把句柄复制给子进程，父进程**立刻关掉自己的那份**——
-        # 实测子进程照写不误，而且不会一直锁着文件（Windows 上锁文件会让临时目录删不掉）。
+        popen_kw: dict[str, Any] = {
+            "cwd": str(cwd),
+            "stdout": None,
+            "stderr": subprocess.STDOUT,
+            "stdin": subprocess.DEVNULL,
+            "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        }
+        if sys.platform != "win32":
+            popen_kw["start_new_session"] = True
         with log_path.open("w", encoding="utf-8", errors="ignore") as handle:
-            handle.write(f"$ {' '.join(argv)}\n\n")
+            safe_cmd = [
+                "***" if i > 0 and argv[i - 1] == "--api-key" else arg
+                for i, arg in enumerate(argv)
+            ]
+            handle.write(f"$ {' '.join(safe_cmd)}\n\n")
             handle.flush()
-            process = subprocess.Popen(  # noqa: S603 - argv 由白名单拼出来，不是 shell
-                argv,
-                cwd=str(cwd),
-                stdout=handle,
-                stderr=subprocess.STDOUT,
-                stdin=subprocess.DEVNULL,
-                # 桌面版的本机服务没有控制台，Windows 会给控制台子进程新开一个黑框
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
+            popen_kw["stdout"] = handle
+            process = subprocess.Popen(argv, **popen_kw)  # noqa: S603 - argv 由白名单拼出来，不是 shell
         job._process = process
 
         with self._lock:
@@ -632,35 +650,52 @@ class JobRunner:
 
     def _monitor(self, job: Job) -> None:
         last_cost_check = 0.0
+        log_offset = 0
         costed = job.kind in COSTED_KINDS or bool(KINDS.get(job.kind, {}).get("paid"))
         try:
             while True:
                 code = job._process.poll() if job._process else 0
                 now = time.time()
 
-                # 用量统计：每 2 秒读一次账本（只读，不打扰进程）
+                # 用量统计：每 2 秒读一次账本（单次查询取费用与 token）
                 if costed and now - last_cost_check > 2:
                     last_cost_check = now
                     try:
-                        job.cost_cny = run_cost(job.id)
-                        job.prompt_tokens, job.completion_tokens = run_tokens(job.id)
+                        usage = store.run_usage(job.id)
+                        job.cost_cny = float(usage["cny"])
+                        job.prompt_tokens = int(usage.get("promptTokens") or 0)
+                        job.completion_tokens = int(usage.get("completionTokens") or 0)
                     except Exception:
                         pass
 
-                # 解析进度：`进度 x/y` 是 StageRunner 每完成一页往 stderr 打的原文
+                # 增量读日志解析进度，避免大日志每 0.7s 全量读取扫描
                 try:
-                    text = job.log_path.read_text(encoding="utf-8", errors="ignore")
-                    matches = _PROGRESS_RE.findall(text)
-                    if matches:
-                        done, total = matches[-1]
-                        job.progress = {
-                            "done": int(done),
-                            "total": int(total),
-                            "percent": round(int(done) / max(1, int(total)) * 100, 1),
-                        }
-                    stages = _STAGE_RE.findall(text)
-                    if stages:
-                        job.progress["stage"] = _STAGE_NAMES.get(stages[-1], stages[-1])
+                    with job.log_path.open("rb") as fh:
+                        fh.seek(log_offset)
+                        chunk = fh.read()
+                        if chunk:
+                            last_nl = chunk.rfind(b"\n")
+                            if last_nl >= 0:
+                                chunk = chunk[: last_nl + 1]
+                                log_offset += len(chunk)
+                            elif code is not None:
+                                log_offset += len(chunk)
+                            else:
+                                chunk = b""
+                    if chunk:
+                        text = chunk.decode("utf-8", errors="ignore")
+                        matches = _PROGRESS_RE.findall(text)
+                        if matches:
+                            done, total = matches[-1]
+                            job.progress = {
+                                **job.progress,
+                                "done": int(done),
+                                "total": int(total),
+                                "percent": round(int(done) / max(1, int(total)) * 100, 1),
+                            }
+                        stages = _STAGE_RE.findall(text)
+                        if stages:
+                            job.progress = {**job.progress, "stage": _STAGE_NAMES.get(stages[-1], stages[-1])}
                 except OSError:
                     pass
 
@@ -672,8 +707,10 @@ class JobRunner:
             job.ended_at = time.time()
             if costed:
                 try:
-                    job.cost_cny = run_cost(job.id)
-                    job.prompt_tokens, job.completion_tokens = run_tokens(job.id)
+                    usage = store.run_usage(job.id)
+                    job.cost_cny = float(usage["cny"])
+                    job.prompt_tokens = int(usage.get("promptTokens") or 0)
+                    job.completion_tokens = int(usage.get("completionTokens") or 0)
                 except Exception:
                     pass
             if job.status == "running":  # 不是手动停的
@@ -729,6 +766,12 @@ class JobRunner:
                     timeout=15, check=False,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
+            except Exception:
+                pass
+        elif sys.platform != "win32" and isinstance(process, _POPEN) and process.poll() is None:
+            try:
+                import signal
+                os.killpg(os.getpgid(process.pid), signal.SIGTERM)
             except Exception:
                 pass
         try:

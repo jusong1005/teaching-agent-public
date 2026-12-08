@@ -15,6 +15,20 @@ export const API_BASE: string =
   (import.meta.env.VITE_API_BASE as string | undefined) ??
   'http://127.0.0.1:8765'
 
+/** 桌面壳注入的本机实例访问令牌（浏览器直连开发服务时为空） */
+const API_TOKEN: string =
+  (typeof window !== 'undefined' ? window.__LECTIO_API_TOKEN__ : undefined) ?? ''
+
+function authHeaders(extra: Record<string, string> = {}): Record<string, string> {
+  return API_TOKEN ? { ...extra, 'X-Lectio-Token': API_TOKEN } : extra
+}
+
+/** 给媒体标签与浏览器直下链接补上本机令牌参数（无法附自定义请求头时用） */
+function withToken(url: string): string {
+  if (!API_TOKEN || !url) return url
+  return `${url}${url.includes('?') ? '&' : '?'}token=${encodeURIComponent(API_TOKEN)}`
+}
+
 export class ApiError extends Error {
   status: number
 
@@ -37,17 +51,28 @@ function requestError(error: unknown, signal: AbortSignal, timeoutText = '本机
   return new ApiError(error instanceof Error ? error.message : String(error), 0)
 }
 
-/** 把后端返回的相对路径（/files/...）变成可直接放进 img/audio src 的地址 */
+/** 把后端返回的相对路径（/files/...）变成可直接放进 img/audio src 的地址（仅允许同源本机地址） */
 export function fileUrl(path?: string | null): string {
   if (!path) return ''
-  return path.startsWith('http') ? path : `${API_BASE}${path}`
+  if (path.startsWith('/')) return withToken(`${API_BASE}${path}`)
+  try {
+    const parsed = new URL(path)
+    const base = new URL(API_BASE)
+    if (parsed.origin === base.origin) return withToken(parsed.toString())
+  } catch {
+    /* 拒绝非同源或畸形 URL */
+  }
+  return ''
 }
 
 async function get<T>(path: string, timeoutMs = 15000): Promise<T> {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
   try {
-    const response = await fetch(`${API_BASE}${path}`, { signal: controller.signal })
+    const response = await fetch(`${API_BASE}${path}`, {
+      headers: authHeaders(),
+      signal: controller.signal,
+    })
     if (!response.ok) {
       let message = `HTTP ${response.status}`
       try {
@@ -77,7 +102,12 @@ async function postForm<T>(path: string, form: FormData, timeoutMs = 15 * 60 * 1
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
   try {
-    const response = await fetch(`${API_BASE}${path}`, { method: 'POST', body: form, signal: controller.signal })
+    const response = await fetch(`${API_BASE}${path}`, {
+      method: 'POST',
+      headers: authHeaders(),
+      body: form,
+      signal: controller.signal,
+    })
     if (!response.ok) {
       let message = `HTTP ${response.status}`
       try {
@@ -104,7 +134,7 @@ async function postBlob(path: string, body: unknown, timeoutMs = 30000): Promise
   try {
     const response = await fetch(`${API_BASE}${path}`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(body),
       signal: controller.signal,
     })
@@ -133,7 +163,7 @@ async function post<T>(path: string, body: unknown, timeoutMs = 12000): Promise<
   try {
     const response = await fetch(`${API_BASE}${path}`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(body),
       signal: controller.signal,
     })
@@ -295,7 +325,7 @@ export interface ProviderSettings {
   /** 当前数据目录是否已完成或跳过初始设置；老后端没有这一项 */
   setupDone?: boolean
   /** `dpapi` = Key 用 Windows 账户加密存在本机；`unavailable` = 这台机器存不了 */
-  secretStore: 'dpapi' | 'unavailable'
+  secretStore: 'dpapi' | 'keyfile' | 'unavailable'
   envKeyPresent: boolean
 }
 
@@ -1223,7 +1253,9 @@ export const api = {
     format: 'docx' | 'md' | 'html' = 'docx',
     scope: 'chapter' | 'course' = 'chapter',
   ) =>
-    `${API_BASE}/api/courses/${encodeURIComponent(id)}/companion/export?kind=${kind}&format=${format}&scope=${scope}`,
+    withToken(
+      `${API_BASE}/api/courses/${encodeURIComponent(id)}/companion/export?kind=${kind}&format=${format}&scope=${scope}`,
+    ),
   /**
    * 重新识别本页的课件原文，返回这一页的详情。
    * extract = 从课件文件重新读文字层（不花钱）；vision = 读图模型转写（按用量计费，要等模型）。
@@ -1262,23 +1294,23 @@ export const api = {
   runSettings: (id: string) => get<RunSettings>(`/api/courses/${encodeURIComponent(id)}/run-settings`),
   saveRunSettings: (id: string, body: RunSettings) =>
     post<RunSettings>(`/api/courses/${encodeURIComponent(id)}/run-settings`, body),
-  /** 按本机路径导入课件（桌面壳里拖进窗口的文件） */
-  importLocal: (path: string, to: ImportDestination = {}) => post<ImportResult>('/api/import/local', { path, ...to }),
+  /** 按本机路径导入课件（桌面壳里拖进窗口的文件；大 PPT 同步解析文字层可能超过 12s） */
+  importLocal: (path: string, to: ImportDestination = {}) => post<ImportResult>('/api/import/local', { path, ...to }, 120000),
   /** 按本机路径列表批量导入幻灯片图片（桌面壳拖入多张图片时自然序打包成免 Office PDF） */
   importLocalImages: (paths: string[], chapterName = '', to: ImportDestination = {}) =>
-    post<ImportResult>('/api/import/local-images', { paths, ...(chapterName.trim() ? { chapterName: chapterName.trim() } : {}), ...to }),
+    post<ImportResult>('/api/import/local-images', { paths, ...(chapterName.trim() ? { chapterName: chapterName.trim() } : {}), ...to }, 120000),
   /** 移除一份已导入、还没生成的课件（同样移进 .work/trash） */
   deleteImported: (name: string) =>
     post<{ ok: boolean; name: string; movedTo: string }>('/api/imported/delete', { name }),
   /** 导出整门课的讲义或讲稿（浏览器直接下载） */
   exportUrl: (id: string, kind: 'notes' | 'script', format: 'docx' | 'md') =>
-    `${API_BASE}/api/courses/${encodeURIComponent(id)}/export/${kind}?format=${format}`,
+    withToken(`${API_BASE}/api/courses/${encodeURIComponent(id)}/export/${kind}?format=${format}`),
   /** 导出知识图谱（XMind 思维导图 / 学习通知识图谱表格） */
   knowledgeExportUrl: (id: string, format: 'xmind' | 'xlsx' = 'xmind', scope: 'chapter' | 'course' = 'chapter') =>
-    `${API_BASE}/api/courses/${encodeURIComponent(id)}/export/knowledge?format=${format}&scope=${scope}`,
+    withToken(`${API_BASE}/api/courses/${encodeURIComponent(id)}/export/knowledge?format=${format}&scope=${scope}`),
   /** 一键打包下载本章全部知识点微课视频（.zip） */
   knowledgeVideosZipUrl: (id: string): string =>
-    `${API_BASE.replace(/\/api\/?$/, '')}/api/courses/${encodeURIComponent(id)}/export/videos.zip`,
+    withToken(`${API_BASE.replace(/\/api\/?$/, '')}/api/courses/${encodeURIComponent(id)}/export/videos.zip`),
   /** 下载单段知识点微课 MP4（走带 Content-Disposition: attachment 的后端接口，避免跨域直接全屏播放） */
   knowledgeVideoDownloadUrl: (id: string, fileOrUrl: string, downloadName?: string): string => {
     const clean = (fileOrUrl || '').split('?')[0]
@@ -1290,11 +1322,11 @@ export const api = {
       /* 保留原始文件名 */
     }
     const base = `${API_BASE}/api/courses/${encodeURIComponent(id)}/download/kp/${encodeURIComponent(fname)}`
-    return downloadName ? `${base}?name=${encodeURIComponent(downloadName)}` : base
+    return withToken(downloadName ? `${base}?name=${encodeURIComponent(downloadName)}` : base)
   },
   /** 下载音视频与字幕：整章视频 / 字幕文件直接下载，音频与分页视频打成 zip */
   downloadUrl: (id: string, kind: MediaDownload) =>
-    `${API_BASE}/api/courses/${encodeURIComponent(id)}/download/${kind}`,
+    withToken(`${API_BASE}/api/courses/${encodeURIComponent(id)}/download/${kind}`),
   notesHistory: (id: string, index: number) =>
     get<NotesHistory>(`/api/courses/${encodeURIComponent(id)}/pages/${index}/notes/history`),
   /** 用真实音频量实测语速（只读、不联网） */
@@ -1369,9 +1401,11 @@ export const api = {
   validateExercises: (id: string, scope: 'chapter' | 'course' = 'chapter') =>
     get<ExerciseValidation>(`/api/courses/${encodeURIComponent(id)}/exercises/validate?scope=${scope}`),
   exercisesExportUrl: (id: string, format: 'xuexitong' | 'txt' | 'generic' = 'xuexitong', scope: 'chapter' | 'course' = 'chapter') =>
-    `${API_BASE}/api/courses/${encodeURIComponent(id)}/exercises/export?format=${format}&scope=${scope}`,
+    withToken(`${API_BASE}/api/courses/${encodeURIComponent(id)}/exercises/export?format=${format}&scope=${scope}`),
   allExercisesExportUrl: (group?: string): string =>
-    group ? `${API_BASE}/api/exercises/export.xlsx?group=${encodeURIComponent(group)}` : `${API_BASE}/api/exercises/export.xlsx`,
+    withToken(
+      group ? `${API_BASE}/api/exercises/export.xlsx?group=${encodeURIComponent(group)}` : `${API_BASE}/api/exercises/export.xlsx`,
+    ),
   /** 已有习题挂到知识图谱的知识点上：调用模型，按用量计费 */
   linkExerciseKnowledge: (id: string) =>
     post<ExerciseLinkResult>(`/api/courses/${encodeURIComponent(id)}/exercises/link-knowledge`, {}, 300000),
@@ -1445,7 +1479,9 @@ export const api = {
       `/api/catalog/courses/${encodeURIComponent(groupId)}/exams/${encodeURIComponent(examId)}/candidates?variant=${variant}&uid=${encodeURIComponent(uid)}`,
     ),
   examExportUrl: (groupId: string, examId: string, kind: ExamExportKind, variant: 'A' | 'B' = 'A') =>
-    `${API_BASE}/api/catalog/courses/${encodeURIComponent(groupId)}/exams/${encodeURIComponent(examId)}/export?kind=${kind}&variant=${variant}`,
+    withToken(
+      `${API_BASE}/api/catalog/courses/${encodeURIComponent(groupId)}/exams/${encodeURIComponent(examId)}/export?kind=${kind}&variant=${variant}`,
+    ),
   /* ---------------------------------------------------------- 读音 */
   readings: (id: string) => get<Readings>(`/api/courses/${encodeURIComponent(id)}/readings`, 15000),
   saveReadings: (id: string, items: { term: string; reading: string }[]) =>
@@ -1594,7 +1630,7 @@ export const api = {
   ): Promise<void> => {
     const res = await fetch(`${API_BASE}/api/assistant/chat`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+      headers: authHeaders({ 'Content-Type': 'application/json', Accept: 'text/event-stream' }),
       body: JSON.stringify(payload),
       signal: handlers.signal,
     })

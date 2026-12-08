@@ -30,8 +30,11 @@
   ${If} $DeleteAppDataCheckboxState = 1
   ${AndIf} $UpdateMode <> 1
     SetShellVarContext current
-    RMDir /r "$INSTDIR\workspace"
-    RMDir /r "$LOCALAPPDATA\Lectio\workspace"
+    ; 仅当存在 Lectio 状态库标识时才递归清理 workspace，避免安装到公共目录时误删用户同名文件夹
+    IfFileExists "$INSTDIR\workspace\.state\agent.db" 0 +2
+      RMDir /r "$INSTDIR\workspace"
+    IfFileExists "$LOCALAPPDATA\Lectio\workspace\.state\agent.db" 0 +2
+      RMDir /r "$LOCALAPPDATA\Lectio\workspace"
     RMDir "$LOCALAPPDATA\Lectio"
     RMDir "$INSTDIR"
   ${EndIf}

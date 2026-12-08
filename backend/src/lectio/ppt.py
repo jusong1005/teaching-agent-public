@@ -628,6 +628,10 @@ class PowerPointSession:
             except Exception:
                 pass
         try:
+            self.app.AutomationSecurity = 3  # msoAutomationSecurityForceDisable：打开外部课件时强制禁宏
+        except Exception:
+            pass
+        try:
             self.app.DisplayAlerts = 1   # ppAlertsNone；WPS 个别版本没有这个属性
         except Exception:
             if self.progid == POWERPOINT_PROGID:
@@ -1725,7 +1729,13 @@ def _metro_shape_text(blob: bytes) -> str:
         return ""
     try:
         with zipfile.ZipFile(io.BytesIO(blob)) as zf:
-            xml_bytes = zf.read("drs/shapexml.xml")
+            info = zf.getinfo("drs/shapexml.xml")
+            if info.file_size > 8 * 1024 * 1024:
+                return ""
+            with zf.open(info) as f:
+                xml_bytes = f.read(8 * 1024 * 1024 + 1)
+            if len(xml_bytes) > 8 * 1024 * 1024:
+                return ""
         if b":t>" not in xml_bytes and b"<t>" not in xml_bytes:
             return ""
         root = ET.fromstring(xml_bytes)

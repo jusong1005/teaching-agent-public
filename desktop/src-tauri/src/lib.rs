@@ -69,10 +69,34 @@ struct Backend {
     child: Mutex<Option<Child>>,
     /// 本机服务怎么起的、在哪个端口：更改数据目录时要用同一个端口重起（见 datadir.rs）
     plan: Mutex<Option<(Launch, u16)>>,
+    /// 当前实例的随机访问令牌（空串仅出现在开发态复用外部手动后端时）
+    api_token: String,
     /// 本机服务是否已就绪（供前端挂载时查询，防止错过启动期的 backend-ready 事件）
     ready: AtomicBool,
     /// 本机服务是否启动失败或超时
     failed: AtomicBool,
+}
+
+const API_TOKEN_ENV: &str = "LECTIO_API_TOKEN";
+
+/// 使用系统密码学随机源生成 32 字节（64 位十六进制）实例访问令牌。
+fn generate_api_token() -> String {
+    let mut bytes = [0u8; 32];
+    #[cfg(windows)]
+    {
+        #[link(name = "advapi32")]
+        unsafe extern "system" {
+            fn SystemFunction036(buf: *mut u8, len: u32) -> u8;
+        }
+        let ok = unsafe { SystemFunction036(bytes.as_mut_ptr(), bytes.len() as u32) != 0 };
+        assert!(ok, "SystemFunction036 随机源不可用");
+    }
+    #[cfg(not(windows))]
+    {
+        let mut f = std::fs::File::open("/dev/urandom").expect("/dev/urandom 不可用");
+        f.read_exact(&mut bytes).expect("读取系统随机字节失败");
+    }
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[tauri::command]
@@ -97,42 +121,35 @@ enum Launch {
 
 /// 用最朴素的 HTTP/1.0 探一次 `/api/health`，返回响应全文。
 /// 不引入 HTTP 客户端依赖：只在启动时探几次，标准库足够。
-fn probe_health(port: u16, connect_timeout: Duration) -> Option<String> {
+fn probe_health(port: u16, connect_timeout: Duration, token: &str) -> Option<String> {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let mut stream = TcpStream::connect_timeout(&addr, connect_timeout).ok()?;
     stream.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
-    let request = format!("GET /api/health HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    let auth = if token.is_empty() {
+        String::new()
+    } else {
+        format!("X-Lectio-Token: {token}\r\n")
+    };
+    let request = format!("GET /api/health?lite=1 HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\n{auth}Connection: close\r\n\r\n");
     stream.write_all(request.as_bytes()).ok()?;
     let mut buf = Vec::new();
-    stream.read_to_end(&mut buf).ok()?;
+    stream.take(65536).read_to_end(&mut buf).ok()?;
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
 /// 这个端口上 Lectio 后端的 `/api/health`；连不上或者不是我们的后端时是 None
-fn health(port: u16) -> Option<Value> {
-    health_with_timeout(port, Duration::from_millis(400))
+fn health(port: u16, token: &str) -> Option<Value> {
+    health_with_timeout(port, Duration::from_millis(400), token)
 }
 
-fn health_with_timeout(port: u16, connect_timeout: Duration) -> Option<Value> {
-    let resp = probe_health(port, connect_timeout)?;
+fn health_with_timeout(port: u16, connect_timeout: Duration, token: &str) -> Option<Value> {
+    let resp = probe_health(port, connect_timeout, token)?;
     let (head, body) = resp.split_once("\r\n\r\n")?;
     if !head.lines().next().is_some_and(|line| line.contains(" 200")) {
         return None;
     }
     let json: Value = serde_json::from_str(body.trim()).ok()?;
     (json.get("service").and_then(Value::as_str) == Some(SERVICE)).then_some(json)
-}
-
-/// 已经在跑的后端是不是上次崩溃留下的孤儿：是就返回它的 pid（要结束它）。
-/// - 命令行里自己起的（没有 `shellPid`）→ 不是，复用，退出时也不杀；
-/// - 起它的壳还开着（开发时可能有两个壳）→ 不是，复用；
-/// - 起它的壳已经不在了 → 是。它跑的可能是升级前的旧版本，复用会读到旧结果。
-fn orphan_pid(health: &Value) -> Option<u32> {
-    let shell = health.get("shellPid").and_then(Value::as_u64)?;
-    if job::alive(shell as u32) {
-        return None;
-    }
-    health.get("pid").and_then(Value::as_u64).map(|pid| pid as u32)
 }
 
 fn port_free(port: u16) -> bool {
@@ -215,8 +232,8 @@ fn data_root(app: &AppHandle) -> PathBuf {
     fallback
 }
 
-/// 安装包里有打包好的后端就用它，否则按开发时的方式用 python 起源码
-fn launch_plan(app: &AppHandle) -> Launch {
+/// 安装包里有打包好的后端就用它；开发构建才允许回退用 python 起源码
+fn launch_plan(app: &AppHandle) -> Result<Launch, String> {
     if let Ok(dir) = app.path().resource_dir() {
         let res_dir = plain(dir);
         let exe = BUNDLED_BACKEND.iter().fold(res_dir.clone(), |path, part| path.join(part));
@@ -235,13 +252,16 @@ fn launch_plan(app: &AppHandle) -> Launch {
                     }
                 }
             }
-            return Launch::Bundled { exe, root: data_root(app) };
+            return Ok(Launch::Bundled { exe, root: data_root(app) });
         }
     }
-    Launch::Source { code_root: code_root() }
+    if cfg!(debug_assertions) {
+        return Ok(Launch::Source { code_root: code_root() });
+    }
+    Err("未找到内置后端程序（backend/lectio-backend），请重新安装 Lectio".into())
 }
 
-fn spawn_backend(plan: &Launch, port: u16) -> std::io::Result<Child> {
+fn spawn_backend(plan: &Launch, port: u16, api_token: &str) -> std::io::Result<Child> {
     let (mut command, cwd, log_dir) = match plan {
         Launch::Bundled { exe, root } => {
             log::info!("启动本机服务：{} serve --port {port}（数据目录 {}）", exe.display(), root.display());
@@ -267,6 +287,7 @@ fn spawn_backend(plan: &Launch, port: u16) -> std::io::Result<Child> {
         .env("PYTHONIOENCODING", "utf-8")
         // 后端在 /api/health 里报回来：下次启动时据此认出崩溃留下的孤儿（见 orphan_pid）
         .env(job::SHELL_PID_ENV, std::process::id().to_string())
+        .env(API_TOKEN_ENV, api_token)
         .stdin(Stdio::null());
 
     // macOS / Linux：PyInstaller 内嵌的 Python 编译期 OpenSSL 证书路径指向构建机目录，
@@ -300,7 +321,16 @@ fn spawn_backend(plan: &Launch, port: u16) -> std::io::Result<Child> {
         let _ = std::fs::create_dir_all(&log_dir);
         let log_path = log_dir.join("desktop-backend.log");
         let _ = std::fs::rename(&log_path, log_dir.join("desktop-backend.prev.log"));
-        let log = std::fs::File::create(&log_path)?;
+        let log = {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            opts.open(&log_path)?
+        };
         command.stdout(log.try_clone()?).stderr(log);
     }
 
@@ -308,6 +338,11 @@ fn spawn_backend(plan: &Launch, port: u16) -> std::io::Result<Child> {
     {
         use std::os::windows::process::CommandExt;
         command.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
     }
     let child = command.spawn()?;
     if job::adopt(&child) {
@@ -324,7 +359,11 @@ fn kill_pid(pid: u32) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let _ = Command::new("taskkill")
+        let taskkill = std::env::var_os("SystemRoot")
+            .map(|r| PathBuf::from(r).join("System32").join("taskkill.exe"))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from("taskkill"));
+        let _ = Command::new(taskkill)
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .creation_flags(CREATE_NO_WINDOW)
             .stdout(Stdio::null())
@@ -333,12 +372,11 @@ fn kill_pid(pid: u32) {
     }
     #[cfg(not(windows))]
     {
-        let s = pid.to_string();
-        let _ = Command::new("pkill").args(["-TERM", "-P", &s]).stdout(Stdio::null()).stderr(Stdio::null()).status();
-        let _ = Command::new("kill").args(["-TERM", &s]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        // spawn_backend 已在独立进程组启动，向负 PGID 发信号可连同孙进程一起结束
+        let pgid = format!("-{pid}");
+        let _ = Command::new("/bin/kill").args(["-TERM", &pgid]).stdout(Stdio::null()).stderr(Stdio::null()).status();
         thread::sleep(Duration::from_millis(200));
-        let _ = Command::new("pkill").args(["-KILL", "-P", &s]).stdout(Stdio::null()).stderr(Stdio::null()).status();
-        let _ = Command::new("kill").args(["-KILL", &s]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        let _ = Command::new("/bin/kill").args(["-KILL", &pgid]).stdout(Stdio::null()).stderr(Stdio::null()).status();
     }
 }
 
@@ -368,87 +406,41 @@ fn prepare_for_update(state: tauri::State<'_, Backend>) {
     stop_backend_for_update(&state);
 }
 
-fn norm_path(p: &Path) -> String {
-    let resolved = p.canonicalize().map(plain).unwrap_or_else(|_| p.to_path_buf());
-    let s = resolved.to_string_lossy().replace('/', "\\");
-    let trimmed = s.trim_end_matches('\\');
-    #[cfg(windows)]
-    {
-        trimmed.to_ascii_lowercase()
-    }
-    #[cfg(not(windows))]
-    {
-        trimmed.to_string()
-    }
-}
-
-/// 8765 上已有 Lectio 后端时，判断是否与本次启动方案一致（避免安装版误复用开发态源码后端与仓库旧数据）
-fn matches_plan(plan: &Launch, info: &Value) -> bool {
-    match plan {
-        Launch::Source { .. } => true,
-        Launch::Bundled { root, .. } => {
-            if info.get("packaged").and_then(Value::as_bool) != Some(true) {
-                return false;
-            }
-            match info.get("repoRoot").and_then(Value::as_str) {
-                Some(running_root) => norm_path(Path::new(running_root)) == norm_path(root),
-                None => false,
-            }
-        }
-    }
-}
-
-/// 立即确定端口并拉起（或复用）本机服务，**不阻塞等待 Python 冷启动完成**。
-/// 返回 `(port, child, already_ready)`：
-/// - 8765 空闲时直接跳过 TCP 探测（省去 Windows 本地端口 400ms 空等）并立刻 spawn；
-/// - 8765 已有匹配的 Lectio 后端时直接复用（`already_ready = true`）。
-fn start_backend_nonblocking(plan: &Launch) -> (u16, Option<Child>, bool) {
+/// 立即确定端口并拉起（或开发态复用）本机服务，**不阻塞等待 Python 冷启动完成**。
+/// 安全约束：
+/// - 安装版（`Launch::Bundled`）始终由壳自带随机 `api_token` 启动自己的后端，绝不复用未鉴权外部进程，
+///   也不依据未经鉴权的 `/api/health` 响应强杀任意 PID；
+/// - 开发态（`Launch::Source`）仅允许复用开发者手动起在 8765 的服务（无令牌模式）。
+fn start_backend_nonblocking(plan: &Launch, api_token: &str) -> (u16, Option<Child>, bool, String) {
     let port = if port_free(DEFAULT_PORT) {
         DEFAULT_PORT
-    } else if let Some(info) = health(DEFAULT_PORT) {
-        if let Some(pid) = orphan_pid(&info) {
-            log::warn!("127.0.0.1:{DEFAULT_PORT} 上的本机服务（pid {pid}）是上次没正常退出时留下的，先结束它");
-            kill_pid(pid);
-            wait_port_free(DEFAULT_PORT, Duration::from_secs(5));
-            if port_free(DEFAULT_PORT) {
-                DEFAULT_PORT
-            } else {
-                free_port().unwrap_or(DEFAULT_PORT + 1)
-            }
-        } else if matches_plan(plan, &info) {
-            log::info!("复用已在运行的本机服务：127.0.0.1:{DEFAULT_PORT}");
-            return (DEFAULT_PORT, None, true);
-        } else {
-            let p = free_port().unwrap_or(DEFAULT_PORT + 1);
-            log::info!(
-                "127.0.0.1:{DEFAULT_PORT} 上运行的是开发态或其他数据目录的后端，改用端口 {p} 启动本安装版自带后端"
-            );
-            p
-        }
+    } else if matches!(plan, Launch::Source { .. }) && health(DEFAULT_PORT, "").is_some() {
+        log::info!("开发态复用已在运行的本机服务：127.0.0.1:{DEFAULT_PORT}");
+        return (DEFAULT_PORT, None, true, String::new());
     } else {
         let p = free_port().unwrap_or(DEFAULT_PORT + 1);
-        log::warn!("端口 {DEFAULT_PORT} 被别的程序占用，改用 {p}");
+        log::info!("端口 {DEFAULT_PORT} 已被占用，改用独立空闲端口 {p} 启动受令牌保护的本机服务");
         p
     };
 
-    match spawn_backend(plan, port) {
-        Ok(child) => (port, Some(child), false),
+    match spawn_backend(plan, port, api_token) {
+        Ok(child) => (port, Some(child), false, api_token.to_string()),
         Err(e) => {
             log::error!("本机服务启动失败：{e}");
-            (port, None, false)
+            (port, None, false, api_token.to_string())
         }
     }
 }
 
 /// 后台监测刚拉起的本机服务，就绪后第一时间广播 `backend-ready`，异常退出或超时则广播 `backend-failed`。
-fn watch_backend_ready(app: AppHandle, port: u16) {
+fn watch_backend_ready(app: AppHandle, port: u16, token: String) {
     let started = Instant::now();
     let probe_timeout = Duration::from_millis(80);
     let poll_gap = Duration::from_millis(50);
 
     while started.elapsed() < STARTUP_TIMEOUT {
         let tick = Instant::now();
-        if health_with_timeout(port, probe_timeout).is_some() {
+        if health_with_timeout(port, probe_timeout, &token).is_some() {
             let backend = app.state::<Backend>();
             backend.ready.store(true, Ordering::SeqCst);
             log::info!(
@@ -497,13 +489,13 @@ fn watch_backend_ready(app: AppHandle, port: u16) {
 }
 
 /// 等刚起的本机服务就绪（供数据目录迁移后重启后端使用）。
-fn wait_ready(port: u16, child: &mut Child) -> bool {
+fn wait_ready(port: u16, child: &mut Child, token: &str) -> bool {
     let started = Instant::now();
     let probe_timeout = Duration::from_millis(80);
     let poll_gap = Duration::from_millis(50);
     while started.elapsed() < STARTUP_TIMEOUT {
         let tick = Instant::now();
-        if health_with_timeout(port, probe_timeout).is_some() {
+        if health_with_timeout(port, probe_timeout, token).is_some() {
             log::info!("本机服务就绪：127.0.0.1:{port}（pid {}，用时 {:.2} 秒）", child.id(), started.elapsed().as_secs_f32());
             return true;
         }
@@ -519,10 +511,10 @@ fn wait_ready(port: u16, child: &mut Child) -> bool {
     true
 }
 
-fn open_main_window(app: &AppHandle, port: u16, backend_ready: bool) -> tauri::Result<()> {
-    // 页面脚本执行前注入：前端的 API_BASE、运行平台以及后端是否已就绪
+fn open_main_window(app: &AppHandle, port: u16, backend_ready: bool, api_token: &str) -> tauri::Result<()> {
+    // 页面脚本执行前注入：前端的 API_BASE、实例令牌、运行平台以及后端是否已就绪
     let init = format!(
-        "window.__LECTIO_API_BASE__ = \"http://127.0.0.1:{port}\"; window.__LECTIO_PLATFORM__ = \"{}\"; window.__LECTIO_BACKEND_READY__ = {};",
+        "window.__LECTIO_API_BASE__ = \"http://127.0.0.1:{port}\"; window.__LECTIO_API_TOKEN__ = \"{api_token}\"; window.__LECTIO_PLATFORM__ = \"{}\"; window.__LECTIO_BACKEND_READY__ = {};",
         std::env::consts::OS,
         if backend_ready { "true" } else { "false" }
     );
@@ -646,6 +638,7 @@ pub fn run() {
         .manage(Backend {
             child: Mutex::new(None),
             plan: Mutex::new(None),
+            api_token: generate_api_token(),
             ready: AtomicBool::new(false),
             failed: AtomicBool::new(false),
         })
@@ -662,11 +655,19 @@ pub fn run() {
             }
             app.manage(exports::ExportDir(Mutex::new(export_dir)));
 
-            // ① 毫秒级定端口并异步拉起后端，绝不阻塞等待 Python 冷启动
-            let plan = launch_plan(app.handle());
-            let (port, child, already_ready) = start_backend_nonblocking(&plan);
-            let has_child = child.is_some();
+            // ① 毫秒级定端口并异步拉起受令牌保护的后端，绝不阻塞等待 Python 冷启动
             let backend = app.state::<Backend>();
+            let plan = match launch_plan(app.handle()) {
+                Ok(p) => p,
+                Err(msg) => {
+                    log::error!("{msg}");
+                    backend.failed.store(true, Ordering::SeqCst);
+                    let _ = open_main_window(app.handle(), DEFAULT_PORT, false, "");
+                    return Ok(());
+                }
+            };
+            let (port, child, already_ready, active_token) = start_backend_nonblocking(&plan, &backend.api_token);
+            let has_child = child.is_some();
             if let Some(child) = child
                 && let Ok(mut slot) = backend.child.lock()
             {
@@ -679,7 +680,7 @@ pub fn run() {
             backend.failed.store(!already_ready && !has_child, Ordering::SeqCst);
 
             // ② 立刻创建并显示主窗口，用户双击图标后 < 0.3s 即可看到界面
-            if let Err(e) = open_main_window(app.handle(), port, already_ready) {
+            if let Err(e) = open_main_window(app.handle(), port, already_ready, &active_token) {
                 log::error!("主窗口创建失败：{e}");
                 return Err(e.into());
             }
@@ -687,7 +688,8 @@ pub fn run() {
             // ③ 后端若仍在冷启动，由后台线程每 50ms 探活，就绪即推事件给前端无缝切换
             if !already_ready && has_child {
                 let handle = app.handle().clone();
-                thread::spawn(move || watch_backend_ready(handle, port));
+                let tok = active_token.clone();
+                thread::spawn(move || watch_backend_ready(handle, port, tok));
             }
             Ok(())
         })

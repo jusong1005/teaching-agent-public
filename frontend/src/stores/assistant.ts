@@ -640,16 +640,19 @@ export const useAssistantStore = defineStore('assistant', {
         })
         const live = useLiveStore()
         const touchedCurrentChapter = res.applied.some((a) => a.chapterId === live.currentId)
+        let keptDirtyDraft = false
         if (touchedCurrentChapter) {
           const curPageIdx = live.page?.index
           await live.refreshCurrent()
           if (curPageIdx && res.applied.some((a) => a.chapterId === live.currentId && a.page === curPageIdx)) {
-            await live.selectPage(curPageIdx)
+            if (live.notesDirty || live.scriptDirty) keptDirtyDraft = true
+            else await live.selectPage(curPageIdx)
           }
         }
         if (res.appliedCount > 0) {
           const errHint = res.errors.length ? `，另有 ${res.errors.length} 页失败` : ''
-          ElMessage.success(`已安全写回 ${res.appliedCount} 页（原版本已自动备份）${errHint}`)
+          const dirtyHint = keptDirtyDraft ? '（当前页有未保存手改，已保留编辑器草稿）' : ''
+          ElMessage.success(`已安全写回 ${res.appliedCount} 页（原版本已自动备份）${errHint}${dirtyHint}`)
         } else if (res.skipped.length) {
           ElMessage.info('内容与当前磁盘文件一致，无需写回')
         } else if (res.errors.length) {

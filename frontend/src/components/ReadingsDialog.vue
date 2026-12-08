@@ -54,9 +54,15 @@ function addRow() {
   rows.value.push({ term: '', kind: '自定义', pages: [], count: 0, reading: '' })
 }
 
+let activeUrl: string | null = null
+
 function stop() {
   audio?.pause()
   audio = null
+  if (activeUrl) {
+    URL.revokeObjectURL(activeUrl)
+    activeUrl = null
+  }
   playing.value = -1
 }
 
@@ -69,14 +75,18 @@ async function listen(row: ReadingItem, i: number) {
     const blob = await api.ttsPreview(text, props.voice)
     if (playing.value !== i) return
     const url = URL.createObjectURL(blob)
+    activeUrl = url
     audio = new Audio(url)
     audio.onended = () => {
-      URL.revokeObjectURL(url)
+      if (activeUrl === url) {
+        URL.revokeObjectURL(url)
+        activeUrl = null
+      }
       if (playing.value === i) playing.value = -1
     }
     await audio.play()
   } catch (error) {
-    playing.value = -1
+    stop()
     ElMessage.error(message(error))
   }
 }

@@ -34,6 +34,7 @@ from typing import Any, Callable
 from urllib.parse import urljoin, urlsplit
 
 from .tts import SynthFn
+from . import net
 from .tts_sentence import (
     SAMPLE_RATE,
     Pacer,
@@ -278,16 +279,19 @@ def _keepalive_request(
     body: bytes | None = None,
     headers: dict[str, str] | None = None,
     timeout: float = REQUEST_TIMEOUT,
+    max_bytes: int = net.DEFAULT_MAX_AUDIO_BYTES,
+    require_https_public: bool = False,
 ) -> bytes:
     """按线程复用 `(scheme, netloc)` 的 HTTP(S) Keep-Alive 连接；旧连接断开时自动重建重试一次。"""
     for _redirect in range(4):
+        net.validate_http_url(
+            url,
+            require_https_non_loopback=require_https_public,
+            block_private_ips=require_https_public,
+        )
         parts = urlsplit(url)
         scheme = parts.scheme.lower()
         netloc = parts.netloc
-        if scheme not in ("http", "https") or not netloc:
-            req = urllib.request.Request(url, data=body, method=method, headers=headers or {})
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return resp.read()
         key = (scheme, netloc)
         target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
         conns = _conn_pool()
@@ -309,7 +313,7 @@ def _keepalive_request(
                 req_headers = {"Connection": "keep-alive", **(headers or {})}
                 conn.request(method, target, body=body, headers=req_headers)
                 resp = conn.getresponse()
-                raw = resp.read()
+                raw = net.read_limited(resp, max_bytes, "千问语音响应")
             except (
                 http.client.RemoteDisconnected,
                 http.client.CannotSendRequest,
@@ -341,7 +345,10 @@ def _keepalive_request(
             if resp.status in (301, 302, 303, 307, 308) and method == "GET":
                 loc = resp.getheader("Location")
                 if loc:
-                    url = urljoin(url, loc)
+                    next_url = urljoin(url, loc)
+                    if net.origin_of(next_url) != net.origin_of(url) and headers:
+                        headers = {k: v for k, v in headers.items() if k.lower() not in ("authorization", "cookie")}
+                    url = next_url
                     break
             if resp.status >= 400:
                 raise urllib.error.HTTPError(
@@ -360,7 +367,14 @@ def _request_bytes(
     body: bytes | None = None,
     headers: dict[str, str] | None = None,
     timeout: float = REQUEST_TIMEOUT,
+    max_bytes: int = net.DEFAULT_MAX_AUDIO_BYTES,
+    require_https_public: bool = False,
 ) -> bytes:
+    net.validate_http_url(
+        url,
+        require_https_non_loopback=require_https_public,
+        block_private_ips=require_https_public and urllib.request.urlopen is _ORIG_URLOPEN,
+    )
     if urllib.request.urlopen is not _ORIG_URLOPEN:
         req = (
             urllib.request.Request(url, data=body, method=method, headers=headers or {})
@@ -368,19 +382,29 @@ def _request_bytes(
             else urllib.request.Request(url)
         )
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.read()
-    return _keepalive_request(url, method=method, body=body, headers=headers, timeout=timeout)
+            return net.read_limited(resp, max_bytes, "千问语音响应")
+    return _keepalive_request(
+        url,
+        method=method,
+        body=body,
+        headers=headers,
+        timeout=timeout,
+        max_bytes=max_bytes,
+        require_https_public=require_https_public,
+    )
 
 
-def _download(url: str, timeout: float) -> bytes:
-    """下载 OSS 上的音频字节；遇到网络瞬断、超时或 5xx 独立重试最多 2 次，避免外层重发 `_post` 重复计费。"""
+def _download(url: str, timeout: float, *, strict_public: bool = True) -> bytes:
+    """下载 OSS 上的音频字节；公网调用仅允许公网 HTTPS，遇到瞬断/5xx 独立重试最多 2 次。"""
     last: Exception | None = None
     for attempt in range(DOWNLOAD_RETRIES + 1):
         try:
-            data = _request_bytes(url, timeout=timeout)
+            data = _request_bytes(url, timeout=timeout, require_https_public=strict_public)
             if not data:
                 raise RuntimeError("千问语音合成下载的音频为空")
             return data
+        except ValueError:
+            raise
         except urllib.error.HTTPError as e:
             if e.code < 500 and e.code not in (408, 429):
                 raise
@@ -455,10 +479,15 @@ def _post(
     out_tok = int(usage_obj.get("output_tokens") or 0)
     usage = TokenUsage(chars, input_tokens=in_tok, output_tokens=out_tok, model=model)
     if audio.get("data"):
-        return base64.b64decode(audio["data"]), usage
+        b64 = str(audio["data"])
+        if len(b64) > net.DEFAULT_MAX_AUDIO_BYTES * 2:
+            raise RuntimeError("千问语音合成返回的音频数据过大")
+        return base64.b64decode(b64), usage
     audio_url = audio.get("url") or output.get("audio_url")
     if audio_url:
-        return _download(str(audio_url), timeout), usage
+        api_host = (urlsplit(target_url).hostname or "").lower()
+        strict_public = not net.is_loopback_host(api_host)
+        return _download(str(audio_url), timeout, strict_public=strict_public), usage
     raise RuntimeError("千问语音合成没有返回音频")
 
 

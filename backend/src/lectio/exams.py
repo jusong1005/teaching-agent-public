@@ -36,7 +36,7 @@ from . import paths
 TYPE_ORDER = tuple(_exercises.TYPE_ORDER if hasattr(_exercises, "TYPE_ORDER") else _exercises.TYPE_LABELS.keys())
 CN_SECTION_NUMS = ("一", "二", "三", "四", "五", "六", "七", "八", "九", "十")
 _BAD_XML = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
-_SAFE_FILENAME = re.compile(r'[\\/:*?"<>|]+')
+_SAFE_FILENAME = re.compile(r'[\\/:*?"<>|\x00-\x1f]+')
 
 
 # ---------------------------------------------------------------- 存储路径与读写
@@ -490,13 +490,18 @@ def generate_exam(
                     elif len(b_raw) < cnt:
                         b_raw.append(q)
                     flip = not flip
-            # 若仍差少量题（仅在允许一定重复率时发生），从 A 中补足 B
-            if len(b_raw) < cnt and need_unique < 2 * cnt:
-                deficit = cnt - len(b_raw)
-                b_ids = {q.get("id") for q in b_raw}
-                reusable = [q for q in a_raw if q.get("id") not in b_ids]
-                rng.shuffle(reusable)
-                b_raw.extend(reusable[:deficit])
+            # 若仍差少量题（仅在允许一定重复率时发生），优先互从对方补足 A/B
+            if need_unique < 2 * cnt:
+                if len(a_raw) < cnt:
+                    a_ids = {q.get("id") for q in a_raw}
+                    reusable = [q for q in b_raw if q.get("id") not in a_ids]
+                    rng.shuffle(reusable)
+                    a_raw.extend(reusable[: cnt - len(a_raw)])
+                if len(b_raw) < cnt:
+                    b_ids = {q.get("id") for q in b_raw}
+                    reusable = [q for q in a_raw if q.get("id") not in b_ids]
+                    rng.shuffle(reusable)
+                    b_raw.extend(reusable[: cnt - len(b_raw)])
             list_a.extend(_snapshot_question(q, sc) for q in a_raw)
             list_b.extend(_snapshot_question(q, sc) for q in b_raw)
 
@@ -1008,11 +1013,11 @@ def export_blueprint_xlsx(exam: dict[str, Any]) -> bytes:
 
 
 def export_xuexitong_paper_xlsx(exam: dict[str, Any], variant: str = "A") -> bytes:
-    """导出本套定稿试卷专用的学习通 19 列导入 Excel。"""
+    """导出本套定稿试卷专用的学习通 20 列导入 Excel（保留试卷题序）。"""
     key, v_obj = _variant_or_raise(exam, variant)
     suffix = f"-{v_obj.get('label') or f'{key}卷'}" if exam.get("abMode") else ""
     catalog_name = f"{exam.get('title', '试卷')}{suffix}"
-    return _exercises.export_xuexitong_xlsx(v_obj["questions"], catalog_name=catalog_name)
+    return _exercises.export_xuexitong_xlsx(v_obj["questions"], catalog_name=catalog_name, preserve_order=True)
 
 
 def export_xuexitong_paper_txt(exam: dict[str, Any], variant: str = "A") -> str:

@@ -841,7 +841,7 @@ async function runValidate() {
   try {
     const res = await api.validateExercises(exportChapterId.value, exportScope.value)
     if (res.ok && !res.warnings.length) {
-      ElMessage.success(`已审核 ${res.total} 道题，学习通导入格式校验全部通过`)
+      ElMessage.success(`已校验 ${res.total} 道题，学习通导入格式校验全部通过`)
       return
     }
     const lines: string[] = [`已校验 ${res.total} 道已审核习题：`]

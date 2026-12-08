@@ -21,12 +21,11 @@ mod imp {
     use std::process::Child;
     use std::sync::OnceLock;
 
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, STILL_ACTIVE};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
     };
-    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 
     /// 作业句柄。**故意从不关闭**：它要活到壳进程结束，由系统替我们关（关的那一刻连带结束后端）。
     struct Job(HANDLE);
@@ -65,38 +64,13 @@ mod imp {
         let Some(job) = job() else { return false };
         unsafe { AssignProcessToJobObject(job, child.as_raw_handle() as HANDLE) != 0 }
     }
-
-    /// 这个进程还在不在
-    pub fn alive(pid: u32) -> bool {
-        unsafe {
-            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-            if handle.is_null() {
-                return false;
-            }
-            let mut code = 0u32;
-            let ok = GetExitCodeProcess(handle, &mut code);
-            CloseHandle(handle);
-            ok != 0 && code == STILL_ACTIVE as u32
-        }
-    }
 }
 
 #[cfg(not(windows))]
 mod imp {
-    use std::process::{Command, Stdio};
-
     pub fn adopt(_child: &std::process::Child) -> bool {
         false
     }
-    pub fn alive(pid: u32) -> bool {
-        Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-    }
 }
 
-pub use imp::{adopt, alive};
+pub use imp::adopt;

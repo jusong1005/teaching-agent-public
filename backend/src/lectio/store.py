@@ -85,6 +85,9 @@ CREATE INDEX IF NOT EXISTS assistant_messages_scope ON assistant_messages(scope,
 """
 
 
+_INIT_CACHE: set[tuple[str, int, int]] = set()
+
+
 def db_path() -> Path:
     """每次现算：测试会把 `paths.STATE_DIR` 指到临时目录。"""
     return paths.STATE_DIR / "agent.db"
@@ -93,18 +96,35 @@ def db_path() -> Path:
 def connect(path: Path | None = None, create: bool = True) -> sqlite3.Connection | None:
     """打开状态库。`create=False` 且库不存在时返回 None（只读查询不该顺手建库）。"""
     target = Path(path) if path else db_path()
-    if not target.exists():
+    existed = target.exists()
+    if not existed:
         if not create:
             return None
         target.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(target), timeout=15)
     conn.row_factory = sqlite3.Row
+    key: tuple[str, int, int] | None = None
+    if existed:
+        try:
+            st = target.stat()
+            if st.st_ino:
+                key = (str(target.resolve()), st.st_ino, st.st_ctime_ns)
+        except OSError:
+            pass
+    if key and key in _INIT_CACHE:
+        return conn
     try:
         conn.execute("PRAGMA journal_mode=WAL")
     except sqlite3.DatabaseError:
         pass
     conn.executescript(SCHEMA)
     _migrate(conn)
+    try:
+        st = target.stat()
+        if st.st_ino:
+            _INIT_CACHE.add((str(target.resolve()), st.st_ino, st.st_ctime_ns))
+    except OSError:
+        pass
     return conn
 
 
@@ -144,10 +164,39 @@ def set_setting(key: str, value: Any) -> None:
             (key, json.dumps(value, ensure_ascii=False)))
 
 
+def update_setting(key: str, updater: Any, default: Any = None) -> Any:
+    """在 `BEGIN IMMEDIATE` 写事务内原子读-改-写一条设置，避免并发更新互相覆盖。"""
+    conn = connect()
+    conn.isolation_level = None
+    with closing(conn):
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+            current = default
+            if row is not None:
+                try:
+                    current = json.loads(row["value"])
+                except ValueError:
+                    current = default
+            updated = updater(current)
+            conn.execute(
+                "INSERT INTO settings(key, value) VALUES(?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, json.dumps(updated, ensure_ascii=False)),
+            )
+            conn.execute("COMMIT")
+            return updated
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+
 # ---------------------------------------------------------------- 成本账本
 
 def record_call(record: dict[str, Any], run_id: str = "", course: str = "") -> None:
     """记一次模型调用。**每次调用完立刻写**，不攒到运行结束。"""
+    from .net import redact_secrets
+
     conn = connect()
     with closing(conn), conn:
         conn.execute(
@@ -160,7 +209,7 @@ def record_call(record: dict[str, Any], run_id: str = "", course: str = "") -> N
                 1 if record.get("ok") else 0, float(record.get("seconds") or 0),
                 int(record.get("prompt_tokens") or 0), int(record.get("completion_tokens") or 0),
                 int(record.get("reasoning_tokens") or 0), float(record.get("cost_cny") or 0),
-                1 if record.get("price_known") else 0, str(record.get("error") or "")[:300],
+                1 if record.get("price_known") else 0, redact_secrets(str(record.get("error") or ""))[:300],
                 int(record.get("cached_tokens") or 0),
             ))
 
@@ -203,6 +252,49 @@ def _usage(where: str, args: tuple) -> dict[str, Any]:
 def course_usage(course: str) -> dict[str, Any]:
     """这门课**所有运行**累计的用量与估算成本。"""
     return _usage("course = ?", (course,))
+
+
+def course_usage_many() -> dict[str, dict[str, Any]]:
+    """一次查出所有课程的累计用量与成本，避免课程列表 N+1 查询。"""
+    conn = connect(create=False)
+    if conn is None:
+        return {}
+    with closing(conn):
+        rows = conn.execute(
+            "SELECT course, model, COUNT(*) AS calls, SUM(1 - ok) AS failed, "
+            "SUM(prompt_tokens) AS p, SUM(completion_tokens) AS c, SUM(reasoning_tokens) AS r, "
+            "SUM(cost_cny) AS cny, SUM(1 - price_known) AS unpriced, SUM(cached_tokens) AS cached "
+            "FROM llm_calls WHERE course != '' GROUP BY course, model"
+        ).fetchall()
+        runs = {
+            row["course"]: int(row["n"] or 0)
+            for row in conn.execute(
+                "SELECT course, COUNT(DISTINCT run_id) AS n FROM llm_calls WHERE course != '' GROUP BY course"
+            ).fetchall()
+        }
+    result: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        cid = row["course"]
+        out = result.setdefault(cid, {
+            "calls": 0, "failed": 0, "promptTokens": 0, "completionTokens": 0,
+            "reasoningTokens": 0, "cachedTokens": 0, "cny": 0.0, "unpricedCalls": 0,
+            "byModel": {}, "runs": runs.get(cid, 0),
+        })
+        out["calls"] += row["calls"]
+        out["failed"] += int(row["failed"] or 0)
+        out["promptTokens"] += int(row["p"] or 0)
+        out["completionTokens"] += int(row["c"] or 0)
+        out["reasoningTokens"] += int(row["r"] or 0)
+        out["cachedTokens"] += int(row["cached"] or 0)
+        out["cny"] += float(row["cny"] or 0)
+        out["unpricedCalls"] += int(row["unpriced"] or 0)
+        out["byModel"][row["model"]] = {
+            "calls": row["calls"], "promptTokens": int(row["p"] or 0),
+            "completionTokens": int(row["c"] or 0), "cny": round(float(row["cny"] or 0), 4),
+        }
+    for out in result.values():
+        out["cny"] = round(out["cny"], 4)
+    return result
 
 
 def run_usage(run_id: str) -> dict[str, Any]:

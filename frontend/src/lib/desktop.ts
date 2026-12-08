@@ -12,6 +12,7 @@
 declare global {
   interface Window {
     __LECTIO_API_BASE__?: string
+    __LECTIO_API_TOKEN__?: string
     __LECTIO_PLATFORM__?: string
     __LECTIO_BACKEND_READY__?: boolean
     __TAURI_INTERNALS__?: unknown
@@ -301,8 +302,8 @@ export async function chooseExportDir(current?: string | null): Promise<string |
   return exportDirCache
 }
 
-/** 课程页的导出 Word / Markdown、打包下载，习题页的导出 Excel */
-const DOWNLOAD_LINK = /\/api\/courses\/[^/]+\/(?:export\/|download\/|exercises\/export)/
+/** 课程/导学/习题/试卷的导出与下载链接 */
+const DOWNLOAD_LINK = /\/api\/(?:courses\/[^/]+\/(?:export\/|download\/|exercises\/export|companion\/export)|exercises\/export|catalog\/courses\/[^/]+\/exams\/[^/]+\/export)/
 
 /**
  * 第一次导出：先问导出位置，再发起下载。

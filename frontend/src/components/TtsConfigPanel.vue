@@ -177,7 +177,7 @@ async function setDefaultVoice(value: unknown) {
   else ElMessage.error('默认音色保存失败')
 }
 
-function setBaseUrl() {
+async function setBaseUrl() {
   const target = activeProvider.value
   if (!target) return
   const url = urlDraft.value.trim()
@@ -187,6 +187,26 @@ function setBaseUrl() {
     return
   }
   if (url === target.baseUrl) return
+  if (target.keySet) {
+    let originChanged = false
+    try {
+      originChanged = new URL(url).origin !== new URL(target.baseUrl).origin
+    } catch {
+      originChanged = true
+    }
+    if (originChanged) {
+      try {
+        await ElMessageBox.confirm(
+          '更换 Base URL 域名会清空该服务商已保存的 API Key，需要重新填写。确定更换吗？',
+          '更换接口地址',
+          { confirmButtonText: '确定更换', cancelButtonText: '取消', type: 'warning' },
+        )
+      } catch {
+        urlDraft.value = target.baseUrl
+        return
+      }
+    }
+  }
   store.updateProvider(target.id, { baseUrl: url })
   ttsTested.value = null
 }

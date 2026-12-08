@@ -37,7 +37,8 @@ const live = useLiveStore()
 const providers = useProviderStore()
 
 const fileInput = ref<HTMLInputElement | null>(null)
-const picked = ref<File | null>(null)
+const pickedFiles = ref<File[]>([])
+const picked = computed(() => pickedFiles.value[0] ?? null)
 const pickedImages = ref<File[]>([])
 const imageChapterName = ref('')
 const dragOver = ref(false)
@@ -45,7 +46,7 @@ const result = ref<ImportResult | null>(null)
 const uploading = ref(false)
 const starting = ref('')
 const error = ref('')
-const hasPicked = computed(() => Boolean(picked.value) || pickedImages.value.length > 0)
+const hasPicked = computed(() => pickedFiles.value.length > 0 || pickedImages.value.length > 0)
 
 /** 时长与语速：导入后直接生成时要用的口径（默认按知识点划分短视频：单知识点 1~3 分钟，不限整章时长；
  *  改成按节 / 按小节分段才有整章目标时长，默认 45 分钟） */
@@ -90,7 +91,7 @@ const ARCHIVE_RE = /\.(zip|7z|rar|tar|tar\.gz|tgz|tar\.bz2|tbz2|tar\.xz|txz)$/i
 const sizeText = computed(() => {
   const bytes = pickedImages.value.length
     ? pickedImages.value.reduce((sum, f) => sum + f.size, 0)
-    : (picked.value?.size ?? 0)
+    : pickedFiles.value.reduce((sum, f) => sum + f.size, 0)
   if (!bytes) return ''
   const mb = bytes / 1024 / 1024
   return mb >= 1 ? `${mb.toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`
@@ -98,6 +99,7 @@ const sizeText = computed(() => {
 
 const pickedTitle = computed(() => {
   if (pickedImages.value.length) return `已选 ${pickedImages.value.length} 张幻灯片图片`
+  if (pickedFiles.value.length > 1) return `已选 ${pickedFiles.value.length} 份课件（${pickedFiles.value[0].name} 等）`
   return picked.value?.name ?? ''
 })
 
@@ -194,15 +196,29 @@ async function handleDesktopDrop(paths: string[]) {
   uploading.value = true
   error.value = ''
   try {
-    const data = images.length
-      ? await api.importLocalImages(images, imageChapterName.value.trim(), to)
-      : await api.importLocal(files[0], to)
+    let data: ImportResult
+    if (images.length) {
+      data = await api.importLocalImages(images, imageChapterName.value.trim(), to)
+    } else if (files.length === 1) {
+      data = await api.importLocal(files[0], to)
+    } else {
+      let curTo = to
+      const items: ImportResult[] = []
+      let first: ImportResult | null = null
+      for (const f of files) {
+        const one = await api.importLocal(f, curTo)
+        if (!first) first = one
+        if (one.catalogCourse?.id) curTo = { courseId: one.catalogCourse.id }
+        items.push(...(one.files ?? [one]))
+      }
+      data = { ...first!, name: `${files.length} 份课件`, files: items }
+    }
     result.value = data
     chapterPath.value = data.files?.[0]?.path ?? data.path
     const allPaths = (data.files ?? [data]).map((f) => f.path).filter(Boolean)
     for (const p of allPaths) queuedPaths.add(p)
     void live.renderImported(allPaths)
-    ElMessage.success(data.files ? `已导入 ${data.name}，拆出 ${data.files.length} 份课件` : `已导入 ${data.name}`)
+    ElMessage.success(data.files ? `已导入 ${data.files.length} 份课件` : `已导入 ${data.name}`)
     emit('imported', data)
   } catch (err) {
     error.value = err instanceof ApiError ? err.message : String(err)
@@ -221,7 +237,7 @@ watch(
     if (open) {
       startedPaths.clear()
       queuedPaths.clear()
-      picked.value = null
+      pickedFiles.value = []
       pickedImages.value = []
       imageChapterName.value = ''
       dragOver.value = false
@@ -245,7 +261,7 @@ function choose() {
 
 function applyFiles(list: FileList | File[] | null | undefined) {
   const files = list ? Array.from(list) : []
-  picked.value = null
+  pickedFiles.value = []
   pickedImages.value = []
   imageChapterName.value = ''
   result.value = null
@@ -261,19 +277,20 @@ function applyFiles(list: FileList | File[] | null | undefined) {
     return
   }
   if (imgs.length > 0 && imgs.length !== files.length) {
-    error.value = '请只选择幻灯片图片，或只选择单个 PPT / PDF / 压缩包，不要混合选择'
+    error.value = '请只选择幻灯片图片，或只选择 PPT / PDF / 压缩包，不要混合选择'
     return
   }
 
-  const file = files[0]
-  picked.value = file
-  if (!ACCEPT_RE.test(file.name)) {
+  const invalid = files.find((f) => !ACCEPT_RE.test(f.name))
+  if (invalid) {
     error.value = '仅支持 .ppt、.pptx、.pdf、幻灯片图片（.png / .jpg / .webp），或课件压缩包'
+    return
   }
-  // 压缩包：没指定课程时按包名新建一门
-  if (ARCHIVE_RE.test(file.name) && !props.course) {
+  pickedFiles.value = files
+  // 单个压缩包：没指定课程时按包名新建一门
+  if (files.length === 1 && ARCHIVE_RE.test(files[0].name) && !props.course) {
     dest.value = NEW_COURSE
-    newCourse.value = file.name.replace(ARCHIVE_RE, '').slice(0, 60)
+    newCourse.value = files[0].name.replace(ARCHIVE_RE, '').slice(0, 60)
   }
 }
 
@@ -303,16 +320,30 @@ async function upload() {
   try {
     const to =
       dest.value === NEW_COURSE ? { newCourse: newCourse.value.trim() } : dest.value !== NO_COURSE ? { courseId: dest.value } : {}
-    const data = pickedImages.value.length
-      ? await api.importImages(pickedImages.value, imageChapterName.value.trim(), to)
-      : await api.importCourseware(picked.value!, to)
+    let data: ImportResult
+    if (pickedImages.value.length) {
+      data = await api.importImages(pickedImages.value, imageChapterName.value.trim(), to)
+    } else if (pickedFiles.value.length === 1) {
+      data = await api.importCourseware(pickedFiles.value[0], to)
+    } else {
+      let curTo = to
+      const items: ImportResult[] = []
+      let first: ImportResult | null = null
+      for (const f of pickedFiles.value) {
+        const one = await api.importCourseware(f, curTo)
+        if (!first) first = one
+        if (one.catalogCourse?.id) curTo = { courseId: one.catalogCourse.id }
+        items.push(...(one.files ?? [one]))
+      }
+      data = { ...first!, name: `${pickedFiles.value.length} 份课件`, files: items }
+    }
     result.value = data
     chapterPath.value = data.files?.[0]?.path ?? data.path
     // 导入成功立刻排队后台渲染画面，不等待关闭弹窗，让老师无需生成讲义也能直接看到 PPT 画面
     const allPaths = (data.files ?? [data]).map((f) => f.path).filter(Boolean)
     for (const p of allPaths) queuedPaths.add(p)
     void live.renderImported(allPaths)
-    ElMessage.success(data.files ? `已导入 ${data.name}，拆出 ${data.files.length} 份课件` : `已导入 ${data.name}`)
+    ElMessage.success(data.files ? `已导入 ${data.files.length} 份课件` : `已导入 ${data.name}`)
     emit('imported', data)
   } catch (err) {
     error.value = err instanceof ApiError ? err.message : String(err)

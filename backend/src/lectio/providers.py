@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlparse
 
-from . import secretbox, store
+from . import net, secretbox, store
 from .config import (
     API_KEY_ENV,
     DEFAULT_BASE_URL,
@@ -114,14 +114,19 @@ def default_thinking(base_url: str) -> str:
     return "off" if any(host == h or host.endswith("." + h) for h in _THINKING_OFF_HOSTS) else "auto"
 
 
-def _load() -> dict[str, Any]:
-    data = store.get_setting(SETTING_KEY) or {}
+def _normalize_settings(raw: Any) -> dict[str, Any]:
+    data = dict(raw) if isinstance(raw, dict) else {}
     data.setdefault("providers", {})
     data.setdefault("roles", {"text": "", "vision": ""})
     data["roles"].setdefault("tts", "")         # 语音合成：2026-11-17 加的，老数据里没有
     saved = data.get("taskThinking") if isinstance(data.get("taskThinking"), dict) else {}
     data["taskThinking"] = {**TASK_THINKING_DEFAULTS,
                             **{k: v for k, v in saved.items() if k in TASK_THINKING_DEFAULTS}}
+    return data
+
+
+def _load() -> dict[str, Any]:
+    data = _normalize_settings(store.get_setting(SETTING_KEY))
     _migrate_deepseek_thinking(data)
     return data
 
@@ -380,7 +385,7 @@ def public_view() -> dict[str, Any]:
         "scriptStyle": _script_style(data),
         "exerciseStyle": _exercise_style(data),
         "setupDone": bool(data.get("setupDone")),
-        "secretStore": "dpapi" if secretbox.available() else "unavailable",
+        "secretStore": secretbox.storage_backend() if secretbox.available() else "unavailable",
         "envKeyPresent": bool(os.environ.get(API_KEY_ENV)),
     }
 
@@ -389,62 +394,86 @@ def sync(providers: list[dict[str, Any]], roles: dict[str, str] | None = None) -
     """用界面上的服务商列表覆盖非机密字段。
 
     - 列表里没有的服务商会被删掉，**连同它的 Key**（老师在界面上删了就是删了）；
-    - 已有服务商的 Key 原样保留——这个接口不碰 Key。
+    - 已有服务商仅在 `baseUrl` 源站（scheme/host/port）未变化时保留原 Key；
+      一旦修改了服务商源站，立即清空已保存的 `keyCipher`/`keyTail`，防止改址窃取密文 Key。
     """
-    data = _load()
-    old = data["providers"]
-    new: dict[str, Any] = {}
+    validated_items: list[tuple[str, str, str, dict[str, Any]]] = []
     for item in providers:
         pid = str(item.get("id") or "").strip()
         if not pid:
             continue
         base_url = str(item.get("baseUrl") or "").strip().rstrip("/")
+        if base_url:
+            net.validate_http_url(base_url)
         # 没传就按地址补默认值（DeepSeek 关）；传了 auto 是老师明确选的「服务端默认」，照存
         thinking = str(item.get("thinking") or default_thinking(base_url)).strip().lower()
         if thinking not in THINKING_MODES:
             raise ValueError(f"thinking 只能是 {' / '.join(THINKING_MODES)}")
-        kept = {k: v for k, v in (old.get(pid) or {}).items() if k in ("keyCipher", "keyTail")}
-        new[pid] = {
-            "name": str(item.get("name") or "").strip()[:80],
-            "baseUrl": base_url,
-            "textModel": str(item.get("textModel") or "").strip(),
-            "visionModel": str(item.get("visionModel") or "").strip(),
-            "ttsModel": str(item.get("ttsModel") or "").strip(),
-            "thinking": thinking,
-            **kept,
-        }
-    data["providers"] = new
-    # 这份列表来自新界面，里面的推理设置都是老师（或新预设）定的：以后不再迁移
-    done = data.get("migrations") if isinstance(data.get("migrations"), list) else []
-    if _MIGRATION_DEEPSEEK_OFF not in done:
-        data["migrations"] = [*done, _MIGRATION_DEEPSEEK_OFF]
-    if roles is not None:
-        data["roles"] = {
-            "text": str(roles.get("text") or ""),
-            "vision": str(roles.get("vision") or ""),
-            # 老界面不传 tts：沿用原来的，别清掉
-            "tts": str((roles.get("tts") if "tts" in roles else data["roles"].get("tts")) or ""),
-        }
-    store.set_setting(SETTING_KEY, data)
+        validated_items.append((pid, base_url, thinking, item))
+
+    def _apply(raw_current: Any) -> dict[str, Any]:
+        data = _normalize_settings(raw_current)
+        old = data["providers"]
+        new: dict[str, Any] = {}
+        for pid, base_url, thinking, item in validated_items:
+            prev = old.get(pid) or {}
+            prev_url = str(prev.get("baseUrl") or "").strip().rstrip("/")
+            same_origin = (not prev_url and not base_url) or (
+                bool(prev_url) and bool(base_url) and net.origin_of(prev_url) == net.origin_of(base_url)
+            )
+            kept = (
+                {k: v for k, v in prev.items() if k in ("keyCipher", "keyTail")}
+                if same_origin
+                else {}
+            )
+            new[pid] = {
+                "name": str(item.get("name") or "").strip()[:80],
+                "baseUrl": base_url,
+                "textModel": str(item.get("textModel") or "").strip(),
+                "visionModel": str(item.get("visionModel") or "").strip(),
+                "ttsModel": str(item.get("ttsModel") or "").strip(),
+                "thinking": thinking,
+                **kept,
+            }
+        data["providers"] = new
+        done = data.get("migrations") if isinstance(data.get("migrations"), list) else []
+        if _MIGRATION_DEEPSEEK_OFF not in done:
+            data["migrations"] = [*done, _MIGRATION_DEEPSEEK_OFF]
+        if roles is not None:
+            data["roles"] = {
+                "text": str(roles.get("text") or ""),
+                "vision": str(roles.get("vision") or ""),
+                # 老界面不传 tts：沿用原来的，别清掉
+                "tts": str((roles.get("tts") if "tts" in roles else data["roles"].get("tts")) or ""),
+            }
+        return data
+
+    store.update_setting(SETTING_KEY, _apply)
     return public_view()
 
 
 def set_key(provider_id: str, api_key: str) -> dict[str, Any]:
     """存（或清掉）一家服务商的 Key。空串 = 清掉。"""
-    data = _load()
-    item = data["providers"].get(provider_id)
-    if item is None:
-        raise KeyError(provider_id)
     value = (api_key or "").strip()
-    if not value:
-        item.pop("keyCipher", None)
-        item.pop("keyTail", None)
-    else:
-        if secretbox.is_ciphertext(value):
-            raise ValueError("收到的是密文，不是 Key")
-        item["keyCipher"] = secretbox.protect(value)
-        item["keyTail"] = secretbox.tail(value)
-    store.set_setting(SETTING_KEY, data)
+    if value and secretbox.is_ciphertext(value):
+        raise ValueError("收到的是密文，不是 Key")
+    cipher = secretbox.protect(value) if value else ""
+    key_tail = secretbox.tail(value) if value else ""
+
+    def _apply(raw_current: Any) -> dict[str, Any]:
+        data = _normalize_settings(raw_current)
+        item = data["providers"].get(provider_id)
+        if item is None:
+            raise KeyError(provider_id)
+        if not value:
+            item.pop("keyCipher", None)
+            item.pop("keyTail", None)
+        else:
+            item["keyCipher"] = cipher
+            item["keyTail"] = key_tail
+        return data
+
+    store.update_setting(SETTING_KEY, _apply)
     return public_view()
 
 
@@ -487,9 +516,9 @@ def tts_engine_of(base_url: str, tts_model: str = "") -> str:
     if parsed.scheme not in ("http", "https") or not host:
         return ""
     if any(host == h or host.endswith("." + h) for h in _ALIYUN_HOSTS):
-        return "qwen"
+        return "qwen" if parsed.scheme == "https" else ""
     if host == _DEEPSEEK_HOST:
-        return "deepseek"
+        return "deepseek" if parsed.scheme == "https" else ""
     if str(tts_model or "").strip():
         return "openai"
     return ""
@@ -866,14 +895,11 @@ def list_models(provider_id: str, timeout: int = 15) -> dict[str, Any]:
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", "replace")
+        with net.safe_urlopen(req, timeout=timeout) as resp:
+            raw = net.read_limited(resp, net.DEFAULT_MAX_JSON_BYTES, "模型列表响应").decode("utf-8", "replace")
         payload = json.loads(raw)
     except urllib.error.HTTPError as e:
-        try:
-            detail = e.read()[:240].decode("utf-8", "ignore").strip()
-        except Exception:
-            detail = ""
+        detail = net.read_error_body(e)[:240].decode("utf-8", "ignore").strip()
         return failed(_plain_error(f"HTTP {e.code} {detail}".strip()))
     except Exception as e:
         return failed(_plain_error(str(e)))
@@ -912,11 +938,12 @@ _ERROR_HINTS = (("image_url", "该模型不支持读图，请换视觉模型"),
 
 
 def _plain_error(message: str) -> str:
-    """把上游的报错翻成老师看得懂的一句话，原文附在后面。"""
+    """把上游的报错翻成老师看得懂的一句话，原文脱敏后附在后面。"""
+    clean = net.redact_secrets(message)
     for needle, hint in _ERROR_HINTS:
-        if needle in message:
-            return f"{hint}（{message[:160]}）"
-    return message[:200]
+        if needle in clean:
+            return f"{hint}（{clean[:160]}）"
+    return clean[:200]
 
 
 def _short_reason(message: str) -> str:

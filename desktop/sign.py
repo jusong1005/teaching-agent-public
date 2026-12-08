@@ -120,8 +120,34 @@ def write_config(config_path: Path = CONFIG, default_key_path: Path | None = Non
     return config_path
 
 
-def extract_readme_notes(version: str, readme_path: Path | None = None) -> str:
-    """从 README.md「版本记录」提取指定版本号（如 0.3.3）的真实更新条目，供弹窗直接展示。"""
+def _compact_note_line(text: str, max_chars: int = 44) -> str:
+    """将 README 里的详细条目提炼为适合软件内更新弹窗阅读的一句话摘要。"""
+    clean = re.sub(r"\*\*(.+?)\*\*", r"\1", text).replace("`", "").strip()
+    clean = re.sub(r"\s+", " ", clean).rstrip("；;。")
+    if len(clean) <= max_chars:
+        return clean
+    # 长条目先去掉补充括号说明，再优先取首分句
+    short = re.sub(r"（[^（）]*）|\([^()]*\)", "", clean).strip().rstrip("；;，,。")
+    if len(short) <= max_chars:
+        return short
+    first = re.split(r"[；;。]|，(?:并|同时|支持|彻底|避免)", short, maxsplit=1)[0].strip().rstrip("，,：:")
+    if 6 <= len(first) <= max_chars:
+        return first
+    if "：" in short:
+        head = short.split("：", 1)[0].strip()
+        if 4 <= len(head) <= max_chars:
+            return head
+    return short[: max_chars - 1].rstrip("，,、：: ") + "…"
+
+
+def extract_readme_notes(
+    version: str,
+    readme_path: Path | None = None,
+    *,
+    max_items: int = 4,
+    max_chars: int = 44,
+) -> str:
+    """从 README.md「版本记录」提取指定版本号（如 0.3.3）的精简更新条目，供弹窗直接展示。"""
     target = readme_path if readme_path is not None else (HERE.parent / "README.md")
     if not target.is_file():
         return ""
@@ -138,11 +164,12 @@ def extract_readme_notes(version: str, readme_path: Path | None = None) -> str:
                 collecting = True
             continue
         if re.match(r"^\s{2,}-\s+", line):
-            text = re.sub(r"^\s{2,}-\s+", "", line).strip()
-            text = re.sub(r"\*\*(.+?)\*\*", r"\1", text).replace("`", "")
-            text = text.rstrip("；;。")
+            raw = re.sub(r"^\s{2,}-\s+", "", line).strip()
+            text = _compact_note_line(raw, max_chars=max_chars)
             if text:
                 bullets.append(f"• {text}")
+                if len(bullets) >= max_items:
+                    break
         elif line.strip():
             break
     return "\n".join(bullets)

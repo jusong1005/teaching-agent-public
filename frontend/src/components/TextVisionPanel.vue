@@ -243,7 +243,7 @@ function onSplitVisionToggle(val: string | number | boolean) {
   }
 }
 
-function setBaseUrl(id: string, draft: string, fallback: string, resetDraft: (v: string) => void) {
+async function setBaseUrl(id: string, draft: string, fallback: string, resetDraft: (v: string) => void) {
   const url = draft.trim()
   if (!url) {
     resetDraft(fallback)
@@ -251,6 +251,27 @@ function setBaseUrl(id: string, draft: string, fallback: string, resetDraft: (v:
     return
   }
   if (url === fallback) return
+  const item = store.items.find((p) => p.id === id)
+  if (item?.keySet) {
+    let originChanged = false
+    try {
+      originChanged = new URL(url).origin !== new URL(fallback).origin
+    } catch {
+      originChanged = true
+    }
+    if (originChanged) {
+      try {
+        await ElMessageBox.confirm(
+          '更换 Base URL 域名会清空该服务商已保存的 API Key，需要重新填写。确定更换吗？',
+          '更换接口地址',
+          { confirmButtonText: '确定更换', cancelButtonText: '取消', type: 'warning' },
+        )
+      } catch {
+        resetDraft(fallback)
+        return
+      }
+    }
+  }
   store.updateProvider(id, { baseUrl: url })
   if (id === textId.value) llmTested.value = null
   if (id === visionId.value) visionTested.value = null

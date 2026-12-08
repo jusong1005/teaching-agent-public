@@ -157,7 +157,7 @@ def find_ffmpeg() -> str | None:
     最后那条是给桌面端用的：用户不该为了这个去装系统级工具。
     """
     env = os.environ.get("FFMPEG_BINARY")
-    if env and Path(env).exists():
+    if env and Path(env).is_file():
         return env
 
     found = shutil.which("ffmpeg")
@@ -319,11 +319,17 @@ def subtitle_filter(srt_path: str | Path,
 
     `style` 传 `none` 就用 libass 默认样式（实测在深色底上几乎看不清）。
     """
-    p = str(Path(srt_path).resolve()).replace("\\", "/").replace(":", r"\:")
+    p = (
+        str(Path(srt_path).resolve())
+        .replace("\\", "/")
+        .replace(":", r"\:")
+        .replace("'", r"\'")
+    )
     out = f"subtitles=filename='{p}'"
     if style and style.lower() != SUBTITLE_STYLE_NONE:
-        # force_style 里的逗号靠单引号保护
-        out += f":force_style='{style}'"
+        # force_style 里的逗号靠单引号保护，同时剥除单引号与换行防止注入滤镜参数
+        safe_style = style.replace("'", "").replace("\r", "").replace("\n", "")
+        out += f":force_style='{safe_style}'"
     return out
 
 
@@ -380,7 +386,8 @@ def write_concat_list(pairs: Sequence[tuple[str | Path, str | Path]],
     """
     lines = []
     for clip, _ in pairs:
-        p = str(Path(clip).resolve()).replace("\\", "/")
+        p = str(Path(clip).resolve()).replace("\\", "/").replace("\r", "").replace("\n", "")
+        p = p.replace("'", r"'\''")
         lines.append(f"file '{p}'")
     target = Path(path)
     target.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -464,19 +471,18 @@ def export_page_clip(
         code, _, err = run(mux_subtitle_command(ffmpeg, src, srt, out))
     else:
         tmp = out.with_suffix(".cut.mp4")
-        code, _, err = run(cut_command(ffmpeg, video, start, seconds, tmp))
-        if code != 0 or not tmp.exists():
-            got.error = (err or f"切片段失败，退出码 {code}")[-300:]
-            return got
-        if has_subs:
-            code, _, err = run(mux_subtitle_command(ffmpeg, tmp, srt, out))
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
-        else:
-            tmp.replace(out)
-            code = 0
+        try:
+            code, _, err = run(cut_command(ffmpeg, video, start, seconds, tmp))
+            if code != 0 or not tmp.exists():
+                got.error = (err or f"切片段失败，退出码 {code}")[-300:]
+                return got
+            if has_subs:
+                code, _, err = run(mux_subtitle_command(ffmpeg, tmp, srt, out))
+            else:
+                os.replace(tmp, out)
+                code = 0
+        finally:
+            tmp.unlink(missing_ok=True)
 
     if code != 0 or not out.exists() or out.stat().st_size == 0:
         got.error = (err or f"导出失败，退出码 {code}")[-300:]
@@ -603,11 +609,14 @@ Runner = Callable[[list[str]], "tuple[int, str, str]"]
 
 
 def subprocess_runner(cmd: list[str]) -> tuple[int, str, str]:
-    # 不弹黑框：桌面版的任务进程没有控制台，Windows 会给每次 ffmpeg 调用新开一个窗口
-    proc = subprocess.run(cmd, capture_output=True, text=True,
-                          encoding="utf-8", errors="replace",
-                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    return proc.returncode, proc.stdout or "", proc.stderr or ""
+    # 不弹黑框，并设 10 分钟超时防止畸形媒体令 ffmpeg 无限挂起
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=600,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return proc.returncode, proc.stdout or "", proc.stderr or ""
+    except subprocess.TimeoutExpired:
+        return 124, "", "ffmpeg 执行超时（>600s）"
 
 
 def file_digest(path: str | Path, chunk: int = 1 << 20) -> str:
@@ -628,7 +637,7 @@ def file_digest(path: str | Path, chunk: int = 1 << 20) -> str:
 def clip_hash(image: str | Path, audio: str | Path, fps: int,
               audio_bitrate: str, crf: int, duration: float | None = None,
               subtitle: str | Path | None = None, encoder: str = "",
-              title_bar: str = "") -> str:
+              title_bar: str = "", subtitle_style: str = "") -> str:
     """片段的指纹：图片内容 + 音频内容 + 编码参数（+ 烧进去的字幕 + 顶部标题条）。
 
     `encoder` 是 `encoder_signature()` 的结果。`render_video` 总会传它，
@@ -649,9 +658,11 @@ def clip_hash(image: str | Path, audio: str | Path, fps: int,
     if duration and duration > 0:
         h.update(f"|{duration:.3f}".encode())
     if subtitle:
-        # 字幕改了也要重做片段 —— 它是烧进画面的，属于画面内容
+        # 字幕内容或样式改了都要重做片段 —— 它是烧进画面的，属于画面内容
         h.update(b"|burn:")
         h.update(file_digest(subtitle).encode())
+        if subtitle_style and subtitle_style != DEFAULT_SUBTITLE_STYLE:
+            h.update(f"|style:{subtitle_style}".encode("utf-8"))
     if encoder:
         # 编码器和档位：拼接是 -c copy，参数不同的片段不能拼在一起，所以参数一变就要重做
         h.update(f"|enc:{encoder}".encode())
@@ -961,7 +972,7 @@ def render_video(
         right_title = page_labels.get(page, "") if title_bar else ""
         tb_key = f"{left_title}|{right_title}" if title_bar else ""
         digest = clip_hash(image, audio, fps, audio_bitrate, crf, seconds, burn_srt,
-                           encoder=signature, title_bar=tb_key)
+                           encoder=signature, title_bar=tb_key, subtitle_style=subtitle_style)
         clip.hash = digest
         target = clips_dir / f"clip_{page:03d}.mp4"
         entry = old.get(str(page))
@@ -1022,11 +1033,7 @@ def render_video(
         muxed = out_dir / (Path(name).stem + ".sub.mp4" if name else "video.sub.mp4")
         code, _, err = run(mux_subtitle_command(ffmpeg, final, all_srt, muxed))
         if code == 0 and muxed.exists() and muxed.stat().st_size > 0:
-            try:
-                final.unlink()                 # 用带字幕的替换掉不带字幕的
-            except OSError:
-                pass
-            muxed.replace(final)
+            os.replace(muxed, final)
             report.subtitle_file = str(all_srt)
         else:
             report.subtitle_error = (err or f"封装字幕失败，退出码 {code}")[-200:]
@@ -1094,12 +1101,14 @@ def _save_index(path: Path, report: VideoReport, fps: int,
             "seconds": round(c.seconds, 2),
             "file": Path(c.path).name,
         }
-    path.write_text(json.dumps(
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(
         {"fps": fps, "audio_bitrate": audio_bitrate, "crf": crf,
          "encoder": report.encoder,
          "subtitle_mode": report.subtitle_mode,
          "total_seconds": round(report.total_seconds, 1), "items": items},
         ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def _subtitle_label(report: VideoReport) -> str:
@@ -1161,7 +1170,7 @@ def render_markdown(report: VideoReport, title: str) -> str:
 
 # ---------------------------------------------------------------- 学习通按节/按知识点分组视频
 
-_FILENAME_BAD = re.compile(r'[\\/:*?"<>|\r\n\t]+')
+_FILENAME_BAD = re.compile(r'[\\/:*?"<>|\'\x00-\x1f]+')
 GROUP_MODES = ("section", "point")
 
 
@@ -1188,7 +1197,8 @@ def _load_audio_spans(directory: Path) -> dict[int, tuple[float, float]]:
     """读取每页在整章视频里的 `(起点秒, 时长秒)`。取自真实时间轴 `audio/manifest.json` 或 `clips/index.json`。"""
     directory = Path(directory)
     durations: dict[int, float] = {}
-    for rel in ("audio/manifest.json", "clips/index.json"):
+    # 优先以 clips/index.json（实际拼进 video.mp4 的真实片段时间轴）为准，避免缺页导致裁剪偏移
+    for rel in ("clips/index.json", "audio/manifest.json"):
         path = directory / rel
         try:
             data = json.loads(path.read_text(encoding="utf-8"))

@@ -770,19 +770,21 @@ function buildPolarRadialCurve(
   y2: number,
   r2: number,
   theta2: number,
-  c1T = 0.42,
-  c2T = 0.62,
+  c1T = 0.36,
+  c2T = 0.64,
 ) {
   let dTheta = theta2 - theta1
   while (dTheta > Math.PI) dTheta -= Math.PI * 2
   while (dTheta < -Math.PI) dTheta += Math.PI * 2
   const absD = Math.abs(dTheta)
-  const c2Factor = absD > 0.45 ? 0.82 : 0.96
+  const c1Factor = absD > 0.35 ? Math.min(0.24, (absD - 0.35) * 0.28) : 0
+  const c2Factor = absD > 0.45 ? 0.82 : 0.94
   const rC1 = r1 + (r2 - r1) * c1T
   const rC2 = r1 + (r2 - r1) * c2T
+  const thetaC1 = theta1 + dTheta * c1Factor
   const thetaC2 = theta1 + dTheta * c2Factor
-  const c1x = Math.cos(theta1) * rC1
-  const c1y = Math.sin(theta1) * rC1
+  const c1x = Math.cos(thetaC1) * rC1
+  const c1y = Math.sin(thetaC1) * rC1
   const c2x = Math.cos(thetaC2) * rC2
   const c2y = Math.sin(thetaC2) * rC2
   return {
@@ -869,7 +871,6 @@ function resolveProgressiveRing1Labels(
   edges: RadialEdge[],
 ) {
   const obstacles: RadialBox[] = []
-  obstacles.push({ x: -(R0 + 18), y: -(R0 + 18), w: (R0 + 18) * 2, h: (R0 + 18) * 2 })
   ring1Nodes.forEach((n) => obstacles.push({ x: n.x - 16, y: n.y - 16, w: 32, h: 32 }))
   laterNodes.forEach((n) => {
     obstacles.push({ x: n.x - 14, y: n.y - 12, w: 28, h: 24 })
@@ -917,8 +918,11 @@ function resolveProgressiveRing1Labels(
       const by = ly - h / 2
       const box: RadialBox = { x: bx, y: by, w, h }
       let pen = ci * 6
-      obstacles.forEach((o, oi) => {
-        if (boxesOverlap(box, o)) pen += (oi === 0 ? 100000 : 1400) + boxesOverlapArea(box, o) * 5
+      const nearX = Math.max(box.x, Math.min(0, box.x + box.w))
+      const nearY = Math.max(box.y, Math.min(0, box.y + box.h))
+      if (Math.hypot(nearX, nearY) < R0 + 12) pen += 100000
+      obstacles.forEach((o) => {
+        if (boxesOverlap(box, o)) pen += 1400 + boxesOverlapArea(box, o) * 5
       })
       for (const p of placed) {
         if (boxesOverlap(box, p.box)) pen += 5000 + boxesOverlapArea(box, p.box) * 5
@@ -1250,12 +1254,13 @@ function buildProgressiveRadialScene(
   const R1 = r1Base
 
   const r1Angles: number[] = []
-  const rightHalfSpan = rightCount <= 4 ? 60 : 66
+  const hemiHalfSpan = (cnt: number) => (cnt <= 1 ? 0 : cnt === 2 ? 32 : cnt === 3 ? 44 : cnt === 4 ? 54 : 62)
+  const rightHalfSpan = hemiHalfSpan(rightCount)
   for (let i = 0; i < rightCount; i++) {
     const deg = rightCount === 1 ? 0 : -rightHalfSpan + ((rightHalfSpan * 2) * i) / (rightCount - 1)
     r1Angles.push((deg * Math.PI) / 180)
   }
-  const leftHalfSpan = leftCount <= 3 ? 48 : 60
+  const leftHalfSpan = hemiHalfSpan(leftCount)
   for (let i = 0; i < leftCount; i++) {
     const deg = leftCount === 1 ? 180 : -(180 - leftHalfSpan) - ((leftHalfSpan * 2) * i) / (leftCount - 1)
     r1Angles.push((deg * Math.PI) / 180)
@@ -1334,18 +1339,20 @@ function buildProgressiveRadialScene(
     if (!parentRaw || !parentPlaced || !parentRaw.children.length) break
 
     const kids = parentRaw.children
-    const Rd = Math.max(prevR + 146, Math.ceil((kids.length * 25) / (2 * 0.86)))
+    const Rd = Math.max(prevR + 146, Math.ceil((kids.length * 25) / (2 * 0.88)))
     prevR = Rd
     const side = parentPlaced.side
-    const maxY = 0.86 * Rd
+    const maxY = 0.88 * Rd
     const rowGap = kids.length <= 1 ? 0 : Math.min(44, Math.max(25, (2 * maxY) / (kids.length - 1)))
     const totalSpan = (kids.length - 1) * rowGap
-    let y0 = parentPlaced.y - totalSpan / 2
+    // 沿父节点径向射线投影到外环半径 Rd，确保子节点扇区与父节点共轴对称展开
+    const yProjected = Math.sin(parentPlaced.theta) * Rd
+    let y0 = yProjected - totalSpan / 2
     if (y0 < -maxY) y0 = -maxY
     if (y0 + totalSpan > maxY) y0 = maxY - totalSpan
 
     const ringNodes: RadialRingNode[] = kids.map((kid, kIdx) => {
-      const y = kids.length === 1 ? Math.max(-maxY, Math.min(maxY, parentPlaced.y)) : y0 + kIdx * rowGap
+      const y = kids.length === 1 ? Math.max(-maxY, Math.min(maxY, yProjected)) : y0 + kIdx * rowGap
       const x = side * Math.sqrt(Math.max(0, Rd * Rd - y * y))
       const theta = Math.atan2(y, x)
       const isExpanded = d < maxVisibleRing && path[d - 1] === kid.id
@@ -1416,7 +1423,7 @@ function buildProgressiveRadialScene(
     rings.push({ depth: d, r: Rd, nodes: ringNodes, isOuterFresh: d === maxVisibleRing })
 
     ringNodes.forEach((child, idx) => {
-      const c = buildPolarRadialCurve(parentPlaced.x, parentPlaced.y, parentPlaced.r, parentPlaced.theta, child.x, child.y, Rd, child.theta, 0.42, 0.62)
+      const c = buildPolarRadialCurve(parentPlaced.x, parentPlaced.y, parentPlaced.r, parentPlaced.theta, child.x, child.y, Rd, child.theta, 0.36, 0.64)
       edges.push({
         id: `p${d}-${idx}`,
         depth: d,
@@ -1429,14 +1436,15 @@ function buildProgressiveRadialScene(
       })
     })
 
-    const angles = ringNodes.map((n) => hemiAngle(n.theta, side))
+    const parentHemi = hemiAngle(parentPlaced.theta, side)
+    const angles = [parentHemi, ...ringNodes.map((n) => hemiAngle(n.theta, side))]
     const aMin = Math.min(...angles)
     const aMax = Math.max(...angles)
     sectors.push({
       key: `psec-${d}`,
       groupId: parentPlaced.groupId,
       color: parentPlaced.color,
-      nebulaD: buildAnnularSector(parentPlaced.r + 6, Rd - 6, aMin - 0.04, aMax + 0.04),
+      nebulaD: buildAnnularSector(parentPlaced.r + 4, Rd - 6, aMin - 0.035, aMax + 0.035),
       arcD: '',
     })
   }

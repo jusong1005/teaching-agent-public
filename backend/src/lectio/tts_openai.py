@@ -22,6 +22,7 @@ from typing import Any, Callable
 from urllib.parse import urlparse
 
 from .tts import SynthFn
+from . import net
 from .tts_sentence import (
     TtsHttpError,
     billed_chars,
@@ -155,18 +156,15 @@ def _request_once(
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = resp.read()
+        with net.safe_urlopen(req, timeout=timeout) as resp:
+            data = net.read_limited(resp, net.DEFAULT_MAX_AUDIO_BYTES, "通用语音合成响应")
             ctype = (resp.headers.get("Content-Type") or "").lower()
             if "application/json" in ctype and data.lstrip().startswith(b"{"):
-                msg = data[:300].decode("utf-8", "ignore")
+                msg = net.redact_secrets(data[:300].decode("utf-8", "ignore"))
                 raise TtsHttpError(400, f"通用语音合成返回了 JSON 而非音频：{msg}")
             return data
     except urllib.error.HTTPError as e:
-        try:
-            detail = e.read()[:300].decode("utf-8", "ignore")
-        except Exception:
-            detail = ""
+        detail = net.redact_secrets(net.read_error_body(e)[:300].decode("utf-8", "ignore"))
         raise TtsHttpError(e.code, f"通用语音合成 HTTP {e.code}：{detail}".strip()) from None
 
 

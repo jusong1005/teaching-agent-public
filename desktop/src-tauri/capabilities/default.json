@@ -21,7 +21,6 @@
       ]
     },
     "dialog:allow-open",
-    "clipboard-manager:allow-write-text",
-    "updater:default"
+    "clipboard-manager:allow-write-text"
   ]
 }

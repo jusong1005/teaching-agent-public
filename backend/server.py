@@ -34,7 +34,9 @@
 from __future__ import annotations
 
 import argparse
+import hmac
 import json
+import math
 import os
 import re
 import sys
@@ -42,6 +44,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -78,7 +81,7 @@ from jobs import _load_sources as _job_sources  # noqa: E402
 # ---------------------------------------------------------------- 常量
 
 #: 与 pyproject.toml 的 version 保持一致（桌面壳用它判断要不要提示"后端要重启"）
-__version__ = "0.3.10"
+__version__ = "0.3.11"
 SERVICE = "lectio"
 DEFAULT_PORT = 8765
 STARTED_AT = time.time()
@@ -104,6 +107,8 @@ MAX_IMPORT_MB = 400
 
 app = Flask(__name__)
 app.json.ensure_ascii = False
+app.config["MAX_CONTENT_LENGTH"] = (MAX_IMPORT_MB + 16) * 1024 * 1024
+_COURSE_OP_LOCK = threading.Lock()
 
 _REQ_LOG: list[dict[str, Any]] = []
 
@@ -311,8 +316,14 @@ def _slides_from_zip(archive: Path) -> list[Path]:
 
         def writer(info):
             def write(target: Path) -> None:
+                limit = MAX_IMPORT_MB * 1024 * 1024
+                written = 0
                 with zf.open(info) as src, open(target, "wb") as dst:
-                    shutil.copyfileobj(src, dst, 1024 * 1024)
+                    while chunk := src.read(1024 * 1024):
+                        written += len(chunk)
+                        if written > limit:
+                            abort(413, description=f"压缩包里的「{info.filename}」超过 {MAX_IMPORT_MB} MB")
+                        dst.write(chunk)
             return write
 
         return [_place_slide(name, info.file_size, writer(info))
@@ -350,9 +361,17 @@ def _slides_with_tar(archive: Path) -> list[Path]:
         # 某个模式在包里一个都没匹配到时 tar 也会返回非 0，所以不看返回码，看解出了什么
         done = subprocess.run(cmd, capture_output=True, timeout=900,
                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        found = sorted((p for p in staging.rglob("*")
-                        if p.is_file() and _is_slide_name(str(p.relative_to(staging)))),
-                       key=lambda p: p.name)
+        staging_resolved = staging.resolve()
+        found = []
+        for p in sorted(staging.rglob("*"), key=lambda x: x.name):
+            if p.is_symlink() or not p.is_file():
+                continue
+            try:
+                p.resolve().relative_to(staging_resolved)
+            except (OSError, ValueError):
+                continue
+            if _is_slide_name(str(p.relative_to(staging))):
+                found.append(p)
         if not found and done.returncode != 0:
             detail = done.stderr.decode("utf-8", errors="replace").strip().splitlines()
             reason = next((line for line in detail if "Not found in archive" not in line), "")
@@ -377,7 +396,16 @@ def _images_from_zip(archive: Path, chapter_name: str) -> list[Path]:
         if not members:
             return []
         _check_sizes([(name, info.file_size) for name, info in members])
-        items = [(name, zf.read(info)) for name, info in members]
+        limit = MAX_IMPORT_MB * 1024 * 1024
+        items = []
+        total = 0
+        for name, info in members:
+            with zf.open(info) as src:
+                raw = src.read(limit - total + 1)
+            total += len(raw)
+            if total > limit:
+                abort(413, description=f"压缩包内图片总大小超过 {MAX_IMPORT_MB} MB")
+            items.append((name, raw))
     return [_pack_images_to_pdf(items, chapter_name)]
 
 
@@ -525,15 +553,15 @@ def _cost_estimate(report: dict[str, Any]) -> dict[str, Any]:
     return cost_mod.estimate_cost(report)
 
 
-def _course_cost(course: str, report: dict[str, Any]) -> dict[str, Any]:
+def _course_cost(course: str, report: dict[str, Any], usage: dict[str, Any] | None = None) -> dict[str, Any]:
     """这门课花了多少：优先读成本账本（**所有运行累计**），没有记录再退回 report.json。
 
     `report.json` 只记最后一次运行：整章跑完后再点一次生成，全部命中缓存，
     它里面的 token 就从九万变成几百，界面上的成本跟着"变便宜"。账本是每次调用即时追加的。
     账本上线之前生成的课没有账本记录，那些仍按 report.json 估，`source` 字段标明出处。
     """
-    usage = store.course_usage(course)
-    if not usage["calls"]:
+    usage = usage if usage is not None else store.course_usage(course)
+    if not usage.get("calls"):
         return {**cost_mod.estimate_cost(report), "source": "report", "runs": 0, "unpricedCalls": 0}
     return {
         "cny": usage["cny"],
@@ -573,7 +601,7 @@ def _pages_of(report: dict[str, Any]) -> list[dict[str, Any]]:
     return slides if isinstance(slides, list) else []
 
 
-def _review_flags(directory: Path) -> list[dict[str, Any]]:
+def _review_flags(directory: Path, report: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     """质量自检产出的 `待复核清单.md` → 结构化条目（这是真实的"需要留意的页"）。
 
     格式：
@@ -603,7 +631,7 @@ def _review_flags(directory: Path) -> list[dict[str, Any]]:
                 label, text = detail_match.group(1), detail_match.group(2).strip()
                 if text and text != "无":
                     flags[-1]["detail"] = (flags[-1]["detail"] + f" {label}：{text}").strip()
-    flags.extend(_contract_flags(directory))
+    flags.extend(_contract_flags(directory, report=report))
     flags.sort(key=lambda f: int(f["page"]))
     for flag in flags:
         flag["id"] = _flag_id(flag)
@@ -664,12 +692,12 @@ def _stage_seconds_view(raw: Any) -> dict[str, Any]:
 _PAUSE_OVERFLOW_RE = re.compile(r"^停顿标记有\s*\d+\s*个")
 
 
-def _contract_flags(directory: Path) -> list[dict[str, Any]]:
+def _contract_flags(directory: Path, report: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     """重写一次后仍不合输出规则的页（`report.json` 的 `contract_issues`）→ 待复核条目。
 
     跳过 `script_check`（成稿检查已自动删句/重写）和停顿标记超限（次要格式项，新生成已自动收敛）。
     """
-    report = _read_json(directory / "report.json") or {}
+    report = report if report is not None else (_read_json(directory / "report.json") or {})
     flags: list[dict[str, Any]] = []
     for slide in _pages_of(report):
         issues = slide.get("contract_issues")
@@ -721,7 +749,7 @@ def _shortfall_seconds(pacing: dict[str, Any]) -> float:
     return max(0.0, minutes * 60 - total)
 
 
-def _course_summary(directory: Path) -> dict[str, Any]:
+def _course_summary(directory: Path, usage_map: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
     report = _read_json(directory / "report.json") or {}
     pacing = _read_json(directory / "pacing.json") or {}
     pages_raw = _pages_of(report)
@@ -745,7 +773,10 @@ def _course_summary(directory: Path) -> dict[str, Any]:
     if not seconds:
         seconds = sum(float(p.get("seconds") or 0) for p in pacing_pages) or float(report.get("total_seconds") or 0)
 
-    flags = _open_flags(directory)
+    all_flags = _review_flags(directory, report=report)
+    done_flags = _resolved_ids(directory)
+    flags = [f for f in all_flags if f["id"] not in done_flags]
+    resolved_flags = [{**f, "resolvedAt": done_flags[f["id"]]} for f in all_flags if f["id"] in done_flags]
     declared_rate = float(pacing.get("chars_per_min") or 0) or None
     kp_manifest = _read_json(directory / "videos" / "manifest.json") or {}
     raw_min_sec = kp_manifest.get("minSeconds") if isinstance(kp_manifest, dict) else None
@@ -798,7 +829,7 @@ def _course_summary(directory: Path) -> dict[str, Any]:
         "failedPages": len(report.get("failed") or []) or sum(1 for s in pages_raw if s.get("error")),
         "usedVision": int(report.get("used_vision") or 0) if isinstance(report.get("used_vision"), int) else sum(1 for s in pages_raw if s.get("used_vision")),
         "reviewFlags": flags,
-        "reviewResolved": _resolved_flags(directory),
+        "reviewResolved": resolved_flags,
         "reviewPages": sorted({f["page"] for f in flags}),
         "artifacts": {
             "notes": (directory / "notes.md").exists() or notes_dir_count > 0,
@@ -817,7 +848,10 @@ def _course_summary(directory: Path) -> dict[str, Any]:
             "videoMb": round(video.stat().st_size / 1024 / 1024, 1) if video.exists() else 0,
             "reviewList": (directory / "待复核清单.md").exists(),
         },
-        "cost": _course_cost(directory.name, report),
+        "cost": _course_cost(
+            directory.name, report,
+            usage=(usage_map.get(directory.name, {}) if usage_map is not None else None),
+        ),
         "modifiedAt": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(directory.stat().st_mtime)),
         # 只预检过（有 pages.json / 文字层，但还没生成讲义与讲稿）
         "preflightOnly": bool(preflight) and not (directory / "notes.md").exists(),
@@ -1014,8 +1048,11 @@ def _image_url(image_path: Any) -> str | None:
 
 
 def _image_path(image_path: Any) -> str:
-    """渲染图在磁盘上的位置（「在文件夹中打开」用）；数据目录搬过家时换算到新位置。没有图是空串。"""
-    return paths.relocated_str(str(image_path)) if image_path else ""
+    """渲染图在磁盘上的位置（「在文件夹中打开」用）；仅允许工作区内的有效路径。"""
+    if not image_path:
+        return ""
+    moved = paths.relocate_within_root(str(image_path))
+    return str(moved) if moved is not None else ""
 
 
 def _audio_url(directory: Path, index: int) -> str | None:
@@ -1094,10 +1131,14 @@ def _backup_notes(directory: Path, index: int, previous: str) -> Path | None:
 
 
 def _atomic_write(target: Path, text: str) -> None:
-    """写临时文件再 os.replace —— 断在半路也不会留下半个讲义。"""
-    tmp = target.with_name(target.name + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, target)
+    """写唯一临时文件再 os.replace —— 断在半路或并发写都不会留下半个讲义。"""
+    tmp = target.with_name(f"{target.name}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, target)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _notes_stats(
@@ -1369,11 +1410,38 @@ DEFAULT_ORIGINS = (
     "http://tauri.localhost",
     "https://tauri.localhost",
 )
+_PACKAGED_ORIGINS = (
+    "tauri://localhost",
+    "http://tauri.localhost",
+    "https://tauri.localhost",
+)
+#: 桌面壳通过环境变量注入的实例共享令牌；设置后除最小 `/api/health` 与预检外一律强制校验
+API_TOKEN_ENV = "LECTIO_API_TOKEN"
+API_TOKEN_HEADER = "X-Lectio-Token"
+
+
+def _expected_api_token() -> str:
+    return os.environ.get(API_TOKEN_ENV, "").strip()
+
+
+def _request_authenticated() -> bool:
+    expected = _expected_api_token()
+    if not expected:
+        return True
+    got = (request.headers.get(API_TOKEN_HEADER) or "").strip()
+    if not got and request.method == "GET" and (
+        request.path.startswith("/files/")
+        or "/export" in request.path
+        or "/download/" in request.path
+    ):
+        got = (request.args.get("token") or "").strip()
+    return bool(got) and hmac.compare_digest(got, expected)
 
 
 def allowed_origins() -> set[str]:
+    base = _PACKAGED_ORIGINS if paths.FROZEN else DEFAULT_ORIGINS
     extra = os.environ.get("LECTIO_ORIGINS", "")
-    return set(DEFAULT_ORIGINS) | {o.strip().rstrip("/") for o in extra.split(",") if o.strip()}
+    return set(base) | {o.strip().rstrip("/") for o in extra.split(",") if o.strip()}
 
 
 def _host_name(host: str) -> str:
@@ -1386,20 +1454,14 @@ def _host_name(host: str) -> str:
 
 @app.before_request
 def _guard():
-    """两道门，都在进路由之前：
-
-    1. **Host 必须是回环名**。防 DNS 重绑定：恶意域名解析到 127.0.0.1 后，
-       浏览器会把它当同源，但请求头里的 Host 仍是那个域名。
-       （用 `--host` 显式监听了别的地址时不做这道检查，那是使用者自己的决定。）
-    2. **带 Origin 的请求，来源必须在白名单里**。浏览器发跨域 POST 一定带 Origin，
-       而表单上传这类"简单请求"不走预检——只靠响应头拦不住它被执行，必须在这里拒掉。
-       不带 Origin 的请求（CLI、测试客户端、`<img>` 取图）照常放行。
-    """
+    """三道门，都在进路由之前：回环 Host、Origin 白名单、实例令牌（若已配置）。"""
     if app.config.get("LOOPBACK_ONLY", True) and not _loopback(_host_name(request.host)):
         abort(403, description="只接受发往本机回环地址的请求")
     origin = request.headers.get("Origin")
     if origin and origin.rstrip("/") not in allowed_origins():
         abort(403, description="请求来源不在允许列表里")
+    if request.method != "OPTIONS" and request.path != "/api/health" and not _request_authenticated():
+        abort(401, description="缺少或无效的本机访问令牌")
 
 
 @app.after_request
@@ -1407,7 +1469,7 @@ def _cors(response):
     origin = request.headers.get("Origin")
     if origin and origin.rstrip("/") in allowed_origins():
         response.headers["Access-Control-Allow-Origin"] = origin
-        response.headers["Access-Control-Allow-Headers"] = "Content-Type"
+        response.headers["Access-Control-Allow-Headers"] = f"Content-Type, {API_TOKEN_HEADER}"
         response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
     response.headers["Vary"] = "Origin"
     response.headers["Cache-Control"] = "no-store"
@@ -1422,6 +1484,13 @@ def _shell_pid() -> int | None:
 
 @app.get("/api/health")
 def health():
+    if request.args.get("lite") == "1" or (_expected_api_token() and not _request_authenticated()):
+        return jsonify({
+            "ok": True,
+            "service": SERVICE,
+            "version": __version__,
+            "packaged": paths.FROZEN,
+        })
     engines, active, requested = _engines()
     ffmpeg = find_ffmpeg()
     courses = _course_dirs()
@@ -1463,12 +1532,14 @@ def imported():
     if not IMPORT_DIR.exists():
         return jsonify({"directory": str(IMPORT_DIR), "files": []})
 
-    # 产物目录 → 它的源文件（起任务时记的），用来判断"这个导入的文件生成过没有"
+    # 一次读完源映射，避免按课程数 N 次重复读盘解析 job-sources.json
+    sources_map = _job_sources()
     source_of: dict[str, str] = {}
     course_names: set[str] = set()
     for course_dir in _course_dirs():
         course_names.add(course_dir.name)
-        source = known_source(course_dir.name)
+        raw_src = sources_map.get(course_dir.name)
+        source = paths.relocated_str(raw_src) if raw_src else ""
         if source:
             source_of[str(Path(source).resolve())] = course_dir.name
 
@@ -1516,14 +1587,19 @@ def import_courseware():
 
     name = Path(file.filename).name  # 去掉客户端可能带的目录部分
     target = _import_target(name, "收到的是")
-    file.save(target)
-
-    # 用**字节**比上限：先四舍五入成 MB 再比会把"刚好超一点"放过去（测试抓过这个 bug）
-    size_bytes = target.stat().st_size
-    if size_bytes > MAX_IMPORT_MB * 1024 * 1024:
-        size_mb = round(size_bytes / 1024 / 1024, 2)
+    limit_bytes = MAX_IMPORT_MB * 1024 * 1024
+    size_bytes = 0
+    try:
+        with target.open("wb") as dst:
+            while chunk := file.stream.read(1024 * 1024):
+                size_bytes += len(chunk)
+                if size_bytes > limit_bytes:
+                    size_mb = round(size_bytes / 1024 / 1024, 2)
+                    abort(413, description=f"文件 {size_mb} MB，超过上限 {MAX_IMPORT_MB} MB")
+                dst.write(chunk)
+    except Exception:
         target.unlink(missing_ok=True)
-        abort(413, description=f"文件 {size_mb} MB，超过上限 {MAX_IMPORT_MB} MB")
+        raise
 
     return _import_response(target, name, *_import_destination(request.form))
 
@@ -1545,7 +1621,7 @@ def import_courseware_images():
         fname = Path(f.filename).name
         if not fname.lower().endswith(IMAGE_EXTS):
             abort(400, description=f"仅支持 .png / .jpg / .jpeg / .webp 图片，收到的是「{fname}」")
-        raw = f.read()
+        raw = f.stream.read(limit - total_bytes + 1)
         total_bytes += len(raw)
         if total_bytes > limit:
             abort(413, description=f"图片总大小超过上限 {MAX_IMPORT_MB} MB")
@@ -1670,13 +1746,20 @@ def _drop_pending_render(course_id: str) -> None:
         _render_pending[:] = [p for p in _render_pending if p.stem != course_id]
 
 
+def _running_jobs(course_id: str) -> list[dict[str, Any]]:
+    if not course_id:
+        return []
+    try:
+        items = runner.list(limit=None)
+    except TypeError:
+        items = runner.list(limit=50)
+    return [j for j in items if j.get("status") == "running" and j.get("courseId") == course_id]
+
+
 def _preempt_render_job(course_id: str) -> bool:
     """仅当该章目前只在跑自动渲染画面任务（render）时，主动停止并接管，让生成任务无缝启动不报 409。"""
     _drop_pending_render(course_id)
-    running = [
-        j for j in runner.list(limit=50)
-        if j.get("status") == "running" and j.get("courseId") == course_id
-    ]
+    running = _running_jobs(course_id)
     if not running or not all(j.get("kind") == "render" for j in running):
         return False
     for j in running:
@@ -1851,11 +1934,13 @@ def import_local_images():
 
 @app.get("/api/courses")
 def courses():
+    dirs = _course_dirs()
+    usage_map = store.course_usage_many()
     return jsonify(
         {
             "root": str(paths.DEFAULT_OUT_DIR),
-            "count": len(_course_dirs()),
-            "courses": [_course_summary(d) for d in _course_dirs()],
+            "count": len(dirs),
+            "courses": [_course_summary(d, usage_map=usage_map) for d in dirs],
         }
     )
 
@@ -1903,9 +1988,7 @@ def _rewrite_page(path: Path, index: int, change) -> None:
     if row is None:
         return
     change(row)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    _atomic_write(path, json.dumps(data, ensure_ascii=False, indent=2))
 
 
 def _extract_layer(course_id: str, body: dict[str, Any]) -> list[str]:
@@ -2390,12 +2473,13 @@ def _file_into_catalog(chapters: list[str], course_id: str, new_course: str) -> 
 @app.get("/api/jobs/kinds")
 def job_kinds():
     """可发起的任务类型（界面按这个渲染按钮，别写死在两处）。"""
+    sources_map = _job_sources()
     return jsonify(
         {
             "kinds": [
                 {"id": key, **value} for key, value in KINDS.items()
             ],
-            "sources": {cid: _run_source(cid) for cid in [d.name for d in _course_dirs()]},
+            "sources": {d.name: _run_source(d.name, sources_map) for d in _course_dirs()},
         }
     )
 
@@ -2430,33 +2514,35 @@ def jobs_start():
     kind = str(body.get("kind") or "")
     budget = body.get("budgetCny")
     if budget is not None:
+        if isinstance(budget, bool):
+            abort(400, description="budgetCny 要是数字")
         try:
             budget = float(budget)
         except (TypeError, ValueError):
             abort(400, description="budgetCny 要是数字")
-        if budget <= 0:
-            abort(400, description="budgetCny 要大于 0")
+        if not math.isfinite(budget) or budget <= 0 or budget > 10000:
+            abort(400, description="budgetCny 要是 0 到 10000 之间的有限数字")
 
-    # 同一门课同时只跑一个任务：两个任务一起写音频清单、视频片段、渲染缓存会互相覆盖。
-    # 课程按 build_argv 认：导入的单个课件没传 courseId，也按文件名算到那门课上
+    # 同一门课同时只跑一个任务（加锁消除查忙与启动间的 TOCTOU 竞态）
     try:
         _, course_id = build_argv(kind, body)
     except ValueError as exc:
         abort(400, description=str(exc))
-    if course_id and kind in ("notes", "full"):
-        _drop_pending_render(course_id)
-    if course_id and _course_busy(course_id):
-        if not (kind in ("notes", "full") and _preempt_render_job(course_id)):
-            abort(409, description=_busy_reason(course_id))
+    with _COURSE_OP_LOCK:
+        if course_id and kind in ("notes", "full"):
+            _drop_pending_render(course_id)
+        if course_id and _course_busy(course_id):
+            if not (kind in ("notes", "full") and _preempt_render_job(course_id)):
+                abort(409, description=_busy_reason(course_id))
 
-    # 点名重做某几页：先把这几页现有的讲义、讲稿存进历史版本（流水线覆盖时不留旧版本）
-    if kind in ("notes", "full") and body.get("regenPages"):
-        _backup_before_regen(course_id, str(body.get("regenPages")))
+        # 点名重做某几页：先把这几页现有的讲义、讲稿存进历史版本（流水线覆盖时不留旧版本）
+        if kind in ("notes", "full") and body.get("regenPages"):
+            _backup_before_regen(course_id, str(body.get("regenPages")))
 
-    try:
-        job = runner.start(kind, body, budget_cny=budget)
-    except ValueError as exc:
-        abort(400, description=str(exc))
+        try:
+            job = runner.start(kind, body, budget_cny=budget)
+        except ValueError as exc:
+            abort(400, description=str(exc))
     return jsonify(job.as_dict()), 201
 
 
@@ -2580,6 +2666,8 @@ def write_notes(course_id: str, index: int):
     请求体：`{"text": "…"}` 或 `{"restore": "page_009.20261108-101500.md"}`（从备份还原）。
     """
     directory = _course_dir_or_404(course_id)
+    if _course_busy(directory.name):
+        abort(409, description="这门课有任务正在运行，结束后再保存")
 
     body = request.get_json(silent=True) or {}
     restore = str(body.get("restore") or "").strip()
@@ -2590,7 +2678,7 @@ def write_notes(course_id: str, index: int):
     # 还原：把备份内容当作新文本走同一条写回路径（所以也会先备份当前版本）
     if restore:
         backup = _backup_dir(directory) / Path(restore).name
-        if not backup.is_file():
+        if not backup.name.startswith(f"page_{index:03d}.") or not backup.is_file():
             abort(404, description=f"没有这个备份：{restore}")
         text = backup.read_text(encoding="utf-8", errors="ignore")
         source = f"restore:{backup.name}"
@@ -2632,17 +2720,21 @@ def _trash_target(name: str) -> Path:
     return target
 
 
-def _run_source(course_id: str) -> str | None:
+def _run_source(course_id: str, sources_map: dict[str, str] | None = None) -> str | None:
     """这门课「重新生成」用哪份课件：起任务时记下的那份；没记（旧版本导入的课没有开跑就记的规则）
     就用 `data/imported/` 里和课程同名的那份。都没有返回 None，界面据此提示重新导入，不起注定失败的任务。"""
-    remembered = known_source(course_id)
+    if sources_map is not None:
+        raw = sources_map.get(course_id)
+        remembered = paths.relocated_str(raw) if raw else None
+    else:
+        remembered = known_source(course_id)
     if remembered:
         return remembered
-    found = _imported_source(course_id)
+    found = _imported_source(course_id, sources_map)
     return str(found) if found else None
 
 
-def _imported_source(course_id: str) -> Path | None:
+def _imported_source(course_id: str, sources_map: dict[str, str] | None = None) -> Path | None:
     """这门课是不是从「导入本地课件」来的；是的话返回 `data/imported/` 里那份源文件。
 
     先看起任务时记下的源文件；没记（比如在命令行里跑的）就按「文件名 = 课程名」找。
@@ -2650,11 +2742,15 @@ def _imported_source(course_id: str) -> Path | None:
     """
     root = IMPORT_DIR.resolve()
     candidates: list[Path] = []
-    source = known_source(course_id)
+    if sources_map is not None:
+        raw = sources_map.get(course_id)
+        source = paths.relocated_str(raw) if raw else None
+    else:
+        source = known_source(course_id)
     if source:
         path = Path(source)
         candidates.append(path if path.is_absolute() else paths.REPO_ROOT / path)
-    candidates += [IMPORT_DIR / f"{course_id}{ext}" for ext in (".pptx", ".ppt")]
+    candidates += [IMPORT_DIR / f"{course_id}{ext}" for ext in (".pptx", ".ppt", ".pdf")]
     for path in candidates:
         try:
             resolved = path.resolve()
@@ -3379,15 +3475,13 @@ def _cache_files_for(title: str) -> list[Path]:
 
 
 def _course_busy(course_id: str) -> bool:
-    return any(j.get("status") == "running" and j.get("courseId") == course_id
-               for j in runner.list(limit=50))
+    return bool(_running_jobs(course_id))
 
 
 def _busy_reason(course_id: str) -> str:
     """「这门课正在运行『合成音频』」——说清是哪个任务，老师才知道该等什么。只管这门课自己的任务。"""
-    job = next((j for j in runner.list(limit=50)
-                if j.get("status") == "running" and j.get("courseId") == course_id), None)
-    title = (job or {}).get("title") or "任务"
+    running = _running_jobs(course_id)
+    title = (running[0] if running else {}).get("title") or "任务"
     return f"这门课正在运行「{title}」，结束后再试"
 
 
@@ -3787,7 +3881,7 @@ def write_script(course_id: str, index: int):
     restore = str(body.get("restore") or "").strip()
     if restore:
         backup = _script_backup_dir(directory) / Path(restore).name
-        if not backup.is_file():
+        if not backup.name.startswith(f"page_{index:03d}.") or not backup.is_file():
             abort(404, description=f"没有这个备份：{restore}")
         text = backup.read_text(encoding="utf-8", errors="ignore")
     else:
@@ -5422,24 +5516,31 @@ def assistant_templates_import():
         abort(400, description=str(exc))
 
 
+_BLOCKED_WORK_ENTRIES = frozenset({
+    "job-sources.json", "jobs", "courses.json", "trash", "notes-backup",
+    "desktop-backend.log", "desktop-backend.prev.log",
+})
+
+
 @app.get("/files/<scope>/<path:rel>")
 def files(scope: str, rel: str):
-    """把产物里的图片 / 音频 / 视频喂给前端。
-
-    只允许 output 与 .work 两个根，且拒绝跳出根目录的路径（`..`）。
-    """
+    """把产物里的图片 / 音频 / 视频喂给前端，拒绝路径穿越与 `.work` 内部状态/日志/回收站文件。"""
     roots = {"out": paths.DEFAULT_OUT_DIR, "work": paths.DEFAULT_WORK_DIR, "data": paths.DATA_DIR}
     root = roots.get(scope)
     if root is None:
         abort(404, description="scope 只能是 out / work / data")
+    root_resolved = root.resolve()
     target = (root / rel).resolve()
     try:
-        target.relative_to(root.resolve())
+        rel_parts = target.relative_to(root_resolved).parts
     except ValueError:
         abort(403, description="路径越界")
+    if scope == "work" and rel_parts and rel_parts[0] in _BLOCKED_WORK_ENTRIES:
+        abort(403, description="禁止访问内部状态或日志文件")
     if not target.is_file():
         abort(404, description=f"文件不存在：{rel}")
     response = send_file(target, conditional=True)
+    response.headers["X-Content-Type-Options"] = "nosniff"
     if str(request.args.get("download") or "").strip().lower() in ("1", "true", "yes"):
         raw_name = str(request.args.get("name") or "").strip()
         safe_name = re.sub(r'[\\/:*?"<>|\r\n\t]+', "_", raw_name).strip(" .") or target.name
@@ -5489,7 +5590,8 @@ def existing_instance(host: str, port: int, timeout: float = 1.5) -> dict[str, A
 
 
 def _loopback(host: str) -> bool:
-    return host in {"127.0.0.1", "localhost", "::1"} or host.startswith("127.")
+    from lectio.net import is_loopback_host
+    return is_loopback_host(host)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -5520,9 +5622,13 @@ def main(argv: list[str] | None = None) -> int:
     interrupted = runner.enable_persistence()
     print(f"状态库：{store.db_path()}"
           + (f"（{interrupted} 个任务在上次关闭时还没跑完，已标为中断）" if interrupted else ""))
-    _expand_leftover_zips()
-    threading.Thread(target=_read_pages_of_leftover_imports, daemon=True).start()
-    app.run(host=args.host, port=args.port, debug=args.debug, threaded=True)
+    def _bg_startup() -> None:
+        _expand_leftover_zips()
+        _read_pages_of_leftover_imports()
+
+    threading.Thread(target=_bg_startup, daemon=True).start()
+    debug_mode = bool(args.debug) and not paths.FROZEN and _loopback(args.host)
+    app.run(host=args.host, port=args.port, debug=debug_mode, threaded=True)
     return 0
 
 

@@ -457,9 +457,7 @@ async function applySelectedRewrites(msg: AssistantMessage) {
 }
 
 async function openSlideForRewrite(item: AssistantScriptDraft) {
-  if (item.chapterId && item.chapterId !== live.currentId) {
-    await live.selectCourse(item.chapterId)
-  }
+  // 先走路由跳转让编辑页未保存守卫生效，再由 SlideEditorView 路由 watch 切换章节
   await router.push({
     name: 'slides',
     params: { courseId: item.chapterId || live.currentId, pageNo: String(item.page) },

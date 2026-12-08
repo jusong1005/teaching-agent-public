@@ -1207,6 +1207,34 @@ def build_xlsx(root_title: str, chapters: Sequence[dict[str, Any]]) -> bytes:
     return _exercises.build_xlsx_sheets(sheets, header_fill="D9EAD3")
 
 
+def build_chaoxing_tree_txt(chapters: Sequence[dict[str, Any]]) -> bytes:
+    """导出超星学习通「编辑章节 → 导入章节目录 → 模板导入」专用 UTF-8 Tab 缩进目录（最多 3 级，去重编号）。"""
+    lines: list[str] = []
+    for idx, ch in enumerate(chapters, 1):
+        if not isinstance(ch, dict):
+            continue
+        ch_title = _clean_label(ch.get("title")) or f"第 {idx} 章"
+        lines.append(ch_title)
+        for sec in ch.get("sections") or []:
+            if not isinstance(sec, dict):
+                continue
+            # 去掉二级标题自带的 1.1 / 2.3 等数字编号，避免超星自动加层级号时叠号
+            raw_sec = _clean_label(sec.get("title")) or _section_label(sec)
+            sec_title = re.sub(r"^\d+(?:\.\d+)*\s+", "", raw_sec).strip() or raw_sec
+            if not sec_title:
+                continue
+            lines.append(f"\t{sec_title}")
+            for pt in sec.get("points") or []:
+                if not isinstance(pt, dict):
+                    continue
+                pt_title = _clean_label(pt.get("title") or pt.get("name"))
+                if pt_title:
+                    lines.append(f"\t\t{pt_title}")
+    if not lines:
+        raise ValueError("没有可导出的章节目录")
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
 def build_docx(root_title: str, chapters: Sequence[dict[str, Any]]) -> bytes:
     """导出「智慧课程四维知识图谱汇总」Word 文档（`.docx`，纯标准库）。"""
     from . import export as _export

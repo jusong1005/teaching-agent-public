@@ -81,7 +81,7 @@ from jobs import _load_sources as _job_sources  # noqa: E402
 # ---------------------------------------------------------------- 常量
 
 #: 与 pyproject.toml 的 version 保持一致（桌面壳用它判断要不要提示"后端要重启"）
-__version__ = "0.3.11"
+__version__ = "0.3.12"
 SERVICE = "lectio"
 DEFAULT_PORT = 8765
 STARTED_AT = time.time()
@@ -2130,14 +2130,14 @@ def _course_scope_dirs(course_id: str, directory: Path, scope: str) -> tuple[str
 
 @app.get("/api/courses/<path:course_id>/export/knowledge")
 def export_knowledge(course_id: str):
-    """导出知识图谱。`?format=xmind|xlsx|docx`（默认 xmind），`?scope=chapter|course`（默认 chapter）。"""
+    """导出知识图谱。`?format=xmind|xlsx|docx|txt`（默认 xmind），`?scope=chapter|course`（默认 chapter）。"""
     import io as _io
 
     fmt = str(request.args.get("format") or "xmind").strip().lower()
     scope = str(request.args.get("scope") or "chapter").strip().lower()
-    allowed = {**knowledge.EXPORT_FORMATS, "docx": knowledge.DOCX_MIME}
+    allowed = {**knowledge.EXPORT_FORMATS, "docx": knowledge.DOCX_MIME, "txt": "text/plain; charset=utf-8"}
     if fmt not in allowed:
-        abort(400, description="format 只能是 xmind / xlsx / docx")
+        abort(400, description="format 只能是 xmind / xlsx / docx / txt")
     if scope not in ("chapter", "course"):
         abort(400, description="scope 只能是 chapter / course")
 
@@ -2150,13 +2150,15 @@ def export_knowledge(course_id: str):
             data = knowledge.build_xmind(root_title, chapters)
         elif fmt == "docx":
             data = knowledge.build_docx(root_title, chapters)
+        elif fmt == "txt":
+            data = knowledge.build_chaoxing_tree_txt(chapters)
         else:
             data = knowledge.build_xlsx(root_title, chapters)
     except ValueError as e:
         abort(409, description=str(e))
 
     safe = re.sub(r'[\\/:*?"<>|]+', "_", root_title).strip() or "课程"
-    suffix = "四维知识图谱汇总" if fmt == "docx" else "知识图谱"
+    suffix = "四维知识图谱汇总" if fmt == "docx" else ("学习通章节目录" if fmt == "txt" else "知识图谱")
     response = send_file(_io.BytesIO(data), mimetype=allowed[fmt])
     return _as_download(response, f"{safe}-{suffix}.{fmt}", f"knowledge.{fmt}")
 
@@ -4368,8 +4370,8 @@ def exercises_export(course_id: str):
 
     fmt = str(request.args.get("format") or "xuexitong").strip().lower()
     scope = str(request.args.get("scope") or "chapter").strip().lower()
-    if fmt not in ("xuexitong", "txt", "generic"):
-        abort(400, description="format 只能是 xuexitong / txt / generic")
+    if fmt not in ("xuexitong", "docx", "txt", "generic"):
+        abort(400, description="format 只能是 xuexitong / docx / txt / generic")
     if scope not in ("chapter", "course"):
         abort(400, description="scope 只能是 chapter / course")
 
@@ -4395,6 +4397,13 @@ def exercises_export(course_id: str):
         abort(409, description="没有已审核的题")
 
     safe = re.sub(r'[\\/:*?"<>|]+', "_", root_title).strip() or "课程"
+    if fmt == "docx":
+        data = ex.export_xuexitong_docx(all_questions)
+        response = send_file(
+            _io.BytesIO(data),
+            mimetype="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        )
+        return _as_download(response, f"{safe}-学习通Word导入.docx", "exercises-xuexitong.docx")
     if fmt == "txt":
         data = ex.export_xuexitong_txt(all_questions).encode("utf-8")
         response = send_file(_io.BytesIO(data), mimetype="text/plain; charset=utf-8")
@@ -4690,6 +4699,7 @@ def course_exams_fill_gaps(group_id: str):
     by_chapter: dict[str, int] = {}
     added_ids_by_chapter: dict[str, list[str]] = {}
     notes: list[str] = []
+    generated_so_far: list[dict[str, Any]] = []
     default_exercise_prompt = providers_mod.exercise_style_block()
     for cid, cdir, note_pages in usable_chapters:
         counts = {k: v for k, v in plan[cid].items() if v > 0}
@@ -4699,12 +4709,13 @@ def course_exams_fill_gaps(group_id: str):
         kdata = knowledge.load(cdir)
         try:
             result = ex.generate(client, resolved.text_model, note_pages, counts,
-                                 existing=data["questions"], knowledge=kdata,
+                                 existing=[*data["questions"], *generated_so_far], knowledge=kdata,
                                  custom_prompt=default_exercise_prompt)
         except BudgetExceeded as e:
             notes.append(f"{cid}：{e}")
             break
         if result["questions"]:
+            generated_so_far.extend(result["questions"])
             data["questions"] = [*result["questions"], *data["questions"]]
             data["summary"] = data["summary"] or result["summary"]
             ex.save(cdir, data)
@@ -4811,6 +4822,9 @@ def course_exam_export(group_id: str, exam_id: str):
         if kind == "xuexitong-xlsx":
             data = exams_mod.export_xuexitong_paper_xlsx(exam, variant)
             return _as_download(send_file(_io.BytesIO(data), mimetype=xlsx_mime), f"{base}{v_tag}-学习通导入.xlsx", "exam-xuexitong.xlsx")
+        if kind == "xuexitong-docx":
+            data = exams_mod.export_xuexitong_paper_docx(exam, variant)
+            return _as_download(send_file(_io.BytesIO(data), mimetype=docx_mime), f"{base}{v_tag}-学习通Word导入.docx", "exam-xuexitong.docx")
         if kind == "xuexitong-txt":
             data = exams_mod.export_xuexitong_paper_txt(exam, variant).encode("utf-8")
             return _as_download(send_file(_io.BytesIO(data), mimetype="text/plain; charset=utf-8"), f"{base}{v_tag}-学习通智能导入.txt", "exam-xuexitong.txt")
@@ -4819,7 +4833,7 @@ def course_exam_export(group_id: str, exam_id: str):
             return _as_download(send_file(_io.BytesIO(data), mimetype="application/zip"), f"{base}-试卷归档包.zip", "exam-bundle.zip")
     except LookupError as e:
         abort(409, description=str(e))
-    abort(400, description="kind 只能是 student / teacher / blueprint / xuexitong-xlsx / xuexitong-txt / bundle")
+    abort(400, description="kind 只能是 student / teacher / blueprint / xuexitong-xlsx / xuexitong-docx / xuexitong-txt / bundle")
 
 
 # ---------------------------------------------------------------- AI 备课共创助手（@ 引用上下文）

@@ -1760,7 +1760,7 @@ def _generate_kind(client: LLMClient, model: str, context: str, kind: str, count
     summary = ""
     max_tokens = min(12000, max(4500, count * 650))
 
-    for attempt in range(2):
+    for attempt in range(4):
         try:
             reply = client.chat(model, messages, temperature=0.4, max_tokens=max_tokens)
             questions, kind_summary, rejected = parse_questions(reply, kind, valid_pages)
@@ -1789,6 +1789,7 @@ def _generate_kind(client: LLMClient, model: str, context: str, kind: str, count
             rejected.extend(["题干句式雷同（同一提问模板过多）"] * len(overflow))
         all_rejected.extend(rejected)
 
+        before_n = len(collected)
         for q in questions:
             if _is_duplicate_in_pool(q["question"], kind, seen_pool):
                 continue
@@ -1799,10 +1800,16 @@ def _generate_kind(client: LLMClient, model: str, context: str, kind: str, count
             collected.append(q)
 
         need = count - len(collected)
-        if need <= 0 or (attempt == 0 and not rejected):
+        if need <= 0:
             break
-        if attempt == 0:
-            reasons = "、".join(sorted(set(rejected)))
+        if attempt >= 1 and len(collected) == before_n:
+            break
+        if attempt < 3:
+            reason_line = (
+                f"上一轮有题目未通过质检（原因：{'、'.join(sorted(set(rejected)))}）。"
+                if rejected
+                else "上一轮有效新题数量不足（存在少出题或与已有题库重复）。"
+            )
             existing_hint = ""
             if collected:
                 existing_hint = "\n以下题目已采用，请勿重复：\n" + "\n".join(f"- {q['question']}" for q in collected)
@@ -1815,7 +1822,7 @@ def _generate_kind(client: LLMClient, model: str, context: str, kind: str, count
                 {
                     "role": "user",
                     "content": (
-                        f"上一轮有题目未通过质检（原因：{reasons}）。"
+                        f"{reason_line}"
                         f"请补充生成 {need} 道新的{TYPE_LABELS[kind]}，务必改用概念辨析、误区诊断、易混对比、场景应用或边界特例等不同角度，"
                         f"禁止重复同一开头模板，确保题干自包含且先在 reasoning 验算无误后再输出正式解析。仅输出 JSON。{custom_reminder}{existing_hint}"
                     ),
@@ -1831,7 +1838,12 @@ def _generate_kind(client: LLMClient, model: str, context: str, kind: str, count
                 collected.append(q)
 
     if collected or not last:
-        note = f"{TYPE_LABELS[kind]}：有 {len(all_rejected)} 道不合格已丢弃（{'、'.join(sorted(set(all_rejected)))}）" if all_rejected else ""
+        shortfall = count - len(collected)
+        if shortfall > 0:
+            why = f"（{'、'.join(sorted(set(all_rejected)))}）" if all_rejected else ""
+            note = f"{TYPE_LABELS[kind]}：自动续补后仍缺 {shortfall} 道{why}"
+        else:
+            note = ""
         return collected[:count], summary, note
     return [], "", last
 
@@ -1959,7 +1971,7 @@ def _generate_quota_batch(
     summary = ""
     max_tokens = min(12000, max(4500, batch_total * 650))
 
-    for attempt in range(2):
+    for attempt in range(4):
         try:
             reply = client.chat(model, messages, temperature=0.4, max_tokens=max_tokens)
             questions, batch_sum, rejected = parse_questions(reply, kind, valid_pages)
@@ -1988,6 +2000,7 @@ def _generate_quota_batch(
             rejected.extend(["题干句式雷同（同一提问模板过多）"] * len(overflow))
         all_rejected.extend(rejected)
 
+        before_n = len(collected)
         for q in questions:
             if _is_duplicate_in_pool(q["question"], kind, seen_pool):
                 continue
@@ -1998,10 +2011,16 @@ def _generate_quota_batch(
             collected.append(q)
 
         need = batch_total - len(collected)
-        if need <= 0 or (attempt == 0 and not rejected):
+        if need <= 0:
             break
-        if attempt == 0:
-            reasons = "、".join(sorted(set(rejected)))
+        if attempt >= 1 and len(collected) == before_n:
+            break
+        if attempt < 3:
+            reason_line = (
+                f"上一轮有题目未通过质检（原因：{'、'.join(sorted(set(rejected)))}）。"
+                if rejected
+                else "上一轮有效新题数量不足（存在少出题或与已有题库重复）。"
+            )
             existing_hint = ""
             if collected:
                 existing_hint = "\n以下题目已采用，请勿重复：\n" + "\n".join(f"- {q['question']}" for q in collected)
@@ -2015,7 +2034,7 @@ def _generate_quota_batch(
                 {
                     "role": "user",
                     "content": (
-                        f"上一轮有题目未通过质检（原因：{reasons}）。"
+                        f"{reason_line}"
                         f"请围绕本批目标知识点（{kp_hint}）再补充生成 {need} 道新的{TYPE_LABELS[kind]}，"
                         f"务必改用概念辨析、误区诊断、易混对比、场景应用或边界特例等不同角度，禁止重复同一开头模板，"
                         f"确保题干自包含且先在 reasoning 验算无误后再输出正式解析。仅输出 JSON。{custom_reminder}{existing_hint}"
@@ -2032,10 +2051,12 @@ def _generate_quota_batch(
                 collected.append(q)
 
     if collected or not last:
-        note = (
-            f"{TYPE_LABELS[kind]}：有 {len(all_rejected)} 道不合格已丢弃（{'、'.join(sorted(set(all_rejected)))}）"
-            if all_rejected else ""
-        )
+        shortfall = batch_total - len(collected)
+        if shortfall > 0:
+            why = f"（{'、'.join(sorted(set(all_rejected)))}）" if all_rejected else ""
+            note = f"{TYPE_LABELS[kind]}：自动续补后仍缺 {shortfall} 道{why}"
+        else:
+            note = ""
         return collected, summary, note
     return [], "", last
 
@@ -2867,6 +2888,7 @@ def export_xuexitong_xlsx(
     """导出为超星学习通官方 20 列模板格式的 xlsx 字节流。"""
     return build_xlsx(
         export_xuexitong_rows(questions, catalog_name=catalog_name, preserve_order=preserve_order),
+        sheet_name="课程题库",
         widths=XUEXITONG_WIDTHS,
         header_fill="D9EAD3",
     )
@@ -2877,35 +2899,115 @@ def _fold_blank_lines(text: str) -> str:
     return re.sub(r"\r?\n(?:\s*\r?\n)+", "\n", text).strip()
 
 
-def export_xuexitong_txt(questions: Sequence[dict[str, Any]], *, preserve_order: bool = False) -> str:
-    """导出为超星学习通「题库 → 批量导入 → 智能导入」可直接粘贴的纯文本格式。"""
+def _safe_smart_import_text(text: str) -> str:
+    """避开超星智能导入正则把正文里的「答：」「要点：」误判为字段切分点。"""
+    s = _fold_blank_lines(text)
+    s = s.replace("请回答：", "请说明：").replace("请回答:", "请说明:")
+    s = s.replace("常见漏答：", "常见遗漏：").replace("常见漏答:", "常见遗漏:")
+    s = s.replace("评分要点：", "评分标准：").replace("评分要点:", "评分标准:")
+    s = re.sub(r"(?<=[\u4e00-\u9fff])答([：:])", r"说明\1", s)
+    s = re.sub(r"要点([：:])", r"标准\1", s)
+    return s
+
+
+def _score_tag(raw: Any) -> str:
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return ""
+    if val <= 0:
+        return ""
+    text = str(int(val)) if val == int(val) else f"{val:g}"
+    return f"（{text}分）"
+
+
+def export_xuexitong_txt(
+    questions: Sequence[dict[str, Any]],
+    *,
+    preserve_order: bool = False,
+    include_score: bool = False,
+) -> str:
+    """导出为超星学习通「智能导入」官方规范纯文本（支持分值、难度、解析与知识点）。"""
     ordered = list(questions) if preserve_order else _sorted_questions(questions)
     blocks: list[str] = []
     for idx, q in enumerate(ordered, 1):
         qtype = str(q.get("type") or "")
-        stem = _fold_blank_lines(str(q.get("question") or ""))
-        exp = _fold_blank_lines(str(q.get("explanation") or ""))
+        stem = _safe_smart_import_text(str(q.get("question") or ""))
+        exp = _safe_smart_import_text(str(q.get("explanation") or ""))
+        score = _score_tag(q.get("score")) if include_score else ""
         if qtype == "judge":
             ans_word = "对" if xuexitong_answer(q) == "A" else "错"
-            lines = [f"{idx}.【判断题】{stem}（{ans_word}）", f"答案：{ans_word}"]
+            head = f"{idx}.【判断题】{stem}{score}" if score else f"{idx}.【判断题】{stem}（{ans_word}）"
+            lines = [head, f"答案：{ans_word}"]
         elif qtype == "blank":
-            lines = [f"{idx}.【填空题】{stem}", f"答案：{'；'.join(_blank_answers(q))}"]
+            lines = [f"{idx}.【填空题】{stem}{score}", f"答案：{'；'.join(_blank_answers(q))}"]
         elif qtype == "short":
-            lines = [f"{idx}.【简答题】{stem}", f"答案：{_fold_blank_lines(_short_answer(q))}"]
+            lines = [f"{idx}.【简答题】{stem}{score}", f"答案：{_safe_smart_import_text(_short_answer(q))}"]
         else:
             label = TYPE_LABELS.get(qtype, "单选题")
             options = q.get("options") if isinstance(q.get("options"), dict) else {}
-            lines = [f"{idx}.【{label}】{stem}"]
+            lines = [f"{idx}.【{label}】{stem}{score}"]
             for k in "abcd":
-                val = _fold_blank_lines(str(options.get(k) or ""))
+                val = _safe_smart_import_text(str(options.get(k) or ""))
                 if val:
                     lines.append(f"{k.upper()}. {val}")
             ans_letters = "".join(a.upper() for a in _letters(q.get("answer")))
             lines.append(f"答案：{ans_letters}")
         if exp:
             lines.append(f"解析：{exp}")
+        diff = _xuexitong_difficulty(q.get("difficulty"))
+        if diff:
+            lines.append(f"难易程度：{diff}")
+        pts = [p.strip() for p in _point_titles(q) if p.strip()]
+        if pts:
+            lines.append(f"知识点：{'；'.join(pts)}")
         blocks.append("\n".join(lines))
     return ("\n\n".join(blocks) + "\n") if blocks else ""
+
+
+def export_xuexitong_docx(
+    questions: Sequence[dict[str, Any]],
+    *,
+    preserve_order: bool = False,
+    include_score: bool = False,
+) -> bytes:
+    """导出为超星学习通「Word 智能导入」专用 `.docx`（每行一段、题间空行，纯标准库生成）。"""
+    from xml.sax.saxutils import escape as xml_escape
+
+    txt = export_xuexitong_txt(questions, preserve_order=preserve_order, include_score=include_score)
+    paras = []
+    for line in txt.rstrip("\n").split("\n"):
+        cleaned = _INVALID_XML_CHARS.sub("", line)
+        if cleaned:
+            paras.append(f'<w:p><w:r><w:t xml:space="preserve">{xml_escape(cleaned)}</w:t></w:r></w:p>')
+        else:
+            paras.append("<w:p/>")
+    doc_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        f'<w:body>{"".join(paras)}<w:sectPr/></w:body></w:document>'
+    )
+    content_types = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/word/document.xml" '
+        'ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+        '</Types>'
+    )
+    rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" '
+        'Target="word/document.xml"/></Relationships>'
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("[Content_Types].xml", content_types)
+        z.writestr("_rels/.rels", rels)
+        z.writestr("word/document.xml", doc_xml)
+    return buf.getvalue()
 
 
 def validate_xuexitong_export(questions: Sequence[dict[str, Any]], *, preserve_order: bool = False) -> dict[str, Any]:

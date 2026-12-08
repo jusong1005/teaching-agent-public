@@ -200,8 +200,9 @@ class TestExamsCore(unittest.TestCase):
         bundle = exams.export_archive_zip(exam)
         with zipfile.ZipFile(io.BytesIO(bundle)) as z:
             names = z.namelist()
-            self.assertEqual(len(names), 9)
+            self.assertEqual(len(names), 11)
             self.assertTrue(any("A卷-学生卷.docx" in n for n in names))
+            self.assertTrue(any("A卷-学习通Word导入.docx" in n for n in names))
             self.assertTrue(any("B卷-学习通导入.xlsx" in n for n in names))
             self.assertTrue(any("命题双向细目表.xlsx" in n for n in names))
 
@@ -257,8 +258,8 @@ class TestExamsServerApi(ts.ServerTestCase):
         self.assertEqual(code, 200)
         self.assertEqual(patched["exam"]["title"], "期末考核定稿")
 
-        # 导出全部 6 种格式均返回 200 且非空
-        for kind in ("student", "teacher", "blueprint", "xuexitong-xlsx", "xuexitong-txt", "bundle"):
+        # 导出全部 7 种格式均返回 200 且非空
+        for kind in ("student", "teacher", "blueprint", "xuexitong-xlsx", "xuexitong-docx", "xuexitong-txt", "bundle"):
             resp = self.client.get(f"/api/catalog/courses/{self.gid}/exams/{exam_id}/export?kind={kind}&variant=A")
             self.assertEqual(resp.status_code, 200, kind)
             self.assertGreater(len(resp.data), 20, kind)

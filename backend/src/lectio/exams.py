@@ -1021,9 +1021,15 @@ def export_xuexitong_paper_xlsx(exam: dict[str, Any], variant: str = "A") -> byt
 
 
 def export_xuexitong_paper_txt(exam: dict[str, Any], variant: str = "A") -> str:
-    """导出本套定稿试卷专用的学习通智能导入纯文本（保留试卷题序）。"""
+    """导出本套定稿试卷专用的学习通智能导入纯文本（保留试卷题序，不附加会残留题干的分值文字）。"""
     _, v_obj = _variant_or_raise(exam, variant)
     return _exercises.export_xuexitong_txt(v_obj["questions"], preserve_order=True)
+
+
+def export_xuexitong_paper_docx(exam: dict[str, Any], variant: str = "A") -> bytes:
+    """导出本套定稿试卷专用的学习通 Word 智能导入 `.docx`（保留题序、解析、难度与知识点）。"""
+    _, v_obj = _variant_or_raise(exam, variant)
+    return _exercises.export_xuexitong_docx(v_obj["questions"], preserve_order=True)
 
 
 def safe_exam_filename(title: str) -> str:
@@ -1045,6 +1051,7 @@ def export_archive_zip(exam: dict[str, Any]) -> bytes:
             z.writestr(f"{base}{tag}-学生卷.docx", export_docx_student(exam, key))
             z.writestr(f"{base}{tag}-答案解析卷.docx", export_docx_teacher(exam, key))
             z.writestr(f"{base}{tag}-学习通导入.xlsx", export_xuexitong_paper_xlsx(exam, key))
+            z.writestr(f"{base}{tag}-学习通Word导入.docx", export_xuexitong_paper_docx(exam, key))
             z.writestr(f"{base}{tag}-学习通智能导入.txt", export_xuexitong_paper_txt(exam, key).encode("utf-8"))
         z.writestr(f"{base}-命题双向细目表.xlsx", export_blueprint_xlsx(exam))
     return buf.getvalue()

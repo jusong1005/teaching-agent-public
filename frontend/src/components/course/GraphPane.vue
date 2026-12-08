@@ -2631,6 +2631,11 @@ onBeforeUnmount(() => {
                     学习通知识图谱表格 (.xlsx)
                   </a>
                 </el-dropdown-item>
+                <el-dropdown-item class="export-drop-item">
+                  <a class="drop-link" :href="api.knowledgeExportUrl(exportChapterId, 'txt', exportScope)">
+                    学习通章节目录 (.txt)
+                  </a>
+                </el-dropdown-item>
               </el-dropdown-menu>
             </template>
           </el-dropdown>

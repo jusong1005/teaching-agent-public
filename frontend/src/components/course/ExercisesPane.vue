@@ -1260,6 +1260,11 @@ void load()
               <template #dropdown>
                 <el-dropdown-menu>
                   <el-dropdown-item class="export-drop-item">
+                    <a class="drop-link" :href="api.exercisesExportUrl(exportChapterId, 'docx', exportScope)">
+                      学习通 Word 智能导入 (.docx)
+                    </a>
+                  </el-dropdown-item>
+                  <el-dropdown-item class="export-drop-item">
                     <a class="drop-link" :href="api.exercisesExportUrl(exportChapterId, 'txt', exportScope)">
                       智能导入文本 (.txt)
                     </a>

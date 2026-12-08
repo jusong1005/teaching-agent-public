@@ -1025,7 +1025,7 @@ export interface ExamCandidate {
   usedInOtherVariant: boolean
 }
 
-export type ExamExportKind = 'student' | 'teacher' | 'blueprint' | 'xuexitong-xlsx' | 'xuexitong-txt' | 'bundle'
+export type ExamExportKind = 'student' | 'teacher' | 'blueprint' | 'xuexitong-xlsx' | 'xuexitong-docx' | 'xuexitong-txt' | 'bundle'
 
 export interface ExerciseGenerateResult extends ExerciseSet {
   added: number
@@ -1305,8 +1305,8 @@ export const api = {
   /** 导出整门课的讲义或讲稿（浏览器直接下载） */
   exportUrl: (id: string, kind: 'notes' | 'script', format: 'docx' | 'md') =>
     withToken(`${API_BASE}/api/courses/${encodeURIComponent(id)}/export/${kind}?format=${format}`),
-  /** 导出知识图谱（XMind 思维导图 / 学习通知识图谱表格） */
-  knowledgeExportUrl: (id: string, format: 'xmind' | 'xlsx' = 'xmind', scope: 'chapter' | 'course' = 'chapter') =>
+  /** 导出知识图谱（XMind 思维导图 / 学习通知识图谱表格 / 学习通章节目录） */
+  knowledgeExportUrl: (id: string, format: 'xmind' | 'xlsx' | 'txt' = 'xmind', scope: 'chapter' | 'course' = 'chapter') =>
     withToken(`${API_BASE}/api/courses/${encodeURIComponent(id)}/export/knowledge?format=${format}&scope=${scope}`),
   /** 一键打包下载本章全部知识点微课视频（.zip） */
   knowledgeVideosZipUrl: (id: string): string =>
@@ -1400,7 +1400,7 @@ export const api = {
     ),
   validateExercises: (id: string, scope: 'chapter' | 'course' = 'chapter') =>
     get<ExerciseValidation>(`/api/courses/${encodeURIComponent(id)}/exercises/validate?scope=${scope}`),
-  exercisesExportUrl: (id: string, format: 'xuexitong' | 'txt' | 'generic' = 'xuexitong', scope: 'chapter' | 'course' = 'chapter') =>
+  exercisesExportUrl: (id: string, format: 'xuexitong' | 'docx' | 'txt' | 'generic' = 'xuexitong', scope: 'chapter' | 'course' = 'chapter') =>
     withToken(`${API_BASE}/api/courses/${encodeURIComponent(id)}/exercises/export?format=${format}&scope=${scope}`),
   allExercisesExportUrl: (group?: string): string =>
     withToken(

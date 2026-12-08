@@ -954,6 +954,11 @@ async function saveMeta() {
                 </a>
               </el-dropdown-item>
               <el-dropdown-item divided class="export-drop-item">
+                <a class="drop-link" :href="api.examExportUrl(groupId, activeExam.id, 'xuexitong-docx', activeVariant)">
+                  学习通 Word 智能导入 (.docx)
+                </a>
+              </el-dropdown-item>
+              <el-dropdown-item class="export-drop-item">
                 <a class="drop-link" :href="api.examExportUrl(groupId, activeExam.id, 'xuexitong-xlsx', activeVariant)">
                   学习通导入表格 (.xlsx)
                 </a>

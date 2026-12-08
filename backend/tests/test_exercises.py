@@ -101,13 +101,24 @@ class TestParseAndGenerate(unittest.TestCase):
     def test_generate_retries_bad_json_and_dedupes(self):
         reply = json.dumps({"questions": [single(), single("矢量图用什么描述？"), single("位图由什么组成?")]})
         client = FakeClient(["不是 JSON", reply])
-        result = ex.generate(client, "m", self.pages, {"single": 3},
+        result = ex.generate(client, "m", self.pages, {"single": 1},
                              existing=[{"question": "矢量图用什么描述？"}])
         self.assertEqual([q["question"] for q in result["questions"]], ["位图由什么组成？"])
         self.assertEqual(len(client.seen), 2)
         self.assertIn("仅输出 JSON", client.seen[1][-1]["content"])
         self.assertFalse(result["questions"][0]["reviewed"])
         self.assertIn("【讲义 2】", client.seen[0][1]["content"])
+
+    def test_generate_refills_across_multiple_rejected_rounds(self):
+        # 需出 2 道：第 1 轮 1 合格 + 1 不合格；第 2 轮仍不合格；第 3 轮补齐第 2 道 → 最终满额且不弹丢弃警告
+        bad = {**single("如图表所示，位图由什么组成？")}  # 引用未附带图表会被质检拦截
+        r1 = json.dumps({"questions": [single("位图由什么组成？"), bad]}, ensure_ascii=False)
+        r2 = json.dumps({"questions": [bad]}, ensure_ascii=False)
+        r3 = json.dumps({"questions": [single("矢量图由什么描述？")]}, ensure_ascii=False)
+        client = FakeClient([r1, r2, r3])
+        result = ex.generate(client, "m", self.pages, {"single": 2})
+        self.assertEqual(len(result["questions"]), 2)
+        self.assertEqual(result["notes"], [])
 
     def test_generate_reports_network_error(self):
         result = ex.generate(FakeClient([RuntimeError("HTTP 401")]), "m", self.pages, {"judge": 2})
@@ -314,6 +325,46 @@ class TestXuexitongExport(unittest.TestCase):
         self.assertIn("2.【多选题】三原色包括？", txt)
         self.assertIn("答案：ABC\n解析：RGB。", txt)
         self.assertIn("3.【判断题】位图放大不失真。（错）\n答案：错\n解析：会失真。", txt)
+
+    def test_export_xuexitong_docx_includes_score_difficulty_and_points(self):
+        qs = [
+            {"type": "single", "question": "位图由什么组成？", "score": 2.0,
+             "options": {"a": "像素", "b": "矢量", "c": "曲线", "d": "路径"},
+             "answer": "a", "explanation": "点阵组成。", "difficulty": "中",
+             "knowledge_points": ["位图", "像素"], "page": 2},
+            {"type": "judge", "question": "位图放大不失真。", "score": 1.5,
+             "answer": "b", "explanation": "会失真。", "page": 4},
+        ]
+        raw = ex.export_xuexitong_docx(qs, preserve_order=True, include_score=True)
+        with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+            xml = zf.read("word/document.xml").decode("utf-8")
+        self.assertIn("1.【单选题】位图由什么组成？（2分）", xml)
+        self.assertIn("难易程度：中", xml)
+        self.assertIn("知识点：位图；像素", xml)
+        self.assertIn("2.【判断题】位图放大不失真。（1.5分）", xml)
+
+    def test_smart_import_sanitizes_chaoxing_keywords_and_tree_txt(self):
+        from lectio import knowledge as kn
+
+        short_q = {
+            "type": "short", "question": "结合代码请回答：（1）输出是什么？",
+            "answer": "标准答案。\n常见漏答：容易漏掉边界。",
+            "explanation": "评分要点：写出循环条件即可。", "page": 3,
+        }
+        txt = ex.export_xuexitong_txt([short_q])
+        self.assertIn("请说明：", txt)
+        self.assertIn("常见遗漏：", txt)
+        self.assertIn("评分标准：", txt)
+        self.assertNotIn("请回答：", txt)
+        self.assertNotIn("常见漏答：", txt)
+        self.assertNotIn("评分要点：", txt)
+
+        tree = kn.build_chaoxing_tree_txt([
+            {"title": "第一章 计算思维", "sections": [
+                {"number": "1.1", "title": "1.1 计算工具", "points": [{"title": "算盘"}, {"title": "图灵机"}]},
+            ]}
+        ]).decode("utf-8")
+        self.assertEqual(tree, "第一章 计算思维\n\t计算工具\n\t\t算盘\n\t\t图灵机\n")
 
 
 #: 一章的知识点（`knowledge.load()` 的形状）

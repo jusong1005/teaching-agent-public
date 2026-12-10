@@ -1,0 +1,221 @@
+name: Sync Releases to Gitea
+
+on:
+  release:
+    types: [published, edited]
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "要同步到 Gitea 的 Release 标签（如 v0.3.12；留空则自动同步最新正式版）"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-gitea-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  sync-to-gitea:
+    name: Sync Code & Release Assets to gitea.com
+    runs-on: ubuntu-latest
+    env:
+      GITEA_BASE_URL: https://gitea.com
+      GITEA_OWNER: jusong1005
+      GITEA_REPO: teaching-agent-public
+      GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      INPUT_TAG: ${{ inputs.tag }}
+
+    steps:
+      - name: Check GITEA_TOKEN secret
+        run: |
+          if [ -z "$GITEA_TOKEN" ]; then
+            echo "::error::Missing secret GITEA_TOKEN. Add it in GitHub repo Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+
+      - name: Checkout full history for Git mirror push
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Push branch & tags to Gitea
+        run: |
+          set -euo pipefail
+          git remote remove gitea 2>/dev/null || true
+          git remote add gitea "https://${GITEA_OWNER}:${GITEA_TOKEN}@gitea.com/${GITEA_OWNER}/${GITEA_REPO}.git"
+          if git show-ref --verify --quiet refs/heads/main; then
+            git push gitea refs/heads/main:refs/heads/main --force-with-lease || git push gitea HEAD:refs/heads/main --force
+          else
+            git push gitea HEAD:refs/heads/main --force
+          fi
+          git push gitea --tags --force
+
+      - name: Sync GitHub Release & Binary Assets to Gitea
+        if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
+          import subprocess
+          import sys
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          gh_repo = os.environ["GITHUB_REPOSITORY"]
+          gh_token = os.environ["GITHUB_TOKEN"]
+          gt_base = os.environ["GITEA_BASE_URL"].rstrip("/")
+          gt_owner = os.environ["GITEA_OWNER"]
+          gt_repo = os.environ["GITEA_REPO"]
+          gt_token = os.environ["GITEA_TOKEN"]
+          event_name = os.environ["GITHUB_EVENT_NAME"]
+          input_tag = os.environ.get("INPUT_TAG", "").strip()
+
+          def api_json(url, method="GET", token=None, token_scheme="token", payload=None):
+              headers = {"Accept": "application/json", "User-Agent": "lectio-gitea-sync"}
+              if token:
+                  headers["Authorization"] = f"{token_scheme} {token}"
+              data = None
+              if payload is not None:
+                  data = json.dumps(payload).encode("utf-8")
+                  headers["Content-Type"] = "application/json"
+              req = urllib.request.Request(url, data=data, headers=headers, method=method)
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      body = resp.read().decode("utf-8")
+                      return resp.status, (json.loads(body) if body else None)
+              except urllib.error.HTTPError as e:
+                  err_body = e.read().decode("utf-8", errors="replace")
+                  return e.code, err_body
+
+          # 1. Resolve target GitHub Release
+          if event_name == "release":
+              with open(os.environ["GITHUB_EVENT_PATH"], "r", encoding="utf-8") as f:
+                  ev = json.load(f)
+              tag = ev["release"]["tag_name"]
+              gh_url = f"https://api.github.com/repos/{gh_repo}/releases/tags/{urllib.parse.quote(tag)}"
+          elif input_tag:
+              gh_url = f"https://api.github.com/repos/{gh_repo}/releases/tags/{urllib.parse.quote(input_tag)}"
+          else:
+              gh_url = f"https://api.github.com/repos/{gh_repo}/releases/latest"
+
+          st, gh_rel = api_json(gh_url, token=gh_token, token_scheme="Bearer")
+          if st != 200 or not isinstance(gh_rel, dict):
+              print(f"Failed to fetch GitHub release ({gh_url}): HTTP {st} {gh_rel}", file=sys.stderr)
+              sys.exit(1)
+
+          tag = gh_rel["tag_name"]
+          name = gh_rel.get("name") or tag
+          body = gh_rel.get("body") or ""
+          prerelease = bool(gh_rel.get("prerelease", False))
+          assets = gh_rel.get("assets") or []
+          print(f"Syncing GitHub release {tag} ({len(assets)} assets) -> {gt_base}/{gt_owner}/{gt_repo}")
+
+          # 2. Create or update Gitea Release for the same tag
+          gt_tag_url = f"{gt_base}/api/v1/repos/{gt_owner}/{gt_repo}/releases/tags/{urllib.parse.quote(tag)}"
+          st, gt_rel = api_json(gt_tag_url, token=gt_token, token_scheme="token")
+
+          rel_payload = {
+              "tag_name": tag,
+              "target_commitish": "main",
+              "name": name,
+              "body": body,
+              "draft": False,
+              "prerelease": prerelease,
+          }
+
+          if st == 200 and isinstance(gt_rel, dict) and gt_rel.get("id"):
+              rel_id = gt_rel["id"]
+              print(f"Updating existing Gitea release id={rel_id}")
+              st2, updated = api_json(
+                  f"{gt_base}/api/v1/repos/{gt_owner}/{gt_repo}/releases/{rel_id}",
+                  method="PATCH",
+                  token=gt_token,
+                  token_scheme="token",
+                  payload=rel_payload,
+              )
+              if st2 not in (200, 201):
+                  print(f"Failed to update Gitea release: HTTP {st2} {updated}", file=sys.stderr)
+                  sys.exit(1)
+              existing_assets = {a["name"]: a for a in (gt_rel.get("assets") or [])}
+          else:
+              print(f"Creating new Gitea release for {tag}")
+              st2, created = api_json(
+                  f"{gt_base}/api/v1/repos/{gt_owner}/{gt_repo}/releases",
+                  method="POST",
+                  token=gt_token,
+                  token_scheme="token",
+                  payload=rel_payload,
+              )
+              if st2 not in (200, 201) or not isinstance(created, dict):
+                  print(f"Failed to create Gitea release: HTTP {st2} {created}", file=sys.stderr)
+                  sys.exit(1)
+              rel_id = created["id"]
+              existing_assets = {}
+
+          # 3. Download each asset from GitHub and upload to Gitea (skip if identical name & byte size)
+          tmp_dir = pathlib.Path("/tmp/gitea-sync-assets")
+          tmp_dir.mkdir(parents=True, exist_ok=True)
+
+          for asset in assets:
+              aname = asset["name"]
+              asize = asset.get("size", 0)
+              dl_url = asset["browser_download_url"]
+
+              old = existing_assets.get(aname)
+              if old and old.get("size") == asize and asize > 0:
+                  print(f"  [skip] {aname} ({asize} B already synced)")
+                  continue
+
+              if old:
+                  print(f"  [replace] deleting stale {aname} (id={old['id']})")
+                  api_json(
+                      f"{gt_base}/api/v1/repos/{gt_owner}/{gt_repo}/releases/{rel_id}/assets/{old['id']}",
+                      method="DELETE",
+                      token=gt_token,
+                      token_scheme="token",
+                  )
+
+              local_file = tmp_dir / aname
+              print(f"  [download] {aname} ({asize} B)")
+              subprocess.run(
+                  [
+                      "curl", "-fsSL", "--retry", "3",
+                      "-H", f"Authorization: Bearer {gh_token}",
+                      "-o", str(local_file),
+                      dl_url,
+                  ],
+                  check=True,
+              )
+
+              upload_url = (
+                  f"{gt_base}/api/v1/repos/{gt_owner}/{gt_repo}/releases/{rel_id}/assets"
+                  f"?name={urllib.parse.quote(aname)}"
+              )
+              print(f"  [upload]   {aname} -> Gitea")
+              subprocess.run(
+                  [
+                      "curl", "-fsS", "--fail-with-body", "--retry", "3",
+                      "-X", "POST",
+                      "-H", f"Authorization: token {gt_token}",
+                      "-F", f"attachment=@{local_file}",
+                      upload_url,
+                  ],
+                  check=True,
+                  stdout=subprocess.DEVNULL,
+              )
+              local_file.unlink(missing_ok=True)
+
+          print(f"Done syncing {tag} to {gt_base}/{gt_owner}/{gt_repo}/releases/tag/{tag}")
+          PY

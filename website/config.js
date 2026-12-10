@@ -1,0 +1,147 @@
+/**
+ * Lectio 官网下载页配置文件（部署到服务器前按需修改本文件即可，无需构建）
+ *
+ * 【Gitea 接入说明】
+ * 1. 在你的 Gitea 仓库（如 https://git.example.com/team/lectio）发布 Release，
+ *    标签格式如 v0.3.12，并上传安装包附件：
+ *      - Lectio_0.3.12_x64-setup.exe
+ *      - Lectio_0.3.12_aarch64.pkg
+ *      - Lectio_0.3.12_aarch64.dmg
+ *      - Lectio_0.3.12_x64.pkg
+ *      - Lectio_0.3.12_x64.dmg
+ * 2. 将下方 gitea.baseUrl 改为你的 Gitea 地址（如 'https://git.example.com'），
+ *    并填好 gitea.owner 与 gitea.repo。
+ * 3. 若 Gitea 与下载页跨域且未开启 CORS，建议配合 website/deploy/nginx.conf
+ *    将 gitea.apiBaseUrl 设为 '/gitea-api'，即可实时读取最新版本号、文件体积与更新日志；
+ *    即使 API 跨域受限，点击下载链接依然会直连 Gitea Release 附件，不受 CORS 影响。
+ * 4. 若纯内网部署、不需要保留 GitHub 备用源，可将 github.enabled 设为 false。
+ */
+window.LECTIO_SITE_CONFIG = {
+  // 站点基础信息
+  site: {
+    name: 'Lectio',
+    tagline: '面向高校与职教教师的本地桌面 AI 备课工作台',
+    footerNote: '仅本地运行 · 无需注册 · 开放源码',
+  },
+
+  // 主下载源：Gitea Releases（填好 baseUrl 后自动成为默认首选节点）
+  gitea: {
+    enabled: true,
+    label: 'Gitea 节点',
+    description: 'Gitea Releases 高速直连',
+    // Gitea 仓库根地址（末尾不要加斜杠）；留空时自动退回备用源
+    baseUrl: 'https://gitea.com',
+    // 经由本站 Nginx 同源反代请求 Gitea API（无反代环境会自动回退直连 baseUrl）
+    apiBaseUrl: '/gitea-api',
+    // Gitea 仓库所有者与仓库名
+    owner: 'jusong1005',
+    repo: 'teaching-agent-public',
+    // 可选：手动指定 Releases 列表页链接，留空自动拼接 {baseUrl}/{owner}/{repo}/releases
+    releasesPageUrl: '',
+  },
+
+  // 可选：直接由本台 Web 服务器静态目录分发安装包（如 Nginx 的 /releases/v0.3.12/）
+  selfHosted: {
+    enabled: false,
+    label: '本站直链',
+    description: '同台服务器静态文件直出',
+    // 附件将按 {baseUrl}/v{version}/{filename} 拼接
+    baseUrl: '/releases',
+  },
+
+  // 备用下载源：GitHub Releases（当 gitea.baseUrl 为空时默认启用；纯内网部署可设为 false）
+  github: {
+    enabled: true,
+    owner: 'jusong1005',
+    repo: 'teaching-agent-public',
+    // 是否启用国内镜像加速节点（与桌面端自动更新同源）
+    enableMirror: true,
+    mirrorPrefix: 'https://gh-proxy.org/',
+    mirrorLabel: '国内镜像加速',
+    directLabel: 'GitHub 官方直连',
+    // 备选镜像（用于拉取 latest.json 探测版本号）
+    manifestMirrors: [
+      'https://gh-proxy.org/https://github.com/jusong1005/teaching-agent-public/releases/latest/download/latest.json',
+      'https://v6.gh-proxy.com/https://github.com/jusong1005/teaching-agent-public/releases/latest/download/latest.json',
+      'https://github.com/jusong1005/teaching-agent-public/releases/latest/download/latest.json',
+    ],
+  },
+
+  // 离线与静态兜底版本信息（无法实时请求 API 时自动使用，发版后建议同步更新版本号）
+  fallback: {
+    version: '0.3.12',
+    publishedAt: '2026-12-10',
+    assets: {
+      winExe: {
+        template: 'Lectio_{version}_x64-setup.exe',
+        fallbackSize: '55.4 MB',
+        label: 'Windows 安装程序 (.exe)',
+      },
+      macArmPkg: {
+        template: 'Lectio_{version}_aarch64.pkg',
+        fallbackSize: '64.3 MB',
+        label: 'macOS 安装向导 (.pkg)',
+      },
+      macArmDmg: {
+        template: 'Lectio_{version}_aarch64.dmg',
+        fallbackSize: '65.5 MB',
+        label: 'macOS 磁盘映像 (.dmg)',
+      },
+      macIntelPkg: {
+        template: 'Lectio_{version}_x64.pkg',
+        fallbackSize: '72.2 MB',
+        label: 'macOS 安装向导 (.pkg)',
+      },
+      macIntelDmg: {
+        template: 'Lectio_{version}_x64.dmg',
+        fallbackSize: '73.3 MB',
+        label: 'macOS 磁盘映像 (.dmg)',
+      },
+    },
+  },
+
+  // 近期版本记录（如从 Gitea / GitHub 拉取到更新版本，会自动置顶合并展示）
+  changelog: [
+    {
+      version: '0.3.12',
+      date: '2026-12-10',
+      summary: '出题自动续补满额、学习通 Word 智能导入与章节目录导出',
+      items: [
+        '出题自动续补满额：题量不足或质检拦截后自动续补（最多 3 轮）并跨章避重',
+        '新增学习通章节目录导出：知识图谱支持一键导出 Tab 缩进 .txt，批量导入学习通章节',
+        '新增学习通 Word 智能导入：习题与试卷支持导出 .docx 并规避关键词截断',
+        '题库 Excel 实测对齐：工作表名对齐官方「课程题库」，提升学习通批量导入兼容性',
+      ],
+    },
+    {
+      version: '0.3.11',
+      date: '2026-12-08',
+      summary: '多课件启动提速、编辑防丢保护与本机安全加固',
+      items: [
+        '多课件启动提速：优化课程列表扫盘缓存与启动探活，多份 PPT 打开更快',
+        '编辑防丢与稳定性：补齐关窗草稿提醒、翻页保护及编辑知识点保留完整属性',
+        '导入导出与安全加固：支持多选导入课件，修复试卷 Excel 题序并加固本机接口',
+      ],
+    },
+    {
+      version: '0.3.10',
+      date: '2026-12-06',
+      summary: '知识图谱「逐层星环」同心圆视图与一键全部展开',
+      items: [
+        '知识图谱环形视图升级为「逐层星环」同心圆，点击章或节平滑展开下一层',
+        '支持「逐层展开 / 全部展开」切换，自动避让圆心与相邻标签，联动微课与习题',
+        '应用内更新体验精简提速，无后台任务时一键重启安装',
+      ],
+    },
+    {
+      version: '0.3.9',
+      date: '2026-12-04',
+      summary: '讲义编辑器模块化工作区重构与拖拽吸附排版',
+      items: [
+        '拆分 PPT 舞台、文稿编辑、AI 备课助手、页面导航与整章生成五大独立面板',
+        '新增 4 套可视化工作区排版预设，支持拖拽吸附换位、调宽与单区专注放大',
+        '统一课件与编辑页的左侧导览胶囊尺寸与缩略图双列网格',
+      ],
+    },
+  ],
+};

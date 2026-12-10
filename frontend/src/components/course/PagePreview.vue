@@ -30,7 +30,6 @@ const live = useLiveStore()
 const detail = ref<PageDetail | null>(null)
 const loading = ref(false)
 const failed = ref(false)
-const panel = ref<'notes' | 'text'>('notes')
 
 const cache = new Map<string, Promise<PageDetail>>()
 function load(id: string, n: number) {
@@ -72,9 +71,6 @@ watch(
       const next = await load(id, n)
       if (props.chapterId === id && props.page === n) {
         detail.value = next
-        if (!(next.noteFile || next.note || '').trim() && (next.rawText || '').trim()) {
-          panel.value = 'text'
-        }
       }
     } catch {
       if (props.chapterId === id && props.page === n) {
@@ -92,7 +88,8 @@ const at = computed(() => props.pages?.indexOf(props.page) ?? -1)
 const prevPage = computed(() => (props.pages && at.value > 0 ? props.pages[at.value - 1] : null))
 const nextPage = computed(() => (props.pages && at.value >= 0 && at.value < props.pages.length - 1 ? props.pages[at.value + 1] : null))
 
-const blocks = computed(() => parseNoteBlocks(detail.value?.noteFile || detail.value?.note || ''))
+const scriptText = computed(() => (detail.value?.script || detail.value?.noteFile || detail.value?.note || '').trim())
+const blocks = computed(() => parseNoteBlocks(scriptText.value))
 
 /**
  * 要标出来的词：
@@ -194,7 +191,7 @@ async function openInSlides() {
           <AppIcon name="chevron-right" :size="14" />
         </el-button>
         <el-button v-if="closable" size="small" text title="隐藏课件预览" aria-label="隐藏课件预览" @click="emit('close')">
-          <AppIcon name="x" :size="14" />
+          隐藏预览
         </el-button>
       </div>
     </div>
@@ -211,11 +208,8 @@ async function openInSlides() {
       <span v-else class="none">{{ loading ? '加载中' : failed ? '读取失败' : '暂无渲染图' }}</span>
     </div>
 
-    <div class="pv-tabs" role="tablist">
-      <div class="pv-seg">
-        <button type="button" role="tab" :aria-selected="panel === 'notes'" :class="{ on: panel === 'notes' }" @click="panel = 'notes'">讲义</button>
-        <button type="button" role="tab" :aria-selected="panel === 'text'" :class="{ on: panel === 'text' }" @click="panel = 'text'">课件原文</button>
-      </div>
+    <div class="pv-tabs">
+      <span class="pv-tab-title">本页讲稿</span>
       <span class="spacer" />
       <el-button size="small" text type="primary" @click="openInSlides">
         <AppIcon name="arrow-up-right" :size="13" /> 在课件中查看
@@ -223,7 +217,7 @@ async function openInSlides() {
     </div>
 
     <div class="pv-body">
-      <template v-if="detail && panel === 'notes'">
+      <template v-if="detail">
         <template v-if="blocks.length">
           <component
             :is="b.kind === 'heading' ? 'h4' : 'p'"
@@ -237,14 +231,8 @@ async function openInSlides() {
             </template>
           </component>
         </template>
-        <p v-else class="none">暂无讲义</p>
+        <p v-else class="none">暂无讲稿</p>
       </template>
-      <p v-else-if="detail" class="pre">
-        <template v-for="(seg, j) in parts(detail.rawText || '暂无文字')" :key="j">
-          <mark v-if="seg.hit">{{ seg.text }}</mark>
-          <template v-else>{{ seg.text }}</template>
-        </template>
-      </p>
     </div>
   </div>
 </template>
@@ -255,10 +243,10 @@ async function openInSlides() {
   flex-direction: column;
   min-height: 0;
   height: 100%;
-  border: 1px solid var(--border);
-  border-radius: var(--r-card);
-  background: var(--bg-surface);
-  box-shadow: var(--shadow-1);
+  border: 0;
+  border-radius: 0;
+  background: var(--bg-elevated);
+  box-shadow: none;
   overflow: hidden;
 }
 
@@ -275,7 +263,13 @@ async function openInSlides() {
 
 .pv-tabs {
   border-top: 1px solid var(--border);
-  padding: 7px 10px;
+  padding: 7px 10px 7px 14px;
+}
+
+.pv-tab-title {
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  color: var(--text-2);
 }
 
 .pv-nav {
@@ -335,14 +329,19 @@ async function openInSlides() {
   height: auto;
   object-fit: contain;
   display: block;
-  border-radius: var(--r-btn);
-  border: 1px solid rgb(255 255 255 / 14%);
-  box-shadow: 0 12px 30px rgb(0 0 0 / 45%), 0 2px 6px rgb(0 0 0 / 26%);
+  border-radius: 5px;
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 8px 22px -6px rgba(24, 26, 24, 0.16), 0 1px 4px rgba(24, 26, 24, 0.06);
   background: #ffffff;
 }
 
+:global([data-theme='dark']) .pv-image img {
+  border-color: rgba(255, 255, 255, 0.12);
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45);
+}
+
 .pv-image .none {
-  color: rgb(255 255 255 / 78%);
+  color: var(--text-3);
 }
 
 .pv-image.dim {

@@ -3914,8 +3914,16 @@ EXERCISE_LINK_BUDGET_CNY = 0.3
 
 
 def _note_pages(directory: Path):
+    """优先读取逐页口播讲稿；缺失页兜底读讲义，兼容老课程与单测。"""
     from lectio import export as export_mod
-    return export_mod.collect(directory, "notes")
+
+    title, script_pages = export_mod.collect(directory, "script")
+    notes_title, note_pages = export_mod.collect(directory, "notes")
+    by_idx = {p.index: p for p in note_pages}
+    for p in script_pages:
+        by_idx[p.index] = p
+    merged = [by_idx[k] for k in sorted(by_idx)]
+    return title or notes_title, merged
 
 
 @app.post("/api/settings/task-thinking")
@@ -4133,6 +4141,38 @@ def exercises_generate(course_id: str):
         )
     except ValueError as exc:
         abort(400, description=str(exc))
+
+    raw_difficulty = body.get("difficulty")
+    if raw_difficulty is not None and str(raw_difficulty).strip():
+        norm_diff = ex._xuexitong_difficulty(raw_difficulty)
+        if not norm_diff:
+            abort(400, description="difficulty 仅支持 易 / 中 / 难")
+        diff_note = f'【目标难易度】本次生成题目整体以「{norm_diff}」难度为主，并在每题 JSON 的 difficulty 字段如实标注 "易"、"中" 或 "难"。'
+        effective_custom_prompt = (
+            f"{effective_custom_prompt}\n\n{diff_note}" if effective_custom_prompt else diff_note
+        )
+
+    raw_mentions = body.get("mentions")
+    if raw_mentions is not None:
+        if not isinstance(raw_mentions, list):
+            abort(400, description="mentions 要是列表")
+        if raw_mentions:
+            from lectio import assistant as assistant_mod
+
+            _, chapter_dirs = _assistant_chapter_dirs("", course_id)
+            chapter_map = {name: path for name, path in chapter_dirs}
+            assembled = assistant_mod.assemble_context(
+                raw_mentions,
+                chapter_map,
+                active_chapter_id=course_id,
+                max_chars=4500,
+            )
+            ctx_text = (assembled.get("contextText") or "").strip()
+            if ctx_text:
+                ref_block = "【教师 @ 引用的参考内容（请结合这些课件页/知识点/已有习题命题或出变式）】\n" + ctx_text
+                effective_custom_prompt = (
+                    f"{effective_custom_prompt}\n\n{ref_block}" if effective_custom_prompt else ref_block
+                )
 
     raw_quotas = body.get("pointQuotas")
     if raw_quotas is not None:
@@ -4503,6 +4543,38 @@ def exercises_export_all():
     return _as_download(response, filename, "exercises-all.xlsx")
 
 
+@app.post("/api/exercises/batch-delete")
+def exercises_batch_delete():
+    """批量删除多道习题（支持跨章节 `items: [{chapterId, id}]`）。"""
+    from lectio import exercises as ex
+
+    body = request.get_json(silent=True) or {}
+    items = body.get("items") if isinstance(body, dict) else None
+    if not isinstance(items, list) or not items:
+        abort(400, description="请选择要删除的习题")
+    by_chapter: dict[str, set[str]] = {}
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        cid = str(it.get("chapterId") or "").strip()
+        qid = str(it.get("id") or "").strip()
+        if cid and qid:
+            by_chapter.setdefault(cid, set()).add(qid)
+    if not by_chapter:
+        abort(400, description="缺少有效的习题标识")
+    deleted = 0
+    for cid, qids in by_chapter.items():
+        directory = _course_dir_or_404(cid)
+        data = ex.load(directory)
+        before = len(data["questions"])
+        data["questions"] = [q for q in data["questions"] if str(q.get("id") or "") not in qids]
+        diff = before - len(data["questions"])
+        if diff > 0:
+            ex.save(directory, data)
+            deleted += diff
+    return jsonify({"ok": True, "deleted": deleted})
+
+
 @app.post("/api/courses/<path:course_id>/exercises/<qid>")
 def exercises_update(course_id: str, qid: str):
     """改一道题，或只改审核状态。`{"delete": true}` 是删除。"""
@@ -4523,6 +4595,98 @@ def exercises_update(course_id: str, qid: str):
             abort(400, description=reason)
     ex.save(directory, data)
     return jsonify(_exercise_payload(directory))
+
+
+@app.post("/api/courses/<path:course_id>/exercises/<qid>/ai-edit")
+def exercises_ai_edit(course_id: str, qid: str):
+    """按教师的自然语言要求用 AI 修改一道已有习题（仅返回改写结果，不直接落盘）。"""
+    from lectio import exercises as ex
+    from lectio.llm import ApiError as LLMApiError
+    from lectio.llm import BudgetExceeded
+
+    directory = _course_dir_or_404(course_id)
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body, dict):
+        abort(400, description="参数格式不对")
+    instruction = str(body.get("instruction") or "").strip()
+    if not instruction:
+        abort(400, description="请输入修改要求")
+    if len(instruction) > 600:
+        abort(400, description="修改要求最多 600 字")
+
+    data = ex.load(directory)
+    stored = next((q for q in data["questions"] if q.get("id") == qid), None)
+    if stored is None:
+        abort(404, description="没有这道题")
+
+    kind = str(stored.get("type") or "single")
+    current = body.get("current") if isinstance(body.get("current"), dict) else {}
+    cur_q = {
+        "type": kind,
+        "question": str(current.get("question") or stored.get("question") or "").strip(),
+        "options": current.get("options") if isinstance(current.get("options"), dict) else (stored.get("options") or {}),
+        "answer": current.get("answer") if current.get("answer") not in (None, "") else stored.get("answer"),
+        "explanation": str(current.get("explanation") or stored.get("explanation") or "").strip(),
+        "difficulty": ex._xuexitong_difficulty(current.get("difficulty") or stored.get("difficulty")) or "中",
+        "page": int(current.get("page") or stored.get("page") or 0),
+        "knowledge_points": stored.get("knowledge_points") or [],
+    }
+
+    _, pages = _note_pages(directory)
+    valid_pages = {p.index for p in pages}
+    page_text = next((p.text for p in pages if p.index == cur_q["page"]), "")
+    if not page_text and pages:
+        page_text = pages[0].text
+
+    client, resolved = _resolve_assistant_client(course_id, 0.3, "exercise_edit", body)
+    client.stage = "exercise_ai_edit"
+
+    kind_label = ex.TYPE_LABELS.get(kind, kind)
+    fmt_hint = {
+        "single": '{"question":"题干","options":{"a":"...","b":"...","c":"...","d":"..."},"answer":"a","difficulty":"易|中|难","explanation":"解析"}',
+        "multiple": '{"question":"题干","options":{"a":"...","b":"...","c":"...","d":"..."},"answer":["a","c"],"difficulty":"易|中|难","explanation":"解析"}',
+        "judge": '{"question":"陈述句题干","answer":"a","difficulty":"易|中|难","explanation":"解析"}（a=正确，b=错误）',
+        "blank": '{"question":"含 ____ 空位的题干","answer":["空1答案"],"difficulty":"易|中|难","explanation":"解析"}',
+        "short": '{"question":"简答题干","answer":"参考答案与要点","difficulty":"易|中|难","explanation":"解析"}',
+    }.get(kind, '{"question":"题干","answer":"答案","difficulty":"易|中|难","explanation":"解析"}')
+
+    system_msg = (
+        "你是高校课程命题专家，请严格按教师要求修改下面这道已有习题，保持题型不变（"
+        f"{kind_label}），确保事实准确、题干自洽且不出现「第X页/讲义/PPT」等字样。\n"
+        f"只输出一个合法 JSON 对象，不要输出任何额外说明或 Markdown 代码块，格式：{fmt_hint}"
+    )
+    user_parts = [
+        f"【当前原题（{kind_label}）】\n{json.dumps(cur_q, ensure_ascii=False)}",
+        f"【教师修改要求】\n{instruction}",
+    ]
+    if page_text:
+        user_parts.append(f"【对应课件讲稿参考】\n{page_text[:2000]}")
+    messages = [
+        {"role": "system", "content": system_msg},
+        {"role": "user", "content": "\n\n".join(user_parts)},
+    ]
+
+    try:
+        raw_reply = client.chat(resolved.text_model, messages, temperature=0.4, max_tokens=1600)
+        parsed = ex._extract_json(raw_reply)
+        if isinstance(parsed, dict) and "question" not in parsed and isinstance(parsed.get("questions"), list) and parsed["questions"]:
+            parsed = parsed["questions"][0]
+        if isinstance(parsed, dict):
+            parsed.setdefault("page", cur_q["page"] or (min(valid_pages) if valid_pages else 1))
+            parsed.setdefault("knowledge_points", cur_q["knowledge_points"])
+            parsed.setdefault("difficulty", cur_q["difficulty"] or "中")
+        normalized, reason = ex.normalize_question(parsed, kind, valid_pages, strict_explanation=False)
+    except BudgetExceeded:
+        abort(429, description="本次改题触发安全预算上限")
+    except LLMApiError as exc:
+        abort(502, description=f"模型调用失败：{_short(str(exc), 160)}")
+    except ValueError:
+        abort(502, description="模型返回格式无法解析，请重试")
+
+    if normalized is None:
+        abort(422, description=f"AI 改写结果未通过格式校验：{reason}")
+
+    return jsonify({"ok": True, "question": normalized})
 
 
 # ---------------------------------------------------------------- 试卷（课程级）
@@ -4882,6 +5046,36 @@ def assistant_mentions():
     course_name, chapter_dirs = _assistant_chapter_dirs(group_id, chapter_id)
     catalog_data = assistant_mod.build_mention_catalog(chapter_dirs, active_chapter_id=chapter_id)
     return jsonify({"courseName": course_name, **catalog_data})
+
+
+@app.get("/api/assistant/sessions")
+def assistant_sessions():
+    """列出 AI 历史会话目录（支持按单章 PPT 与模式筛选）。"""
+    chapter_id = str(request.args.get("chapter") or "").strip()
+    mode = str(request.args.get("mode") or "").strip()
+    return jsonify({"sessions": store.list_assistant_sessions(chapter_id=chapter_id, mode=mode)})
+
+
+@app.post("/api/assistant/sessions/delete")
+def assistant_sessions_delete():
+    """批量删除多条 AI 历史会话。"""
+    body = request.get_json(silent=True) or {}
+    scopes = body.get("scopes") if isinstance(body, dict) else None
+    if not isinstance(scopes, list) or not scopes:
+        abort(400, description="请选择要删除的历史记录")
+    deleted = store.delete_assistant_scopes([str(s) for s in scopes])
+    return jsonify({"ok": True, "deleted": deleted})
+
+
+@app.post("/api/assistant/messages/delete")
+def assistant_messages_delete():
+    """按消息 ID 批量删除当前会话中选定的单条/多条对话。"""
+    body = request.get_json(silent=True) or {}
+    ids = body.get("ids") if isinstance(body, dict) else None
+    if not isinstance(ids, list) or not ids:
+        abort(400, description="请选择要删除的对话消息")
+    deleted = store.delete_assistant_messages([str(mid) for mid in ids])
+    return jsonify({"ok": True, "deleted": deleted})
 
 
 @app.get("/api/assistant/history")

@@ -16,7 +16,7 @@ import VoiceCloneDialog from '@/components/VoiceCloneDialog.vue'
 import VoicePreviewButton from '@/components/VoicePreviewButton.vue'
 import { rememberPage } from '@/components/course/SlidesPane.vue'
 import { ApiError, api, type ClonedVoice, type JobKind, type SectionLevel } from '@/api/client'
-import { chapterNumberOf, formatCount, formatDuration, pageRanges, sectionLevelLabel, stripSectionPrefix } from '@/lib/format'
+import { formatCount, formatDuration, pageRanges, stripSectionPrefix } from '@/lib/format'
 import { knowledgeLabel, matchKnowledgeVideo } from '@/lib/knowledge'
 import { ensureRenderer } from '@/lib/renderer'
 import { normalizeVoiceInput, pickVoice, voiceDisplayName, voiceEngine } from '@/lib/voices'
@@ -30,9 +30,6 @@ const route = useRoute()
 
 const course = computed(() => live.currentCourse)
 const detail = computed(() => live.detail)
-const hasSplitPoints = computed(() =>
-  Boolean(detail.value?.knowledge?.sections?.some((s) => s.points.some((p) => p.pages.length > 0))),
-)
 
 const kpVideosCount = computed(
   () => (course.value?.artifacts.knowledgeVideos ?? 0) || (detail.value?.knowledgeVideos?.length ?? 0),
@@ -53,34 +50,10 @@ const artifacts = computed(() => {
   const kpMb = kpVideosMb.value
   const hasAnyVideo = Boolean(a.video || kpCount > 0)
   const videoParts: string[] = []
-  if (kpCount > 0) videoParts.push(`微课 ${kpCount}段${kpMb ? ` · ${kpMb} MB` : ''}`)
+  if (kpCount > 0) videoParts.push(`微课 ${kpCount} 段${kpMb ? ` · ${kpMb} MB` : ''}`)
   if (a.video) videoParts.push(`整章 ${a.videoMb} MB`)
   return [
-    { name: '讲义', ok: a.notes, detail: `${a.notesDir} 页`, exportKind: a.notesDir ? ('notes' as const) : null },
     { name: '讲稿', ok: a.speech, detail: `${a.speechDir} 页`, exportKind: a.speechDir ? ('script' as const) : null },
-    {
-      name: '音频',
-      ok: a.audio > 0,
-      detail: `${a.audio} 段`,
-      downloads: a.audio > 0 ? [{ label: '打包下载', href: api.downloadUrl(c.id, 'audio'), title: '打包下载全部音频 (.zip)' }] : [],
-    },
-    {
-      name: '字幕',
-      ok: a.subtitles > 0,
-      detail: `${a.subtitles} 页${a.srt ? '' : ' · 无字幕文件'}`,
-      downloads: a.srt
-        ? [
-            { label: '下载 SRT', href: api.downloadUrl(c.id, 'srt'), title: '下载 SRT 字幕文件' },
-            { label: '下载 VTT', href: api.downloadUrl(c.id, 'vtt'), title: '下载 VTT 字幕文件' },
-          ]
-        : [],
-    },
-    {
-      name: '分页视频',
-      ok: a.clips > 0,
-      detail: `${a.clips} 个`,
-      downloads: a.clips > 0 ? [{ label: '打包下载', href: api.downloadUrl(c.id, 'clips'), title: '打包下载分页视频 (.zip)' }] : [],
-    },
     {
       name: '视频',
       ok: hasAnyVideo,
@@ -89,7 +62,7 @@ const artifacts = computed(() => {
         ...(kpCount > 0
           ? [
               {
-                label: kpMb ? `一键打包微课 (.zip · ${kpMb} MB)` : '一键打包微课 (.zip)',
+                label: kpMb ? `打包下载微课 (.zip · ${kpMb} MB)` : '打包下载微课 (.zip)',
                 href: api.knowledgeVideosZipUrl(c.id),
                 title: `一键打包下载全部 ${kpCount} 段知识点微课视频（.zip${kpMb ? `，共 ${kpMb} MB` : ''}）`,
                 primary: true,
@@ -103,24 +76,6 @@ const artifacts = computed(() => {
                 href: api.downloadUrl(c.id, 'video'),
                 title: `下载整章单文件视频 video.mp4（${a.videoMb} MB）`,
               },
-            ]
-          : []),
-        ...(a.video || a.clips > 0
-          ? [
-              {
-                label: '按节打包（学习通）',
-                href: api.downloadUrl(c.id, 'videos-by-section'),
-                title: '按节合并打包下载（适合导入学习通）',
-              },
-              ...(hasSplitPoints.value
-                ? [
-                    {
-                      label: '按知识点打包',
-                      href: api.downloadUrl(c.id, 'videos-by-point'),
-                      title: '按知识点打包下载视频 (.zip)',
-                    },
-                  ]
-                : []),
             ]
           : []),
       ],
@@ -381,9 +336,6 @@ const sourceChapterPpt = computed(() => {
   const title = course.value?.title ?? ''
   return title ? live.pptNameOf(title) : sourceName.value
 })
-/** 分段下拉里示例编号用的章号：从这一章的名字里认 */
-const exampleChapter = computed(() => chapterNumberOf(course.value?.title))
-
 /** 章号只对课件包有意义（zip 里按「第N章」挑）；单个 PPT 不显示，免得老师以为要填对 */
 const chapterNeeded = computed(() => (jobPpt.value.trim() || knownSource.value).toLowerCase().endsWith('.zip'))
 
@@ -541,11 +493,10 @@ const genKinds = computed(() => {
   return [...list].sort((a, b) => (order[a.id] ?? 9) - (order[b.id] ?? 9))
 })
 
-/** 主按钮与次要工具分离：概览页只常驻核心生成动作，解析并渲染画面收进「更多操作」，避免视觉拥挤 */
+/** 主按钮与次要工具分离：概览页只常驻核心生成动作 */
 const primaryGenKinds = computed(() => genKinds.value.filter((k) => !['dry-run', 'render'].includes(k.id)))
-const extraGenKinds = computed(() => genKinds.value.filter((k) => ['dry-run', 'render'].includes(k.id)))
 
-/** 参数区默认折叠（与讲义编辑器一致），缺少源路径时自动展开 */
+/** 参数区默认折叠（与讲稿编辑器一致），缺少源路径时自动展开 */
 const paramsOpen = ref(false)
 const showAllJobs = ref(false)
 
@@ -554,16 +505,11 @@ const paramsSummary = computed(() => {
   const pacing =
     sectionLevel.value === 4
       ? minKpMinutes.value > 0
-        ? `每知识点 ${minKpMinutes.value}~${sectionMinutes.value}分`
-        : `每知识点 ≤${sectionMinutes.value}分`
+        ? `每知识点 ${minKpMinutes.value}~${sectionMinutes.value} 分钟`
+        : `每知识点 ≤${sectionMinutes.value} 分钟`
       : `目标 ${targetMinutes.value}分`
   return [voiceName, pacing].filter(Boolean).join(' · ')
 })
-
-function runExtraKind(kindId: string) {
-  const found = extraGenKinds.value.find((k) => k.id === kindId)
-  if (found) void startJob(found)
-}
 
 function isKindPaid(kind: JobKind): boolean {
   return Boolean(kind.paid || kind.id === 'media' || kind.id === 'tts' || kind.id === 'notes' || kind.id === 'full')
@@ -581,7 +527,7 @@ function kindLabel(kind: JobKind): string {
   const hasVideos = Boolean(a?.video || (a?.knowledgeVideos ?? 0) > 0)
   if (kind.id === 'full') return hasVideos ? '重新一键生成视频' : '一键生成到视频'
   if (!a) return kind.title
-  if (kind.id === 'notes') return a.notes ? '重新生成讲义与讲稿' : '生成讲义与讲稿'
+  if (kind.id === 'notes') return a.speech || a.notes ? '重新生成讲稿' : '生成讲稿'
   if (kind.id === 'media') return hasVideos ? '重新生成音视频' : a.clips ? '继续生成音视频' : '生成音视频'
   if (kind.id === 'tts') return a.audio ? '重新生成音频' : '生成音频'
   if (kind.id === 'video') return hasVideos ? '重新生成视频' : a.clips ? '继续生成视频' : '生成视频'
@@ -867,7 +813,7 @@ defineExpose({ scrollToGenerate })
             </span>
             <span v-else-if="course.artifacts.video" class="eyebrow-ok">已成片</span>
             <span v-else-if="!hasPacing" class="eyebrow-muted">未生成</span>
-            <span v-else class="eyebrow-muted">已生成讲义</span>
+            <span v-else class="eyebrow-muted">已生成讲稿</span>
             <template v-if="issueTotal">
               <span class="eyebrow-sep">·</span>
               <button type="button" class="eyebrow-warn num" @click="scrollToSection('sec-review')">
@@ -879,10 +825,10 @@ defineExpose({ scrollToGenerate })
           <div class="head-title-row">
             <h2 :title="live.pptNameFor(course.title) ?? course.title">{{ course.title }}</h2>
             <div class="head-cta">
-              <el-button v-if="course.pages" size="small" type="primary" @click="openPage(1)">
-                <AppIcon name="pencil" :size="13" /> 编辑讲义
+              <el-button v-if="course.pages" size="small" @click="openPage(1)">
+                <AppIcon name="pencil" :size="13" /> 编辑讲稿
               </el-button>
-              <el-button v-else size="small" type="primary" @click="scrollToGenerate">
+              <el-button v-else size="small" @click="scrollToGenerate">
                 <AppIcon name="wand" :size="13" /> 前往生成
               </el-button>
             </div>
@@ -961,8 +907,6 @@ defineExpose({ scrollToGenerate })
         <section id="sec-generate" ref="generateEl" class="ed-sec gen-anchor">
           <div class="sec-head">
             <h3>生成</h3>
-            <span class="sec-spacer" />
-            <el-button size="small" text @click="router.push('/tasks')">全部任务 →</el-button>
           </div>
 
           <div class="gen-row">
@@ -978,26 +922,10 @@ defineExpose({ scrollToGenerate })
               @click="startJob(kind)"
             >
               <AppIcon v-if="kind.id === 'full'" name="film" :size="13" />
+              <AppIcon v-else-if="kind.id === 'notes'" name="pencil" :size="13" />
               <AppIcon v-else-if="kind.id === 'video' || kind.id === 'media'" name="monitor-play" :size="13" />
-              {{ kindLabel(kind) }}<em v-if="isKindPaid(kind)" class="paid">计费</em>
+              {{ kindLabel(kind) }}<em v-if="isKindPaid(kind)" class="paid">· 计费</em>
             </el-button>
-            <el-dropdown
-              v-if="extraGenKinds.length"
-              trigger="click"
-              :disabled="!!live.activeJob"
-              @command="runExtraKind"
-            >
-              <el-button size="small" :disabled="!!live.activeJob">
-                更多操作 <AppIcon name="chevron-down" :size="12" style="margin-left: 3px" />
-              </el-button>
-              <template #dropdown>
-                <el-dropdown-menu>
-                  <el-dropdown-item v-for="kind in extraGenKinds" :key="kind.id" :command="kind.id">
-                    {{ kindLabel(kind) }}
-                  </el-dropdown-item>
-                </el-dropdown-menu>
-              </template>
-            </el-dropdown>
             <button
               type="button"
               class="params-toggle"
@@ -1006,7 +934,7 @@ defineExpose({ scrollToGenerate })
               @click="paramsOpen = !paramsOpen"
             >
               <AppIcon name="sliders" :size="13" />
-              <span class="num">参数设置 · {{ paramsSummary }}</span>
+              <span class="num">参数 · {{ paramsSummary }}</span>
               <AppIcon :name="paramsOpen ? 'chevron-up' : 'chevron-down'" :size="13" />
             </button>
           </div>
@@ -1025,36 +953,15 @@ defineExpose({ scrollToGenerate })
                 <span class="gf-lbl">章号</span>
                 <el-input-number v-model="jobChapter" :value-on-clear="1" :min="1" :max="99" size="small" controls-position="right" style="width: 88px" />
               </span>
-              <span class="gf-pair">
-                <span class="gf-lbl">划分</span>
-                <el-select v-model="sectionLevel" size="small" style="width: 136px">
-                  <template #label="{ label }">
-                    <span class="gf-selected" :title="String(label ?? '')">{{ label }}</span>
-                  </template>
-                  <el-option :value="2" :label="sectionLevelLabel(2, exampleChapter)" />
-                  <el-option :value="3" :label="sectionLevelLabel(3, exampleChapter)" />
-                  <el-option :value="4" label="按知识点" />
-                </el-select>
-              </span>
-              <span v-if="sectionLevel !== 4" class="gf-pair">
-                <span class="gf-lbl">目标时长</span>
-                <el-input-number v-model="targetMinutes" :value-on-clear="45" :min="1" :max="600" size="small" controls-position="right" style="width: 90px" />
-                <span class="gf-unit">分钟</span>
-              </span>
-              <span v-if="sectionLevel === 4" class="gf-pair" title="短于此时长的知识点自动并入同节相邻知识点；设为 0 表示不合并">
+              <span class="gf-pair" title="短于此时长的知识点自动并入同节相邻知识点；设为 0 表示不合并">
                 <span class="gf-lbl">单知识点下限</span>
                 <el-input-number v-model="minKpMinutes" :value-on-clear="1" :min="0" :max="30" :step="0.5" size="small" controls-position="right" style="width: 86px" />
                 <span class="gf-unit">分钟</span>
               </span>
               <span class="gf-pair">
-                <span class="gf-lbl">{{ sectionLevel === 4 ? '单知识点上限' : '单节上限' }}</span>
+                <span class="gf-lbl">单知识点上限</span>
                 <el-input-number v-model="sectionMinutes" :value-on-clear="3" :min="0.5" :max="120" :step="0.5" size="small" controls-position="right" style="width: 86px" />
                 <span class="gf-unit">分钟</span>
-              </span>
-              <span class="gf-pair">
-                <span class="gf-lbl">语速</span>
-                <el-input-number v-model="speechRate" :value-on-clear="244" :min="60" :max="600" :step="1" size="small" controls-position="right" style="width: 88px" />
-                <span class="gf-unit">字/分</span>
               </span>
             </div>
             <div class="gen-form">
@@ -1110,26 +1017,9 @@ defineExpose({ scrollToGenerate })
               </span>
               <span v-else class="chip chip--warn" :title="providers.ttsProblem">未配置语音合成</span>
               <span class="gf-checks">
-                <el-checkbox v-model="qualityCheck" size="small">质量检查</el-checkbox>
-                <el-checkbox v-model="noResume" size="small" title="忽略已有讲义与讲稿缓存，强制全部重新生成">忽略缓存重算</el-checkbox>
-                <el-checkbox v-model="titleBar" size="small" title="在视频画面顶部叠加章节与当前知识点标题条">视频顶部标题条</el-checkbox>
-                <el-checkbox
-                  v-model="mergeChapterVideo"
-                  size="small"
-                  title="勾选后除按知识点微课短视频外，额外合并一份整章单文件 video.mp4"
-                >
-                  合并整章视频
-                </el-checkbox>
+                <el-checkbox v-model="noResume" size="small" title="忽略已有讲稿缓存，强制全部重新生成">忽略缓存重算</el-checkbox>
               </span>
             </div>
-            <p class="gen-micro-text">
-              <template v-if="minKpMinutes > 0">
-                按知识点生成独立短视频：≥{{ minKpMinutes }} 分钟独立成片，不足自动并入同节相邻知识点。
-              </template>
-              <template v-else>
-                按知识点生成独立短视频：不合并短知识点，每个知识点独立成片。
-              </template>
-            </p>
           </div>
 
           <div v-if="live.activeJob" class="job-live">
@@ -1218,15 +1108,6 @@ defineExpose({ scrollToGenerate })
             <span class="sec-hint num">
               {{ totalKnowledgePoints || knowledgeOverviewRows.length }} 个知识点{{ kpVideosCount ? ` · 已合成 ${kpVideosCount} 段微课${kpVideosMb ? `（${kpVideosMb} MB）` : ''}` : '' }}
             </span>
-            <span class="sec-spacer" />
-            <a
-              v-if="kpVideosCount > 0"
-              class="ed-link-primary"
-              :href="api.knowledgeVideosZipUrl(course.id)"
-              :title="`一键打包下载全部 ${kpVideosCount} 段微课视频（.zip${kpVideosMb ? `，共 ${kpVideosMb} MB` : ''}）`"
-            >
-              <AppIcon name="download" :size="13" /> 打包下载全部微课 (.zip)
-            </a>
           </div>
 
           <div class="kp-list">
@@ -1257,7 +1138,6 @@ defineExpose({ scrollToGenerate })
                   </div>
                 </div>
                 <div class="kp-ops">
-                  <button v-if="kp.startPage" type="button" class="ed-text-btn" @click="jumpToSlide(kp.startPage)">查看课件</button>
                   <a
                     v-if="kp.videoUrl"
                     class="ed-accent-link"
@@ -1384,7 +1264,7 @@ defineExpose({ scrollToGenerate })
         <section id="sec-pages" class="ed-sec" data-check="pages">
           <div class="sec-head">
             <h3>分页明细</h3>
-            <span class="sec-hint num">共 {{ detail?.pageRows?.length ?? course.pages }} 页 · 点击任意行进入讲义编辑器</span>
+            <span class="sec-hint num">共 {{ detail?.pageRows?.length ?? course.pages }} 页 · 点击任意行编辑讲稿</span>
           </div>
           <el-table
             v-loading="detailLoading && !(detail?.pageRows?.length)"
@@ -1478,13 +1358,13 @@ defineExpose({ scrollToGenerate })
 }
 
 .editorial-doc {
-  max-width: 860px;
+  max-width: 920px;
   width: 100%;
   margin: 0 auto;
-  padding: 28px 0 64px;
+  padding: 30px 0 64px;
   display: flex;
   flex-direction: column;
-  gap: 20px;
+  gap: 0;
 }
 
 /* ---------------------------------------------------------- 杂志式章节头 */
@@ -1510,7 +1390,7 @@ defineExpose({ scrollToGenerate })
 }
 
 .eyebrow-sep {
-  color: var(--border-strong);
+  color: var(--text-3);
 }
 
 .eyebrow-ok {
@@ -1547,10 +1427,11 @@ defineExpose({ scrollToGenerate })
 .head-title-row h2 {
   margin: 0;
   flex: 1 1 260px;
-  font-size: 26px;
-  font-weight: 700;
-  line-height: 1.3;
-  letter-spacing: -0.025em;
+  font-family: var(--font-serif);
+  font-size: 28px;
+  font-weight: 600;
+  line-height: 1.28;
+  letter-spacing: -0.02em;
   color: var(--text-1);
   overflow-wrap: anywhere;
 }
@@ -1568,17 +1449,16 @@ defineExpose({ scrollToGenerate })
   white-space: nowrap;
 }
 
-/* 4 列数据卡片带：纯白浮卡落在柔雾浅灰画布上，内以轻细竖线分隔 */
+/* 4 列开放数据带（零卡片套框，仅上下 1px 建筑细线与内部轻竖线） */
 .stats {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 16px 20px;
-  margin-top: 8px;
-  padding: 18px 22px;
-  border: 1px solid var(--border);
-  border-radius: var(--r-card);
-  background: var(--bg-surface);
-  box-shadow: var(--shadow-1);
+  margin-top: 14px;
+  padding: 20px 0;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  background: transparent;
   align-items: start;
 }
 
@@ -1586,11 +1466,11 @@ defineExpose({ scrollToGenerate })
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 5px;
 }
 
 .metric + .metric {
-  padding-left: 18px;
+  padding-left: 20px;
   border-left: 1px solid var(--border);
 }
 
@@ -1601,9 +1481,10 @@ defineExpose({ scrollToGenerate })
 }
 
 .metric-val {
-  font-size: 22px;
-  font-weight: 700;
-  line-height: 1.2;
+  font-family: var(--font-serif);
+  font-size: 25px;
+  font-weight: 600;
+  line-height: 1.15;
   letter-spacing: -0.02em;
   color: var(--text-1);
 }
@@ -1635,18 +1516,20 @@ defineExpose({ scrollToGenerate })
   }
 }
 
-/* ---------------------------------------------------------- 立体卡片章节区块 */
+/* ---------------------------------------------------------- 开放式建筑章节区块（去卡片化） */
 
 .ed-sec {
   display: flex;
   flex-direction: column;
   gap: 14px;
-  padding: 20px 22px;
-  border: 1px solid var(--border);
-  border-radius: var(--r-card);
-  background: var(--bg-surface);
-  box-shadow: var(--shadow-1);
+  padding: 24px 0;
+  border-bottom: 1px solid var(--border);
+  background: transparent;
   scroll-margin-top: 24px;
+}
+
+.ed-sec:last-child {
+  border-bottom: 0;
 }
 
 .sec-head {
@@ -1654,14 +1537,12 @@ defineExpose({ scrollToGenerate })
   align-items: baseline;
   flex-wrap: wrap;
   gap: 8px 12px;
-  padding-bottom: 10px;
-  border-bottom: 1px solid var(--border);
 }
 
 .sec-head h3 {
   margin: 0;
-  font-size: var(--fs-lg);
-  font-weight: 700;
+  font-size: var(--fs-emph);
+  font-weight: 600;
   color: var(--text-1);
   flex: 0 0 auto;
 }
@@ -1704,9 +1585,10 @@ defineExpose({ scrollToGenerate })
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 10px 14px;
-  border-left: 3px solid var(--warn-fill);
-  border-radius: 0 var(--r-btn) var(--r-btn) 0;
+  margin-top: 16px;
+  padding: 11px 14px;
+  border: 1px solid color-mix(in srgb, var(--warn) 28%, var(--border));
+  border-radius: var(--r-btn);
   background: var(--warn-weak);
   color: var(--text-1);
   font-size: var(--fs-md);
@@ -1725,10 +1607,11 @@ defineExpose({ scrollToGenerate })
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 10px 14px;
-  border-left: 3px solid var(--danger, #dc2626);
-  border-radius: 0 var(--r-btn) var(--r-btn) 0;
-  background: var(--danger-weak, rgba(220, 38, 38, 0.08));
+  margin-top: 16px;
+  padding: 11px 14px;
+  border: 1px solid color-mix(in srgb, var(--danger) 28%, var(--border));
+  border-radius: var(--r-btn);
+  background: var(--danger-weak);
   color: var(--text-1);
   font-size: var(--fs-md);
 }
@@ -1778,23 +1661,24 @@ defineExpose({ scrollToGenerate })
 }
 
 .gen-row .paid {
-  margin-left: 6px;
-  padding: 0 5px;
-  border-radius: var(--r-xs);
-  background: color-mix(in srgb, var(--accent-btn-text) 18%, transparent);
-  color: var(--accent-btn-text);
-  font-size: 10px;
+  margin-left: 3px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  opacity: 0.82;
+  font-size: 11px;
+  font-weight: 500;
   font-style: normal;
-  line-height: 16px;
+  line-height: 1;
 }
 
 .gen-row :deep(.el-button--primary.is-plain) .paid {
-  background: var(--bg-subtle);
   color: var(--text-3);
+  opacity: 1;
 }
 
 .gen-row :deep(.el-button--primary.is-plain:hover) .paid {
-  background: var(--bg-sunken);
   color: var(--text-2);
 }
 
@@ -1916,9 +1800,9 @@ defineExpose({ scrollToGenerate })
 
 .job-live {
   padding: 12px 14px;
-  border-left: 3px solid var(--accent-fill);
+  border: 1px solid color-mix(in srgb, var(--accent) 26%, var(--border));
   background: var(--accent-weak);
-  border-radius: 0 var(--r-btn) var(--r-btn) 0;
+  border-radius: var(--r-btn);
 }
 
 .job-head {
@@ -1959,6 +1843,10 @@ defineExpose({ scrollToGenerate })
   color: var(--text-2);
   font-size: var(--fs-sm);
   transition: background-color var(--dur-fast);
+}
+
+.job:last-of-type {
+  border-bottom: 0;
 }
 
 .job:hover {
@@ -2122,20 +2010,23 @@ defineExpose({ scrollToGenerate })
 .ed-accent-link {
   display: inline-flex;
   align-items: center;
-  padding: 3px 10px;
-  border-radius: var(--r-pill);
-  background: var(--bg-subtle);
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid var(--btn-border);
+  border-radius: var(--r-btn);
+  background: var(--btn-bg);
   color: var(--text-1);
   font-size: var(--fs-xs);
   font-weight: 500;
   text-decoration: none;
   white-space: nowrap;
-  transition: background-color var(--dur-fast), color var(--dur-fast);
+  transition: background-color var(--dur-fast), border-color var(--dur-fast), color var(--dur-fast);
 }
 
 .ed-accent-link:hover {
-  background: var(--accent-weak);
-  color: var(--accent);
+  background: var(--btn-hover-bg);
+  border-color: var(--btn-hover-border);
+  color: var(--text-1);
   text-decoration: none;
 }
 
@@ -2190,10 +2081,23 @@ defineExpose({ scrollToGenerate })
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 7px;
-  padding: 13px 2px;
-  border-bottom: 1px solid var(--border);
+  gap: 10px;
+  padding: 4px 0;
   font-size: var(--fs-md);
+}
+
+.art + .art {
+  padding-left: 28px;
+  border-left: 1px solid var(--border);
+}
+
+@media (max-width: 720px) {
+  .art + .art {
+    padding-left: 0;
+    padding-top: 16px;
+    border-left: 0;
+    border-top: 1px solid var(--border);
+  }
 }
 
 .art-top {
@@ -2229,17 +2133,17 @@ defineExpose({ scrollToGenerate })
   flex-wrap: wrap;
   align-items: center;
   gap: 6px 8px;
-  padding-left: 16px;
 }
 
 .exp {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
   max-width: 100%;
-  padding: 4px 12px;
-  border: 1px solid transparent;
-  border-radius: var(--r-pill);
+  height: var(--h-ctl-sm);
+  padding: 0 11px;
+  border: 1px solid var(--btn-border);
+  border-radius: var(--r-btn);
   background: var(--btn-bg);
   color: var(--text-1);
   font-size: var(--fs-xs);
@@ -2248,24 +2152,27 @@ defineExpose({ scrollToGenerate })
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  transition: background-color var(--dur-fast), color var(--dur-fast);
+  transition: background-color var(--dur-fast), border-color var(--dur-fast), color var(--dur-fast);
 }
 
 .exp:hover {
   background: var(--btn-hover-bg);
-  color: var(--accent);
+  border-color: var(--btn-hover-border);
+  color: var(--text-1);
   text-decoration: none;
 }
 
 .exp--primary {
-  background: var(--accent-weak);
-  color: var(--accent);
-  font-weight: 600;
+  border-color: var(--btn-border);
+  background: var(--btn-bg);
+  color: var(--text-1);
+  font-weight: 500;
 }
 
 .exp--primary:hover {
-  background: var(--accent-soft);
-  color: var(--accent-hover);
+  background: var(--btn-hover-bg);
+  border-color: var(--btn-hover-border);
+  color: var(--accent);
   text-decoration: none;
 }
 
@@ -2535,6 +2442,10 @@ defineExpose({ scrollToGenerate })
   border-radius: 999px;
   background: var(--border-strong);
   transition: width var(--dur-fast), background-color var(--dur-fast);
+}
+
+:global(.dark) .minimap-dash {
+  background: rgba(255, 255, 255, 0.28);
 }
 
 .minimap-dash.on {

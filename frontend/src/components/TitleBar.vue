@@ -65,10 +65,7 @@ const runningText = computed(() => {
 })
 
 const where = computed(() => {
-  if (route.name === 'slides') {
-    const title = (live.currentCourse?.title ?? String(route.params.courseId ?? '')).replace(/\.(pptx?|pdf)$/i, '')
-    return `${title} · 第 ${live.page?.index ?? route.params.pageNo ?? 1} 页`
-  }
+  if (route.name === 'slides') return '编辑讲稿'
   return (route.meta.title as string) ?? ''
 })
 
@@ -190,14 +187,6 @@ function onUpdateChipClick() {
     <button class="tb-btn" :title="`主题：${themeLabel}`" @click="cycleTheme">
       <AppIcon :name="themeIcon" :size="15" />
     </button>
-    <button
-      class="tb-btn"
-      :class="{ on: route.name === 'settings' }"
-      :title="updater.showBadge ? `设置 · 有新版本 v${updater.version}` : isMac ? '设置 (⌘,)' : '设置 (Ctrl+,)'"
-      @click="router.push('/settings')"
-    >
-      <AppIcon name="settings" :size="15" />
-    </button>
 
     <div v-if="isDesktop && !isMac" class="win-controls">
       <button class="win-btn" title="最小化" aria-label="最小化" @click="minimizeWindow">
@@ -233,9 +222,8 @@ function onUpdateChipClick() {
   align-items: center;
   gap: 8px;
   padding: 0 12px 0 14px;
-  background: var(--bg-topbar);
+  background: var(--bg-elevated);
   border-bottom: 1px solid var(--border);
-  box-shadow: var(--edge-bottom);
   user-select: none;
   transition: padding-left var(--dur-fast) var(--ease);
 }
@@ -281,11 +269,11 @@ function onUpdateChipClick() {
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  height: 26px;
+  height: 28px;
   padding: 0 6px 0 10px;
-  border: 1px solid transparent;
+  border: 1px solid var(--border);
   border-radius: var(--r-btn);
-  background: var(--btn-bg);
+  background: var(--bg-app);
   color: var(--text-3);
   font-size: var(--fs-xs);
   cursor: pointer;
@@ -293,7 +281,8 @@ function onUpdateChipClick() {
 }
 
 .search-trigger:hover {
-  background: var(--btn-hover-bg);
+  border-color: var(--border-strong);
+  background: var(--bg-surface);
   color: var(--text-2);
 }
 
@@ -309,17 +298,19 @@ function onUpdateChipClick() {
 
 .source-chip {
   max-width: 280px;
-  height: 26px;
-  padding: 0 9px;
-  border: 1px solid transparent;
-  background: var(--btn-bg);
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-btn);
+  background: var(--bg-surface);
   color: var(--text-1);
-  font-weight: 600;
-  transition: background-color var(--dur-fast);
+  font-weight: 500;
+  transition: border-color var(--dur-fast), background-color var(--dur-fast);
 }
 
 .source-chip:hover {
-  background: var(--btn-hover-bg);
+  border-color: var(--border-strong);
+  background: var(--bg-app);
 }
 
 .live-dot {
@@ -402,8 +393,9 @@ function onUpdateChipClick() {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 3px 10px;
-  border-radius: 999px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: var(--r-btn);
   border: 1px solid var(--accent-btn-border);
   background: var(--accent-btn-bg);
   color: var(--accent-btn-text);

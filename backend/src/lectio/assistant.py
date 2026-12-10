@@ -26,7 +26,7 @@ from . import providers as _providers
 from . import store as _store
 from .llm import BudgetExceeded, LLMClient
 
-MAX_MENTIONS = 12
+MAX_MENTIONS = 200
 MAX_CONTEXT_CHARS = 24000
 MAX_EXISTING_PER_POINT = 6
 MAX_QUESTIONS_IN_CATALOG = 80
@@ -114,13 +114,14 @@ def _read_report_pages(directory: Path) -> dict[int, dict[str, Any]]:
 
 
 def _chapter_note_map(directory: Path) -> dict[int, str]:
-    """返回 `{page_index: text}`，优先读讲义 `notes/page_NNN.md`，无讲义页回退课件文字层 `raw_text`。"""
+    """返回 `{page_index: text}`，优先读口播讲稿 `讲稿/page_NNN.md`，缺失页回退讲义与课件文字层。"""
+    out = _chapter_script_map(directory)
     _, note_pages = _export.collect(directory, "notes")
-    out: dict[int, str] = {}
     for p in note_pages:
+        idx = int(p.index)
         txt = (getattr(p, "text", "") or "").strip()
-        if txt:
-            out[int(p.index)] = txt
+        if idx not in out and txt:
+            out[idx] = txt
     report_pages = _read_report_pages(directory)
     for idx, info in report_pages.items():
         if idx not in out and info.get("raw_text"):

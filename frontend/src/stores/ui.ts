@@ -74,10 +74,17 @@ export const useUiStore = defineStore('ui', {
     },
 
     apply() {
+      const root = document.documentElement
       const resolved = this.resolvedTheme
-      document.documentElement.dataset.theme = resolved
-      document.documentElement.classList.toggle('dark', resolved === 'dark')
-      document.documentElement.dataset.density = this.density
+      const changed = root.dataset.theme && root.dataset.theme !== resolved
+      if (changed) root.classList.add('theme-switching')
+      root.dataset.theme = resolved
+      root.classList.toggle('dark', resolved === 'dark')
+      root.dataset.density = this.density
+      if (changed) {
+        void root.offsetHeight
+        root.classList.remove('theme-switching')
+      }
     },
 
     setShowRail(value: boolean) {

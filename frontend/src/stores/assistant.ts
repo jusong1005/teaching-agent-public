@@ -8,6 +8,7 @@ import {
   type AssistantMessage,
   type AssistantMode,
   type AssistantScriptDraft,
+  type AssistantSession,
   type AssistantSource,
   type ExerciseStylePreset,
   type MentionCatalog,
@@ -23,11 +24,10 @@ export type AssistantDockMode = 'auto' | 'overlay' | 'docked'
 const WIDTH_KEY = 'ta.assistantWidth'
 const MODEL_KEY = 'ta.assistantModel'
 const DOCK_KEY = 'ta.assistantDockMode'
-const MIN_WIDTH = 320
-const MAX_WIDTH = 620
-const DEFAULT_WIDTH = 360
-/** 课件页与编辑讲义页已内嵌左侧单抽屉；全局右侧抽屉用于概览/习题/试卷/图谱，默认并排停靠避免遮挡操作按钮，仅极窄屏 (< 1120px) 自动走浮层 */
-const OVERLAY_BREAKPOINT = 1120
+const MIN_WIDTH = 300
+const DEFAULT_WIDTH = 380
+/** 全局抽屉取消固定宽度上限，仅留主区域基本安全余量 */
+const OVERLAY_BREAKPOINT = 1024
 
 function loadDockMode(): AssistantDockMode {
   try {
@@ -39,12 +39,11 @@ function loadDockMode(): AssistantDockMode {
   return 'auto'
 }
 
-/** 当前视口下 AI 助手抽屉实际占用的宽度（避免历史大宽度在小屏上把工作区压垮） */
 export function effectiveAssistantWidth(
   width: number,
   viewportWidth = typeof window !== 'undefined' ? window.innerWidth : 1440,
 ): number {
-  const cap = Math.max(MIN_WIDTH, Math.round(viewportWidth * 0.42))
+  const cap = Math.max(MIN_WIDTH, viewportWidth - 260)
   return Math.max(MIN_WIDTH, Math.min(Math.round(width), cap))
 }
 
@@ -67,11 +66,17 @@ function loadModelOverride(): { providerId: string; model: string } {
 function loadWidth(): number {
   try {
     const v = Number(localStorage.getItem(WIDTH_KEY))
-    if (Number.isFinite(v) && v >= MIN_WIDTH && v <= MAX_WIDTH) return Math.round(v)
+    if (Number.isFinite(v) && v >= MIN_WIDTH) return Math.round(v)
   } catch {
     /* ignore */
   }
   return DEFAULT_WIDTH
+}
+
+export function makeChapterSessionScope(chapterId: string, sessionId?: string): string {
+  const cid = (chapterId || '').trim() || '__global'
+  const sid = (sessionId || '').trim() || `s${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`
+  return `ch:${cid}::${sid}`
 }
 
 function errMsg(error: unknown): string {
@@ -95,6 +100,9 @@ export const useAssistantStore = defineStore('assistant', {
     draftMentions: [] as MentionItem[],
     /** 输入框文本 */
     draftText: '',
+    /** 按「模式 + 章节」隔离输入草稿与 `@` 胶囊，避免改写讲稿与自由提问串台 */
+    activeDraftKey: '',
+    draftBuckets: {} as Record<string, { text: string; mentions: MentionItem[] }>,
     /** 出题草稿模式下可选的风格覆盖（空串表示跟随全局默认） */
     exercisePresetOverride: '' as ExerciseStylePreset | '',
     /** 改写模式的目标对象：口播讲稿 / 课件讲义 */
@@ -110,10 +118,16 @@ export const useAssistantStore = defineStore('assistant', {
     catalog: null as MentionCatalog | null,
     catalogKey: '',
     catalogLoading: false,
-    /** 当前课程作用域历史消息 */
+    /** 当前章节/会话作用域历史消息 */
     historyScope: '',
     messages: [] as AssistantMessage[],
     historyLoading: false,
+    /** AI 历史会话目录（按当前 PPT 与模式隔离） */
+    sessions: [] as AssistantSession[],
+    sessionsLoading: false,
+    sessionsKey: '',
+    /** 上一次加载 catalog 对应的章节，用于切章清理残留跨章引用 */
+    lastCatalogChapterId: '',
     /** 流式问答状态 */
     streaming: false,
     streamingText: '',
@@ -298,7 +312,7 @@ export const useAssistantStore = defineStore('assistant', {
     },
 
     setWidth(px: number) {
-      const clamped = Math.max(MIN_WIDTH, Math.min(MAX_WIDTH, Math.round(px)))
+      const clamped = Math.max(MIN_WIDTH, Math.round(px))
       this.width = clamped
       try {
         localStorage.setItem(WIDTH_KEY, String(clamped))
@@ -309,10 +323,6 @@ export const useAssistantStore = defineStore('assistant', {
 
     addMention(item: MentionItem) {
       if (this.draftMentions.some((m) => m.id === item.id)) return
-      if (this.draftMentions.length >= 12) {
-        ElMessage.warning('单次最多引用 12 个上下文对象')
-        return
-      }
       this.draftMentions = [...this.draftMentions, item]
     },
 
@@ -322,6 +332,22 @@ export const useAssistantStore = defineStore('assistant', {
 
     clearMentions() {
       this.draftMentions = []
+    },
+
+    /** 按「模式 + 章节」切换独立的输入草稿与 `@` 胶囊桶 */
+    switchDraftBucket(mode: AssistantMode, chapterId: string) {
+      const nextKey = `${mode}::${(chapterId || '').trim() || '__global'}`
+      if (this.activeDraftKey === nextKey) return
+      if (this.activeDraftKey) {
+        this.draftBuckets[this.activeDraftKey] = {
+          text: this.draftText,
+          mentions: [...this.draftMentions],
+        }
+      }
+      this.activeDraftKey = nextKey
+      const saved = this.draftBuckets[nextKey]
+      this.draftText = saved?.text ?? ''
+      this.draftMentions = saved ? [...saved.mentions] : []
     },
 
     /** 从知识图谱、习题或讲义编辑器一键带入 `@` 引用并打开抽屉 */
@@ -335,6 +361,9 @@ export const useAssistantStore = defineStore('assistant', {
         replaceMentions?: boolean
       },
     ) {
+      const targetMode = opts?.mode ?? this.mode
+      const targetCid = (mention.chapterId || '').trim() || this.lastCatalogChapterId || ''
+      this.switchDraftBucket(targetMode, targetCid)
       if (opts?.replaceMentions) this.draftMentions = [mention]
       else this.addMention(mention)
       if (opts?.mode) this.mode = opts.mode
@@ -346,11 +375,17 @@ export const useAssistantStore = defineStore('assistant', {
     },
 
     async loadCatalog(groupId: string, chapterId: string, force = false) {
-      const key = `${groupId}|${chapterId}`
+      const cid = (chapterId || '').trim()
+      if (cid && this.lastCatalogChapterId && this.lastCatalogChapterId !== cid) {
+        // 切换章节时清理不属于新章节的残留 @ 引用，避免跨章串台
+        this.draftMentions = this.draftMentions.filter((m) => !m.chapterId || m.chapterId === cid)
+      }
+      if (cid) this.lastCatalogChapterId = cid
+      const key = `${groupId}|${cid}`
       if (!force && this.catalog && this.catalogKey === key) return
       this.catalogLoading = true
       try {
-        const res = await api.assistantMentions(groupId, chapterId)
+        const res = await api.assistantMentions(groupId, cid)
         this.catalog = res
         this.catalogKey = key
       } catch {
@@ -360,9 +395,59 @@ export const useAssistantStore = defineStore('assistant', {
       }
     },
 
+    async loadSessions(chapterId = '', mode: AssistantMode | '' = '') {
+      const cid = (chapterId || '').trim()
+      const key = `${cid}|${mode}`
+      if (this.sessionsKey !== key) {
+        this.sessionsKey = key
+        this.sessions = []
+      }
+      this.sessionsLoading = true
+      try {
+        const res = await api.assistantSessions(cid, mode)
+        if (this.sessionsKey === key) {
+          this.sessions = res.sessions ?? []
+        }
+      } catch {
+        if (this.sessionsKey === key) this.sessions = []
+      } finally {
+        this.sessionsLoading = false
+      }
+    },
+
+    async deleteSessions(scopes: string[], chapterId = '', mode: AssistantMode | '' = ''): Promise<number> {
+      const cleaned = scopes.map((s) => s.trim()).filter(Boolean)
+      if (!cleaned.length) return 0
+      try {
+        const res = await api.assistantDeleteSessions(cleaned)
+        if (cleaned.includes(this.historyScope)) {
+          this.messages = []
+        }
+        await this.loadSessions(chapterId, mode)
+        ElMessage.success(`已删除 ${cleaned.length} 条历史对话`)
+        return res.deleted
+      } catch (error) {
+        ElMessage.error(`删除失败：${errMsg(error)}`)
+        return 0
+      }
+    },
+
+    startNewSession(chapterId: string): string {
+      const next = makeChapterSessionScope(chapterId)
+      this.historyScope = next
+      this.messages = []
+      this.draftText = ''
+      this.draftMentions = []
+      this.focusToken += 1
+      return next
+    },
+
     async loadHistory(scope: string, force = false) {
       const target = scope || '__global'
       if (!force && this.historyScope === target && this.messages.length) return
+      if (this.historyScope !== target) {
+        this.messages = []
+      }
       this.historyScope = target
       this.historyLoading = true
       try {
@@ -374,6 +459,30 @@ export const useAssistantStore = defineStore('assistant', {
         if (this.historyScope === target) this.messages = []
       } finally {
         this.historyLoading = false
+      }
+    },
+
+    async deleteMessages(ids: string[]): Promise<number> {
+      const idSet = new Set(ids.map((s) => s.trim()).filter(Boolean))
+      if (!idSet.size) return 0
+      // 删除用户提问时，兜底连同紧跟其后的 AI 回答一起删掉，避免留下无头回答
+      for (let i = 0; i < this.messages.length; i += 1) {
+        const m = this.messages[i]
+        if (m.role === 'user' && idSet.has(m.id)) {
+          for (let j = i + 1; j < this.messages.length && this.messages[j].role !== 'user'; j += 1) {
+            idSet.add(this.messages[j].id)
+          }
+        }
+      }
+      const cleaned = [...idSet]
+      try {
+        const res = await api.assistantDeleteMessages(cleaned)
+        this.messages = this.messages.filter((m) => !idSet.has(m.id))
+        ElMessage.success(`已删除 ${cleaned.length} 条对话`)
+        return res.deleted
+      } catch (error) {
+        ElMessage.error(`删除失败：${errMsg(error)}`)
+        return 0
       }
     },
 

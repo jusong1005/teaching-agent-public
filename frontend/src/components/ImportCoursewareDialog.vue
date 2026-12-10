@@ -54,6 +54,7 @@ const targetMinutes = ref(45)
 const sectionLevel = ref<SectionLevel>(4)
 const minKpMinutes = ref(1)
 const sectionMinutes = ref(3)
+const paramsOpen = ref(false)
 
 watch(minKpMinutes, (minVal) => {
   if (sectionLevel.value === 4 && minVal > sectionMinutes.value) {
@@ -494,7 +495,7 @@ async function start(kind: 'notes' | 'full') {
         </p>
         <p v-else-if="renderStatus === 'ready'" class="render-hint render-hint--ok">
           <AppIcon name="circle-check" :size="14" />
-          <span>课件画面已就绪，点击「直接查看课件」即可浏览课件，无需先生成讲义</span>
+          <span>课件画面已就绪，点击「直接查看课件」即可浏览，无需先生成讲稿</span>
         </p>
 
         <div v-if="zipFiles.length" class="chapters">
@@ -509,9 +510,15 @@ async function start(kind: 'notes' | 'full') {
         <div class="gen-tray">
           <div class="gen-head">
             <AppIcon name="sliders" :size="13" class="gen-ico" />
-            <span>快速启动生成（可选 · 也可稍后在课程页运行）</span>
+            <span class="num">
+              默认参数：{{ sectionLevel === 4 ? `按知识点 · ${minKpMinutes}~${sectionMinutes} 分钟` : `目标 ${targetMinutes} 分钟 · 单节上限 ${sectionMinutes} 分钟` }}
+            </span>
+            <button type="button" class="gen-param-toggle" @click="paramsOpen = !paramsOpen">
+              {{ paramsOpen ? '收起' : '调整参数' }}
+              <AppIcon :name="paramsOpen ? 'chevron-up' : 'chevron-down'" :size="12" />
+            </button>
           </div>
-          <div class="gen">
+          <div v-if="paramsOpen" class="gen">
             <span v-if="sectionLevel !== 4" class="gen-pair">
               <span class="lbl">目标时长</span>
               <el-input-number v-model="targetMinutes" :value-on-clear="45" :min="1" :max="600" size="small" controls-position="right" style="width: 90px" />
@@ -551,7 +558,7 @@ async function start(kind: 'notes' | 'full') {
         </el-button>
         <template v-else>
           <el-button size="small" type="primary" plain :loading="starting === 'notes'" @click="start('notes')">
-            <AppIcon name="wand" :size="13" /> 生成讲义与讲稿<em class="paid">计费</em>
+            <AppIcon name="wand" :size="13" /> 生成讲稿<em class="paid">计费</em>
           </el-button>
           <el-button size="small" type="primary" :loading="starting === 'full'" @click="start('full')">
             <AppIcon name="film" :size="13" /> 一键生成到视频<em class="paid">计费</em>
@@ -566,6 +573,19 @@ async function start(kind: 'notes' | 'full') {
 .body {
   display: flex;
   flex-direction: column;
+}
+
+.gen-param-toggle {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font-size: 12px;
+  cursor: pointer;
+  padding: 0;
 }
 
 .pick {

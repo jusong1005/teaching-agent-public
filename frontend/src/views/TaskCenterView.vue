@@ -252,13 +252,6 @@ onBeforeUnmount(() => {
       >
         <template #actions>
           <div class="queue-filters">
-            <div class="seg" role="tablist" aria-label="任务状态筛选">
-              <button type="button" role="tab" :aria-selected="statusFilter === 'all'" :class="{ on: statusFilter === 'all' }" @click="statusFilter = 'all'">全部</button>
-              <button type="button" role="tab" :aria-selected="statusFilter === 'running'" :class="{ on: statusFilter === 'running' }" @click="statusFilter = 'running'">进行中</button>
-              <button type="button" role="tab" :aria-selected="statusFilter === 'done'" :class="{ on: statusFilter === 'done' }" @click="statusFilter = 'done'">已完成</button>
-              <button type="button" role="tab" :aria-selected="statusFilter === 'stopped'" :class="{ on: statusFilter === 'stopped' }" @click="statusFilter = 'stopped'">已停止</button>
-              <button type="button" role="tab" :aria-selected="statusFilter === 'failed'" :class="{ on: statusFilter === 'failed' }" @click="statusFilter = 'failed'">失败</button>
-            </div>
             <el-select
               v-if="chapterOptions.length > 1"
               v-model="chapterFilter"
@@ -368,14 +361,19 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .wrap {
-  padding: 0;
+  max-width: 980px;
+  width: 100%;
+  margin: 0 auto;
+  padding: 12px 28px 48px;
 }
 
-/* 四张统计卡：固定 4 列（auto-fit 会掉成 3+1） */
+/* 开放式四栏指标带（无外框，居中排布 + 1px 竖向细线） */
 .stats {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: var(--sp-4);
+  gap: 0;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
 }
 
 .stat-btn {
@@ -384,19 +382,35 @@ onBeforeUnmount(() => {
   width: 100%;
   padding: 0;
   border: 0;
-  border-radius: var(--r-card);
+  border-right: 1px solid var(--border);
+  border-radius: 0;
   background: transparent;
-  text-align: left;
+  text-align: center;
   cursor: pointer;
+  transition: background-color var(--dur-fast);
+}
+
+.stat-btn:last-child {
+  border-right: 0;
+}
+
+.stat-btn:hover {
+  background: var(--bg-elevated);
 }
 
 .stat-btn > :deep(.stat) {
   flex: 1;
 }
 
-.stat-btn.on :deep(.stat) {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 2px var(--focus-ring);
+.stat-btn.on {
+  background: color-mix(in srgb, var(--accent) 5%, transparent);
+  box-shadow: inset 0 -2px 0 var(--accent);
+}
+
+.stat-btn.on :deep(.label),
+.stat-btn.on :deep(.icon-chip),
+.stat-btn.on :deep(.value) {
+  color: var(--accent);
 }
 
 .queue-filters {
@@ -452,77 +466,65 @@ onBeforeUnmount(() => {
   font-size: var(--fs-sm);
 }
 
-@media (max-width: 1200px) {
+@media (max-width: 900px) {
   .stats {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
+
+  .stat-btn:nth-child(2n) {
+    border-right: 0;
+  }
+
+  .stat-btn:nth-child(-n + 2) {
+    border-bottom: 1px solid var(--border);
+  }
 }
 
-@media (max-width: 680px) {
+@media (max-width: 600px) {
+  .wrap {
+    padding: 8px 16px 36px;
+  }
+
   .stats {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  .stat-btn {
+    border-right: 0;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .stat-btn:last-child {
+    border-bottom: 0;
   }
 }
 
 .jobs {
   display: flex;
   flex-direction: column;
-  gap: var(--sp-3);
+  gap: 0;
 }
 
 .job {
-  padding: 15px 17px;
-  border: 1px solid var(--border);
-  border-left: 3px solid var(--border-strong);
-  border-radius: var(--r-panel);
-  background: var(--bg-elevated);
-  transition:
-    border-color var(--dur-fast),
-    background-color var(--dur-fast),
-    box-shadow var(--dur-fast),
-    transform var(--dur-fast);
+  padding: 16px 12px;
+  margin: 0 -12px;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  border-radius: var(--r-btn);
+  background: transparent;
+  transition: background-color var(--dur-fast);
 }
 
 .job:hover {
-  border-color: var(--border-strong);
-  background: var(--bg-surface);
-  box-shadow: var(--shadow-2);
-  transform: translateY(-1px);
-}
-
-.job.done {
-  border-left-color: var(--ok-fill);
-}
-
-.job.done:hover {
-  border-left-color: var(--ok-fill);
+  background: var(--bg-elevated);
 }
 
 .job.live {
-  border-color: color-mix(in srgb, var(--accent-fill) 34%, var(--border));
-  border-left-color: var(--accent-fill);
-  background: color-mix(in srgb, var(--accent-weak) 36%, var(--bg-surface));
-}
-
-.job.live:hover {
-  border-left-color: var(--accent-fill);
-}
-
-.job.stopped {
-  border-left-color: var(--warn-fill);
-}
-
-.job.stopped:hover {
-  border-left-color: var(--warn-fill);
+  background: color-mix(in srgb, var(--accent-weak) 50%, transparent);
 }
 
 .job.failed {
-  border-color: color-mix(in srgb, var(--danger-fill) 28%, var(--border));
-  border-left-color: var(--danger-fill);
-}
-
-.job.failed:hover {
-  border-left-color: var(--danger-fill);
+  background: color-mix(in srgb, var(--danger-weak) 45%, transparent);
 }
 
 .jhead {
@@ -627,7 +629,6 @@ onBeforeUnmount(() => {
   border-radius: var(--r-btn);
   background: var(--danger-weak);
   border: 1px solid color-mix(in srgb, var(--danger) 28%, transparent);
-  border-left: 3px solid var(--danger-fill);
   color: var(--danger);
   font-size: var(--fs-sm);
   font-weight: 500;

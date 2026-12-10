@@ -629,7 +629,8 @@ async function saveMeta() {
 
   <!-- ① 新建试卷 / 组卷蓝图 -->
   <div v-else-if="showBuilder" class="builder-wrap">
-    <div class="builder">
+    <div class="builder-scroll">
+      <div class="builder">
       <div class="b-head">
         <div>
           <h2 class="b-title">新建课程试卷</h2>
@@ -662,11 +663,11 @@ async function saveMeta() {
           </label>
           <label class="field">
             <span>考试时长（分钟）</span>
-            <el-input-number v-model="blueprint.durationMinutes" :min="15" :max="300" :step="15" size="small" controls-position="right" />
+            <el-input-number v-model="blueprint.durationMinutes" :min="15" :max="300" :step="15" size="small" :controls="false" />
           </label>
           <label class="field">
             <span>目标总分</span>
-            <el-input-number v-model="blueprint.targetScore" :min="10" :max="300" :step="10" size="small" controls-position="right" />
+            <el-input-number v-model="blueprint.targetScore" :min="10" :max="300" :step="10" size="small" :controls="false" />
           </label>
           <label class="field">
             <span>试卷套数</span>
@@ -698,12 +699,12 @@ async function saveMeta() {
             :aria-expanded="!chaptersCollapsed"
             @click="chaptersCollapsed = !chaptersCollapsed"
           >
-            <AppIcon :name="chaptersCollapsed ? 'chevron-right' : 'chevron-down'" :size="14" />
             <h3 class="card-title">考查章节</h3>
           </button>
           <div class="card-ops">
             <span class="muted num">已选 {{ blueprint.chapters.length }} / {{ inventory.chapters.length }} 章</span>
             <template v-if="!chaptersCollapsed">
+              <span class="ops-sep" aria-hidden="true" />
               <el-button size="small" text @click="selectAllChapters">全选</el-button>
               <el-button size="small" text @click="clearChapters">清空</el-button>
             </template>
@@ -744,9 +745,9 @@ async function saveMeta() {
               </div>
               <div class="ch-meta num">
                 <span>已审 {{ ch.reviewedSum }} / 共 {{ ch.totalSum }} 题</span>
-                <span v-if="ch.knowledgePoints">· {{ ch.knowledgePoints }} 知识点</span>
+                <span v-if="ch.knowledgePoints"> · {{ ch.knowledgePoints }} 知识点</span>
               </div>
-              <div v-if="blueprint.chapters.includes(ch.id)" class="ch-weight" @click.stop>
+              <div class="ch-weight" :class="{ hidden: !blueprint.chapters.includes(ch.id) }" @click.stop>
                 <span>权重</span>
                 <el-input-number
                   v-model="blueprint.chapterWeights[ch.id]"
@@ -754,16 +755,11 @@ async function saveMeta() {
                   :max="10"
                   :step="1"
                   size="small"
-                  controls-position="right"
+                  :controls="false"
+                  :disabled="!blueprint.chapters.includes(ch.id)"
                 />
               </div>
             </div>
-          </div>
-          <div v-if="inventory.chapters.length > 3" class="ch-foot">
-            <span class="muted num">已选 {{ blueprint.chapters.length }} 章</span>
-            <el-button size="small" type="primary" plain @click="chaptersCollapsed = true">
-              <AppIcon name="chevron-up" :size="13" /> 选好了，收起章节
-            </el-button>
           </div>
         </template>
       </section>
@@ -794,10 +790,10 @@ async function saveMeta() {
             <tr v-for="sec in blueprint.sections" :key="sec.type">
               <td class="bp-type">{{ TYPE_LABEL[sec.type] }}</td>
               <td>
-                <el-input-number v-model="sec.count" :min="0" :max="60" :step="1" size="small" controls-position="right" />
+                <el-input-number v-model="sec.count" :min="0" :max="60" :step="1" size="small" :controls="false" />
               </td>
               <td>
-                <el-input-number v-model="sec.scoreEach" :min="0.5" :max="50" :step="0.5" :precision="1" size="small" controls-position="right" />
+                <el-input-number v-model="sec.scoreEach" :min="0.5" :max="50" :step="0.5" :precision="1" size="small" :controls="false" />
               </td>
               <td class="num bp-sub">
                 {{ Number(((sec.count || 0) * (sec.scoreEach || 0)).toFixed(1)) }} 分
@@ -824,55 +820,6 @@ async function saveMeta() {
           </tbody>
         </table>
 
-        <div class="bp-foot">
-          <div class="bp-foot-left">
-            <template v-if="totalShortage > 0">
-              <span class="shortage-note">
-                <AppIcon name="triangle-alert" :size="14" />
-                题库尚缺 {{ totalShortage }} 道题，可一键按蓝图补齐，或勾选「包含未审核习题」
-              </span>
-            </template>
-            <template v-else-if="blueprintQuestionTotal > 0">
-              <span class="ready-note">
-                <AppIcon name="circle-check" :size="14" />
-                题库库存充足，可直接生成试卷
-              </span>
-            </template>
-          </div>
-          <div class="bp-foot-ops">
-            <el-button
-              v-if="totalShortage > 0"
-              size="small"
-              type="warning"
-              plain
-              :loading="filling"
-              @click="fillGaps(1)"
-            >
-              <AppIcon name="sparkles" :size="13" /> 补齐缺口题<em class="paid">计费</em>
-            </el-button>
-            <el-dropdown trigger="click" @command="(m: number) => fillGaps(m)">
-              <el-button size="small" :loading="filling" title="按蓝图倍增备题，方便导入学习通后随机抽取多套卷">
-                <AppIcon name="layers" :size="13" /> 倍增备题库 <AppIcon name="chevron-down" :size="12" class="caret" />
-              </el-button>
-              <template #dropdown>
-                <el-dropdown-menu>
-                  <el-dropdown-item :command="2">按蓝图 2 倍备题（计费）</el-dropdown-item>
-                  <el-dropdown-item :command="3">按蓝图 3 倍备题（计费）</el-dropdown-item>
-                </el-dropdown-menu>
-              </template>
-            </el-dropdown>
-            <el-button
-              size="small"
-              type="primary"
-              :loading="generating"
-              :disabled="!blueprint.chapters.length || !blueprintQuestionTotal || totalShortage > 0"
-              @click="generatePaper"
-            >
-              <AppIcon name="wand" :size="13" /> 生成试卷
-            </el-button>
-          </div>
-        </div>
-
         <div v-if="lastFill && lastFill.added > 0" class="fill-banner">
           <div class="fill-banner-main">
             <AppIcon name="sparkles" :size="14" class="fill-ico" />
@@ -890,6 +837,57 @@ async function saveMeta() {
           </div>
         </div>
       </section>
+      </div>
+    </div>
+
+    <div class="bp-foot">
+      <div class="bp-foot-inner">
+        <div class="bp-foot-left">
+          <template v-if="totalShortage > 0">
+            <span class="shortage-note">
+              <AppIcon name="triangle-alert" :size="14" />
+              题库尚缺 {{ totalShortage }} 道题，可一键按蓝图补齐，或勾选「包含未审核习题」
+            </span>
+          </template>
+          <template v-else-if="blueprintQuestionTotal > 0">
+            <span class="ready-note">
+              <AppIcon name="circle-check" :size="14" />
+              题库库存充足，可直接生成试卷
+            </span>
+          </template>
+        </div>
+        <div class="bp-foot-ops">
+          <el-button
+            v-if="totalShortage > 0"
+            key="fill"
+            size="small"
+            type="primary"
+            :loading="filling"
+            @click="fillGaps(1)"
+          >
+            <AppIcon name="sparkles" :size="13" /> 补齐缺口题<em class="paid">· 计费</em>
+          </el-button>
+          <el-button
+            v-if="totalShortage > 0"
+            key="gen-blocked"
+            size="small"
+            disabled
+          >
+            <AppIcon name="wand" :size="13" /> 生成试卷
+          </el-button>
+          <el-button
+            v-else
+            key="gen-ready"
+            size="small"
+            type="primary"
+            :loading="generating"
+            :disabled="!blueprint.chapters.length || !blueprintQuestionTotal"
+            @click="generatePaper"
+          >
+            <AppIcon name="wand" :size="13" /> 生成试卷
+          </el-button>
+        </div>
+      </div>
     </div>
   </div>
 
@@ -924,21 +922,18 @@ async function saveMeta() {
         <el-button size="small" @click="openMetaEdit">
           <AppIcon name="pencil" :size="13" /> 编辑卷头
         </el-button>
-        <el-button
-          size="small"
-          type="primary"
-          tag="a"
-          :href="api.examExportUrl(groupId, activeExam.id, 'bundle', activeVariant)"
-        >
-          <AppIcon name="download" :size="13" /> 导出归档包 (.zip)
-        </el-button>
         <el-dropdown trigger="click" placement="bottom-end">
-          <el-button size="small">
-            单项导出 <AppIcon name="chevron-down" :size="12" class="caret" />
+          <el-button size="small" type="primary">
+            <AppIcon name="download" :size="13" /> 导出试卷 <AppIcon name="chevron-down" :size="12" class="caret" />
           </el-button>
           <template #dropdown>
             <el-dropdown-menu>
               <el-dropdown-item class="export-drop-item">
+                <a class="drop-link" :href="api.examExportUrl(groupId, activeExam.id, 'bundle', activeVariant)">
+                  完整归档包 (.zip)
+                </a>
+              </el-dropdown-item>
+              <el-dropdown-item divided class="export-drop-item">
                 <a class="drop-link" :href="api.examExportUrl(groupId, activeExam.id, 'student', activeVariant)">
                   学生卷 (.docx)
                 </a>
@@ -1154,8 +1149,17 @@ async function saveMeta() {
 <style scoped>
 .builder-wrap {
   height: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.builder-scroll {
+  flex: 1;
+  min-height: 0;
   overflow: auto;
-  padding: var(--sp-4) var(--sp-5) var(--sp-6);
+  scrollbar-gutter: stable;
+  padding: var(--sp-5) var(--sp-6) var(--sp-6);
 }
 
 .builder {
@@ -1176,8 +1180,10 @@ async function saveMeta() {
 .b-title {
   margin: 0;
   color: var(--text-1);
-  font-size: var(--fs-lg);
-  font-weight: 700;
+  font-family: var(--font-serif);
+  font-size: 24px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
 }
 
 .b-sub {
@@ -1187,14 +1193,15 @@ async function saveMeta() {
 }
 
 .card {
-  padding: 16px 18px;
-  border: 1px solid var(--border);
-  border-radius: var(--r-card);
-  background: var(--bg-surface);
-  box-shadow: var(--shadow-1);
+  padding: 22px 0;
+  border: 0;
+  border-top: 1px solid var(--border);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 14px;
 }
 
 .card-head {
@@ -1222,6 +1229,14 @@ async function saveMeta() {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 12px 16px;
+}
+
+.form-grid :deep(.el-input-number) {
+  width: 100%;
+}
+
+.form-grid :deep(.el-input-number .el-input__inner) {
+  text-align: left;
 }
 
 .field {
@@ -1264,6 +1279,13 @@ async function saveMeta() {
   gap: 4px;
 }
 
+.ops-sep {
+  width: 1px;
+  height: 12px;
+  background: var(--border-strong);
+  margin: 0 2px;
+}
+
 .ch-summary {
   display: flex;
   flex-wrap: wrap;
@@ -1276,10 +1298,10 @@ async function saveMeta() {
   align-items: center;
   gap: 5px;
   max-width: 100%;
-  padding: 4px 10px;
+  padding: 3px 9px;
   border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--border));
-  border-radius: var(--r-pill);
-  background: color-mix(in srgb, var(--accent) 7%, var(--bg-surface));
+  border-radius: var(--r-chip);
+  background: var(--accent-weak);
   color: var(--text-1);
   font-size: var(--fs-xs);
   cursor: pointer;
@@ -1311,36 +1333,47 @@ async function saveMeta() {
 }
 
 .ch-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
-  gap: 8px;
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--border);
 }
 
 .ch-item {
   display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 10px 12px;
-  border: 1px solid var(--border);
-  border-radius: var(--r-panel);
-  background: var(--bg-elevated);
+  align-items: center;
+  gap: 16px;
+  min-height: 46px;
+  padding: 8px 10px;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
+  background: transparent;
   cursor: pointer;
-  transition: border-color var(--dur-fast), background-color var(--dur-fast);
+  user-select: none;
+  transition: background-color var(--dur-fast);
+}
+
+.ch-item:last-child {
+  border-bottom: 0;
 }
 
 .ch-item:hover {
-  border-color: var(--border-strong);
+  background: var(--bg-elevated);
 }
 
 .ch-item.on {
-  border-color: color-mix(in srgb, var(--accent) 44%, var(--border));
-  background: color-mix(in srgb, var(--accent) 6%, var(--bg-surface));
+  background: color-mix(in srgb, var(--accent) 4%, transparent);
+}
+
+.ch-item.on:hover {
+  background: color-mix(in srgb, var(--accent) 7%, transparent);
 }
 
 .ch-main {
+  flex: 1 1 200px;
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
   min-width: 0;
 }
 
@@ -1348,33 +1381,65 @@ async function saveMeta() {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: var(--text-1);
+  color: var(--text-2);
   font-size: var(--fs-sm);
+  font-weight: 500;
+}
+
+.ch-item.on .ch-name {
+  color: var(--text-1);
   font-weight: 600;
 }
 
 .ch-meta {
+  flex: 0 0 auto;
   color: var(--text-3);
   font-size: var(--fs-xs);
-  padding-left: 22px;
+  white-space: nowrap;
 }
 
 .ch-weight {
+  flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding-left: 22px;
-  color: var(--text-2);
+  color: var(--text-3);
   font-size: var(--fs-xs);
+  transition: opacity var(--dur-fast);
+}
+
+.ch-weight.hidden {
+  opacity: 0;
+  pointer-events: none;
 }
 
 .ch-weight :deep(.el-input-number) {
-  width: 74px;
+  width: 52px;
+}
+
+.ch-weight :deep(.el-input__wrapper) {
+  padding-inline: 8px;
+}
+
+.ch-weight :deep(.el-input__inner) {
+  text-align: center;
+}
+
+@media (max-width: 720px) {
+  .ch-item {
+    flex-wrap: wrap;
+    gap: 6px 12px;
+    padding: 10px 6px;
+  }
+
+  .ch-meta {
+    padding-left: 24px;
+  }
 }
 
 .score-pill {
-  padding: 3px 10px;
-  border-radius: var(--r-pill);
+  padding: 2px 9px;
+  border-radius: var(--r-chip);
   font-size: var(--fs-xs);
   font-weight: 600;
 }
@@ -1391,6 +1456,7 @@ async function saveMeta() {
 
 .bp-table {
   width: 100%;
+  table-layout: fixed;
   border-collapse: collapse;
   font-size: var(--fs-sm);
 }
@@ -1404,15 +1470,28 @@ async function saveMeta() {
   font-weight: 600;
 }
 
+.bp-table th:nth-child(1) { width: 11%; }
+.bp-table th:nth-child(2) { width: 16%; }
+.bp-table th:nth-child(3) { width: 16%; }
+.bp-table th:nth-child(4) { width: 13%; }
+.bp-table th:nth-child(5) { width: 14%; }
+.bp-table th:nth-child(6) { width: 14%; }
+.bp-table th:nth-child(7) { width: 16%; }
+
 .bp-table td {
-  padding: 8px 10px;
+  height: 44px;
+  padding: 6px 10px;
   border-bottom: 1px solid var(--border);
   color: var(--text-2);
   vertical-align: middle;
 }
 
 .bp-table :deep(.el-input-number) {
-  width: 88px;
+  width: 80px;
+}
+
+.bp-table :deep(.el-input__inner) {
+  text-align: left;
 }
 
 .bp-type {
@@ -1426,12 +1505,24 @@ async function saveMeta() {
 }
 
 .bp-foot {
+  flex: 0 0 auto;
+  min-height: 54px;
+  display: flex;
+  align-items: center;
+  border-top: 1px solid var(--border);
+  background: var(--bg-app);
+  padding: 10px var(--sp-6);
+}
+
+.bp-foot-inner {
+  width: 100%;
+  max-width: 980px;
+  margin: 0 auto;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding-top: 4px;
 }
 
 .bp-foot-left {
@@ -1522,8 +1613,8 @@ async function saveMeta() {
   flex-direction: column;
   height: 100%;
   min-height: 0;
-  padding: var(--sp-3) var(--sp-5) var(--sp-4);
-  gap: var(--sp-3);
+  padding: 0;
+  gap: 0;
 }
 
 .paper-bar {
@@ -1533,11 +1624,12 @@ async function saveMeta() {
   align-items: center;
   justify-content: space-between;
   gap: 8px 12px;
-  padding: 8px 12px;
-  border: 1px solid var(--border);
-  border-radius: var(--r-card);
-  background: var(--bg-surface);
-  box-shadow: var(--shadow-1);
+  padding: 10px 24px;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
+  background: var(--bg-app);
+  box-shadow: none;
 }
 
 .paper-bar-left,
@@ -1553,10 +1645,10 @@ async function saveMeta() {
 }
 
 .stat-pill {
-  padding: 3px 10px;
-  border: 1px solid var(--border);
-  border-radius: var(--r-pill);
-  background: var(--bg-app);
+  padding: 2px 9px;
+  border: 0;
+  border-radius: var(--r-chip);
+  background: var(--bg-elevated);
   color: var(--text-2);
   font-size: var(--fs-xs);
 }
@@ -1567,7 +1659,7 @@ async function saveMeta() {
   padding: 2px;
   border: 1px solid var(--border);
   border-radius: var(--r-btn);
-  background: var(--bg-app);
+  background: var(--bg-elevated);
   align-self: flex-start;
 }
 
@@ -1605,26 +1697,27 @@ async function saveMeta() {
 
 .paper-sheet {
   max-width: 920px;
-  margin: 0 auto var(--sp-5);
-  padding: 26px 30px;
-  border: 1px solid var(--border);
-  border-radius: var(--r-card);
-  background: var(--bg-surface);
-  box-shadow: var(--shadow-1);
+  margin: 0 auto;
+  padding: 28px 36px 48px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
 }
 
 .sheet-head {
   text-align: center;
   padding-bottom: 18px;
-  margin-bottom: 20px;
+  margin-bottom: 22px;
   border-bottom: 1.5px solid var(--border-strong);
 }
 
 .sheet-title {
   margin: 0;
   color: var(--text-1);
-  font-size: 20px;
-  font-weight: 700;
+  font-family: var(--font-serif);
+  font-size: 22px;
+  font-weight: 600;
 }
 
 .sheet-variant {
@@ -1686,11 +1779,12 @@ async function saveMeta() {
 }
 
 .pq {
-  padding: 12px 14px;
-  border: 1px solid var(--border);
-  border-radius: var(--r-panel);
-  background: var(--bg-elevated);
-  margin-bottom: 10px;
+  padding: 16px 0;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
+  background: transparent;
+  margin-bottom: 0;
 }
 
 .pq-top {
@@ -1906,13 +2000,15 @@ async function saveMeta() {
 }
 
 .paid {
-  margin-left: 5px;
-  padding: 0 5px;
-  border-radius: var(--r-xs);
-  background: rgb(0 0 0 / 20%);
-  font-size: 10px;
+  margin-left: 3px;
+  padding: 0;
+  background: transparent;
+  color: currentColor;
+  opacity: 0.82;
+  font-size: 11px;
+  font-weight: 400;
   font-style: normal;
-  line-height: 15px;
+  line-height: 1;
 }
 
 .muted {

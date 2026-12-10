@@ -24,6 +24,12 @@ const routes: RouteRecordRaw[] = [
     component: () => import('@/views/CoursesView.vue'),
     meta: { title: '课程', icon: 'library', rail: true } satisfies NavMeta,
   },
+  {
+    path: '/ask',
+    name: 'ask',
+    component: () => import('@/views/AskView.vue'),
+    meta: { title: '自由提问', icon: 'messages', rail: true } satisfies NavMeta,
+  },
   // 习题、播放器并进了课程页（课程 → 习题 / 课件 两栏），答疑删掉了：老书签、老代码里的地址还能用
   { path: '/exercises', redirect: { path: '/courses', query: { tab: 'exercises' } } },
   { path: '/exams', redirect: { path: '/courses', query: { tab: 'exams' } } },
@@ -36,7 +42,7 @@ const routes: RouteRecordRaw[] = [
     path: '/courses/:courseId/slides/:pageNo?',
     name: 'slides',
     component: () => import('@/views/SlideEditorView.vue'),
-    meta: { title: '讲义', icon: 'book' } satisfies NavMeta,
+    meta: { title: '编辑讲稿', icon: 'book' } satisfies NavMeta,
   },
   // 老书签 / 老代码里的 /courses/live/... 还能用
   { path: '/courses/live/:courseId/slides/:pageNo?', redirect: (to) => `/courses/${to.params.courseId}/slides/${to.params.pageNo ?? 1}` },

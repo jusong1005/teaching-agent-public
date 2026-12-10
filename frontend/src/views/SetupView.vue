@@ -485,11 +485,9 @@ onMounted(() => {
   flex-direction: column;
   gap: 6px;
   padding: 14px 18px;
-  border-radius: var(--r-card);
+  border-radius: var(--r-btn);
   border: 1px solid var(--border);
-  border-left: 3px solid var(--accent-fill);
-  background: var(--bg-surface);
-  box-shadow: var(--shadow-1);
+  background: var(--bg-elevated);
 }
 
 .intro-kicker {

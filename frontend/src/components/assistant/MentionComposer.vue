@@ -16,6 +16,8 @@ const props = withDefaults(
     placeholder?: string
     submitLabel?: string
     focusToken?: number
+    inline?: boolean
+    maxLength?: number
   }>(),
   {
     catalogLoading: false,
@@ -24,6 +26,8 @@ const props = withDefaults(
     placeholder: '输入 @ 引用知识点、课件页或习题，再写下你的教学要求…',
     submitLabel: '发送',
     focusToken: 0,
+    inline: false,
+    maxLength: 0,
   },
 )
 
@@ -36,7 +40,6 @@ const emit = defineEmits<{
   stop: []
 }>()
 
-const MAX_MENTIONS = 12
 const COLLAPSE_THRESHOLD = 2
 
 const mentionsExpanded = ref(false)
@@ -69,7 +72,17 @@ const pickerOpen = ref(false)
 const triggerStart = ref(-1)
 const pickerQuery = ref('')
 const pickerTab = ref<'all' | MentionKind>('all')
+/** 默认只看当前章节的知识点/课件页/习题，需要跨章再切「全课」 */
+const scopeMode = ref<'chapter' | 'course'>('chapter')
 const activeIdx = ref(0)
+
+const activeChapterId = computed(() => props.catalog?.activeChapterId ?? '')
+const hasMultiChapters = computed(() => (props.catalog?.chapters.length ?? 0) > 1)
+
+watch(activeChapterId, () => {
+  scopeMode.value = 'chapter'
+  pickerQuery.value = ''
+})
 
 const KIND_META: Record<MentionKind, { label: string; icon: string; tone: string }> = {
   point: { label: '知识点', icon: 'network', tone: 'point' },
@@ -87,25 +100,34 @@ const allFilteredSelected = computed(
   () => filtered.value.length > 0 && filtered.value.every((it) => selectedIds.value.has(it.id)),
 )
 
-const tabs = computed(() => {
-  const c = props.catalog
-  return [
-    { id: 'all' as const, label: '全部', count: (c?.points.length ?? 0) + (c?.pages.length ?? 0) + (c?.chapters.length ?? 0) + (c?.questions.length ?? 0) },
-    { id: 'point' as const, label: '知识点', count: c?.points.length ?? 0 },
-    { id: 'page' as const, label: '课件页', count: c?.pages.length ?? 0 },
-    { id: 'chapter' as const, label: '章节', count: c?.chapters.length ?? 0 },
-    { id: 'question' as const, label: '习题', count: c?.questions.length ?? 0 },
-  ]
-})
+function byScope(items: MentionItem[], isChapterList = false): MentionItem[] {
+  if (isChapterList || scopeMode.value === 'course' || !activeChapterId.value) return items
+  return items.filter((it) => !it.chapterId || it.chapterId === activeChapterId.value)
+}
+
+const scopedPoints = computed(() => byScope(props.catalog?.points ?? []))
+const scopedPages = computed(() => byScope(props.catalog?.pages ?? []))
+const scopedChapters = computed(() => byScope(props.catalog?.chapters ?? [], true))
+const scopedQuestions = computed(() => byScope(props.catalog?.questions ?? []))
+
+const tabs = computed(() => [
+  {
+    id: 'all' as const,
+    label: '全部',
+    count: scopedPoints.value.length + scopedPages.value.length + scopedChapters.value.length + scopedQuestions.value.length,
+  },
+  { id: 'point' as const, label: '知识点', count: scopedPoints.value.length },
+  { id: 'page' as const, label: '课件页', count: scopedPages.value.length },
+  { id: 'chapter' as const, label: '章节', count: scopedChapters.value.length },
+  { id: 'question' as const, label: '习题', count: scopedQuestions.value.length },
+])
 
 const pool = computed<MentionItem[]>(() => {
-  const c = props.catalog
-  if (!c) return []
-  if (pickerTab.value === 'point') return c.points
-  if (pickerTab.value === 'page') return c.pages
-  if (pickerTab.value === 'chapter') return c.chapters
-  if (pickerTab.value === 'question') return c.questions
-  return [...c.points, ...c.pages, ...c.chapters, ...c.questions]
+  if (pickerTab.value === 'point') return scopedPoints.value
+  if (pickerTab.value === 'page') return scopedPages.value
+  if (pickerTab.value === 'chapter') return scopedChapters.value
+  if (pickerTab.value === 'question') return scopedQuestions.value
+  return [...scopedPoints.value, ...scopedPages.value, ...scopedChapters.value, ...scopedQuestions.value]
 })
 
 const filtered = computed<MentionItem[]>(() => {
@@ -113,23 +135,22 @@ const filtered = computed<MentionItem[]>(() => {
   const words = q.split(/\s+/).filter(Boolean)
   const squash = (s: string) => s.replace(/\s+/g, '')
   if (!words.length) {
-    // 全部标签页无搜索词时，优先展示知识点 + 章节 + 前几页，避免被页码刷屏
-    if (pickerTab.value === 'all' && props.catalog) {
+    if (pickerTab.value === 'all') {
       return [
-        ...props.catalog.points.slice(0, 14),
-        ...props.catalog.chapters.slice(0, 6),
-        ...props.catalog.pages.slice(0, 8),
-        ...props.catalog.questions.slice(0, 6),
+        ...scopedPoints.value.slice(0, 20),
+        ...scopedPages.value.slice(0, 10),
+        ...scopedChapters.value.slice(0, 6),
+        ...scopedQuestions.value.slice(0, 6),
       ]
     }
-    return pool.value.slice(0, 40)
+    return pool.value.slice(0, 60)
   }
   return pool.value
     .filter((item) => {
       const hay = squash(`${item.label} ${item.sub ?? ''} ${item.brief ?? ''} ${item.chapterTitle ?? ''}`.toLowerCase())
       return words.every((w) => hay.includes(squash(w)))
     })
-    .slice(0, 36)
+    .slice(0, 48)
 })
 
 watch(filtered, () => {
@@ -192,7 +213,7 @@ function openManualPicker() {
   }
   triggerStart.value = -1
   pickerQuery.value = ''
-  pickerTab.value = (props.catalog?.points.length ?? 0) > 0 ? 'point' : 'all'
+  pickerTab.value = scopedPoints.value.length > 0 ? 'point' : 'all'
   pickerOpen.value = true
   activeIdx.value = 0
 }
@@ -260,12 +281,9 @@ function toggleSelectAllFiltered() {
     }
     return
   }
-  let remaining = Math.max(0, MAX_MENTIONS - props.mentions.length)
   for (const item of filtered.value) {
     if (selectedIds.value.has(item.id)) continue
-    if (remaining <= 0) break
     emit('add-mention', item)
-    remaining -= 1
   }
 }
 
@@ -307,7 +325,7 @@ function onKeyDown(e: KeyboardEvent) {
       return
     }
   }
-  if (e.key === 'Enter' && !e.shiftKey) {
+  if (!props.inline && e.key === 'Enter' && !e.shiftKey) {
     e.preventDefault()
     if (!props.busy && props.modelValue.trim()) emit('submit')
   }
@@ -325,7 +343,7 @@ onBeforeUnmount(() => document.removeEventListener('mousedown', onDocumentClick)
 </script>
 
 <template>
-  <div class="mc-wrap">
+  <div class="mc-wrap" :class="{ 'is-inline': inline }">
     <!-- `@` 浮层候选菜单 -->
     <div v-if="pickerOpen" class="mp-pop" role="listbox" aria-label="选择要引用的教学资源">
       <div class="mp-head">
@@ -342,11 +360,29 @@ onBeforeUnmount(() => document.removeEventListener('mousedown', onDocumentClick)
             <em class="num">{{ t.count }}</em>
           </button>
         </div>
+        <div v-if="hasMultiChapters" class="mp-scope" role="group" aria-label="引用范围">
+          <button
+            type="button"
+            class="mp-scope-btn"
+            :class="{ on: scopeMode === 'chapter' }"
+            @mousedown.prevent="scopeMode = 'chapter'"
+          >
+            本章
+          </button>
+          <button
+            type="button"
+            class="mp-scope-btn"
+            :class="{ on: scopeMode === 'course' }"
+            @mousedown.prevent="scopeMode = 'course'"
+          >
+            全课
+          </button>
+        </div>
         <button type="button" class="mp-close" aria-label="关闭引用列表" @mousedown.prevent="closePicker">
           <AppIcon name="x" :size="13" />
         </button>
       </div>
-      <div v-if="triggerStart < 0" class="mp-search">
+      <div class="mp-search">
         <AppIcon name="search" :size="13" />
         <input
           v-model="pickerQuery"
@@ -394,7 +430,7 @@ onBeforeUnmount(() => document.removeEventListener('mousedown', onDocumentClick)
       </div>
       <div class="mp-foot">
         <span class="mp-count num">
-          已选 <b>{{ mentions.length }}</b> / {{ MAX_MENTIONS }}
+          已选 <b>{{ mentions.length }}</b> 项
         </span>
         <div class="mp-foot-ops">
           <button
@@ -476,6 +512,7 @@ onBeforeUnmount(() => document.removeEventListener('mousedown', onDocumentClick)
         class="mc-input"
         :value="modelValue"
         :placeholder="placeholder"
+        :maxlength="maxLength || undefined"
         :disabled="busy && !streaming"
         rows="2"
         @input="onInput"
@@ -485,28 +522,38 @@ onBeforeUnmount(() => document.removeEventListener('mousedown', onDocumentClick)
         @keydown="onKeyDown"
       />
       <div class="mc-foot">
-        <span class="mc-hint muted">键入 <code>@</code> 引用知识点 · <code>Enter</code> 发送 · <code>Shift+Enter</code> 换行</span>
-        <div class="mc-btns">
-          <el-button
-            v-if="streaming"
-            size="small"
-            type="danger"
-            plain
-            @click="emit('stop')"
-          >
-            停止
-          </el-button>
-          <el-button
-            v-else
-            size="small"
-            type="primary"
-            :loading="busy"
-            :disabled="!modelValue.trim()"
-            @click="emit('submit')"
-          >
-            {{ submitLabel }}
-          </el-button>
-        </div>
+        <template v-if="inline">
+          <span class="mc-hint muted">键入 <code>@</code> 引用课件页、知识点或已有习题</span>
+          <span v-if="maxLength" class="mc-hint muted num">{{ modelValue.length }} / {{ maxLength }}</span>
+        </template>
+        <template v-else>
+          <div class="mc-foot-left">
+            <slot name="foot-left">
+              <span class="mc-hint muted">键入 <code>@</code> 引用知识点 · <code>Enter</code> 发送 · <code>Shift+Enter</code> 换行</span>
+            </slot>
+          </div>
+          <div class="mc-btns">
+            <el-button
+              v-if="streaming"
+              size="small"
+              type="danger"
+              plain
+              @click="emit('stop')"
+            >
+              停止
+            </el-button>
+            <el-button
+              v-else
+              size="small"
+              type="primary"
+              :loading="busy"
+              :disabled="!modelValue.trim()"
+              @click="emit('submit')"
+            >
+              {{ submitLabel }}
+            </el-button>
+          </div>
+        </template>
       </div>
     </div>
   </div>
@@ -536,6 +583,13 @@ onBeforeUnmount(() => document.removeEventListener('mousedown', onDocumentClick)
   max-height: 345px;
 }
 
+.mc-wrap.is-inline .mp-pop {
+  position: static;
+  order: 3;
+  max-height: 290px;
+  box-shadow: var(--shadow-1);
+}
+
 .mp-head {
   display: flex;
   align-items: center;
@@ -558,7 +612,7 @@ onBeforeUnmount(() => document.removeEventListener('mousedown', onDocumentClick)
   gap: 4px;
   padding: 2px 8px;
   border: 0;
-  border-radius: var(--r-pill);
+  border-radius: var(--r-chip);
   background: transparent;
   color: var(--text-2);
   font-size: var(--fs-xs);
@@ -588,6 +642,33 @@ onBeforeUnmount(() => document.removeEventListener('mousedown', onDocumentClick)
   background: transparent;
   color: var(--text-3);
   cursor: pointer;
+}
+
+.mp-scope {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 6px;
+  background: var(--bg-muted);
+  flex: 0 0 auto;
+}
+
+.mp-scope-btn {
+  border: 0;
+  border-radius: 4px;
+  padding: 2px 6px;
+  background: transparent;
+  color: var(--text-3);
+  font-size: 11px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.mp-scope-btn.on {
+  background: var(--bg-surface);
+  color: var(--accent);
+  font-weight: 600;
 }
 
 .mp-close:hover {
@@ -705,12 +786,12 @@ onBeforeUnmount(() => document.removeEventListener('mousedown', onDocumentClick)
 
 .mp-done {
   border: 0;
-  border-radius: var(--r-pill);
+  border-radius: var(--r-btn);
   padding: 3px 11px;
-  background: var(--accent);
-  color: #fff;
+  background: var(--accent-btn-bg);
+  color: var(--accent-btn-text);
   font-size: 11.5px;
-  font-weight: 500;
+  font-weight: 600;
   cursor: pointer;
 }
 
@@ -782,8 +863,8 @@ onBeforeUnmount(() => document.removeEventListener('mousedown', onDocumentClick)
   gap: 2px;
   padding: 2px 7px;
   border: 1px solid var(--border);
-  border-radius: var(--r-pill);
-  background: var(--bg-subtle);
+  border-radius: var(--r-chip);
+  background: var(--bg-elevated);
   color: var(--text-2);
   font-size: 11px;
   cursor: pointer;
@@ -815,7 +896,7 @@ onBeforeUnmount(() => document.removeEventListener('mousedown', onDocumentClick)
   gap: 4px;
   padding: 2px 8px;
   border: 1px dashed var(--border-strong);
-  border-radius: var(--r-pill);
+  border-radius: var(--r-btn);
   background: var(--bg-surface);
   color: var(--text-2);
   font-size: var(--fs-xs);
@@ -840,7 +921,7 @@ onBeforeUnmount(() => document.removeEventListener('mousedown', onDocumentClick)
   gap: 4px;
   max-width: 210px;
   padding: 2px 7px;
-  border-radius: var(--r-pill);
+  border-radius: var(--r-chip);
   font-size: var(--fs-xs);
   font-weight: 500;
 }
@@ -929,11 +1010,19 @@ onBeforeUnmount(() => document.removeEventListener('mousedown', onDocumentClick)
 
 .mc-foot {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   justify-content: space-between;
-  gap: 4px 8px;
-  padding: 4px 8px 7px 11px;
+  gap: 8px;
+  padding: 4px 8px 7px 8px;
+}
+
+.mc-foot-left {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .mc-hint {

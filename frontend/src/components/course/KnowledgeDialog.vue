@@ -419,14 +419,12 @@ async function regenerate() {
 
 .kd-error {
   border: 1px solid color-mix(in srgb, var(--danger) 32%, transparent);
-  border-left: 3px solid var(--danger-fill);
   background: var(--danger-weak);
   color: var(--danger);
 }
 
 .kd-loose {
   border: 1px solid color-mix(in srgb, var(--warn) 32%, transparent);
-  border-left: 3px solid var(--warn-fill);
   background: var(--warn-weak);
   color: var(--warn);
 }

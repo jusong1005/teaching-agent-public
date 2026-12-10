@@ -82,6 +82,14 @@ CREATE TABLE IF NOT EXISTS assistant_messages (
     created_at  REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS assistant_messages_scope ON assistant_messages(scope, created_at);
+
+CREATE TABLE IF NOT EXISTS embedding_cache (
+    key        TEXT NOT NULL,
+    model      TEXT NOT NULL,
+    vec        TEXT NOT NULL,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (key, model)
+);
 """
 
 
@@ -480,3 +488,142 @@ def clear_assistant_messages(scope: str) -> int:
     with closing(conn), conn:
         cur = conn.execute("DELETE FROM assistant_messages WHERE scope = ?", (str(scope or ""),))
         return int(cur.rowcount or 0)
+
+
+def delete_assistant_scopes(scopes: list[str]) -> int:
+    """批量删除多个 AI 会话作用域的全部消息。"""
+    cleaned = [str(s or "").strip() for s in scopes if str(s or "").strip()]
+    if not cleaned:
+        return 0
+    conn = connect(create=False)
+    if conn is None:
+        return 0
+    placeholders = ",".join("?" for _ in cleaned)
+    with closing(conn), conn:
+        cur = conn.execute(
+            f"DELETE FROM assistant_messages WHERE scope IN ({placeholders})",
+            tuple(cleaned),
+        )
+        return int(cur.rowcount or 0)
+
+
+def delete_assistant_messages(ids: list[str]) -> int:
+    """按消息 ID 批量删除单条或多条 AI 对话消息。"""
+    cleaned = [str(mid or "").strip() for mid in ids if str(mid or "").strip()]
+    if not cleaned:
+        return 0
+    conn = connect(create=False)
+    if conn is None:
+        return 0
+    placeholders = ",".join("?" for _ in cleaned)
+    with closing(conn), conn:
+        cur = conn.execute(
+            f"DELETE FROM assistant_messages WHERE id IN ({placeholders})",
+            tuple(cleaned),
+        )
+        return int(cur.rowcount or 0)
+
+
+def list_assistant_sessions(chapter_id: str = "", mode: str = "") -> list[dict[str, Any]]:
+    """列出 AI 会话目录（按最近活跃倒序），支持按单章 PPT 与模式筛选。"""
+    conn = connect(create=False)
+    if conn is None:
+        return []
+    cid = str(chapter_id or "").strip()
+    want_mode = str(mode or "").strip()
+    with closing(conn):
+        rows = conn.execute(
+            "SELECT scope, role, mode, content, created_at FROM assistant_messages "
+            "ORDER BY created_at ASC"
+        ).fetchall()
+    buckets: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        sc = str(r["scope"] or "").strip()
+        if not sc:
+            continue
+        sc_chapter = ""
+        if sc.startswith("ch:"):
+            rest = sc[3:]
+            sc_chapter = rest.split("::", 1)[0]
+        if cid:
+            matched = sc == f"ch:{cid}" or sc.startswith(f"ch:{cid}::") or sc == cid
+            if not matched:
+                continue
+        cur = buckets.get(sc)
+        if cur is None:
+            cur = {
+                "scope": sc,
+                "chapterId": sc_chapter or (cid if cid else ""),
+                "title": "",
+                "mode": str(r["mode"] or "ask"),
+                "messageCount": 0,
+                "updatedAt": 0.0,
+            }
+            buckets[sc] = cur
+        cur["messageCount"] += 1
+        ts = float(r["created_at"] or 0.0)
+        if ts >= cur["updatedAt"]:
+            cur["updatedAt"] = ts
+            cur["mode"] = str(r["mode"] or cur["mode"])
+        if not cur["title"] and str(r["role"] or "") == "user":
+            txt = " ".join(str(r["content"] or "").split())
+            cur["title"] = txt[:28] + ("…" if len(txt) > 28 else "")
+    out = [
+        item
+        for item in buckets.values()
+        if (not want_mode or item["mode"] == want_mode)
+    ]
+    for item in out:
+        if not item["title"]:
+            item["title"] = "未命名对话"
+    out.sort(key=lambda x: x["updatedAt"], reverse=True)
+    return out
+
+
+# ---------------------------------------------------------------- 习题向量缓存
+
+
+def get_embeddings(keys: list[str], model: str) -> dict[str, list[float]]:
+    """批量读取已缓存的题干向量；库不存在时返回空字典。"""
+    cleaned = list(dict.fromkeys(str(k or "").strip() for k in keys if str(k or "").strip()))
+    mdl = str(model or "").strip()
+    if not cleaned or not mdl:
+        return {}
+    conn = connect(create=False)
+    if conn is None:
+        return {}
+    out: dict[str, list[float]] = {}
+    with closing(conn):
+        for start in range(0, len(cleaned), 200):
+            chunk = cleaned[start : start + 200]
+            ph = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"SELECT key, vec FROM embedding_cache WHERE model = ? AND key IN ({ph})",
+                (mdl, *chunk),
+            ).fetchall()
+            for r in rows:
+                try:
+                    arr = json.loads(r["vec"])
+                    if isinstance(arr, list) and arr:
+                        out[str(r["key"])] = [float(x) for x in arr]
+                except (TypeError, ValueError):
+                    continue
+    return out
+
+
+def put_embeddings(vectors: dict[str, list[float]], model: str) -> None:
+    """批量写入题干向量缓存。"""
+    mdl = str(model or "").strip()
+    if not vectors or not mdl:
+        return
+    now = time.time()
+    conn = connect()
+    with closing(conn), conn:
+        conn.executemany(
+            "INSERT OR REPLACE INTO embedding_cache(key, model, vec, updated_at) VALUES(?,?,?,?)",
+            [
+                (str(k), mdl, json.dumps(list(v)), now)
+                for k, v in vectors.items()
+                if str(k).strip() and v
+            ],
+        )

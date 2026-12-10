@@ -17,7 +17,7 @@ import VoicePreviewButton from '@/components/VoicePreviewButton.vue'
 import { API_BASE } from '@/api/client'
 import { normalizeVoiceInput, voiceDisplayName } from '@/lib/voices'
 import { SCRIPT_STYLE_OPTIONS, scriptStyleLabel } from '@/lib/scriptStyle'
-import { EXERCISE_PROMPT_CHIPS, EXERCISE_STYLE_OPTIONS, exerciseStyleLabel } from '@/lib/exerciseStyle'
+import { EXERCISE_STYLE_OPTIONS, exerciseStyleLabel, exerciseStylePrompt } from '@/lib/exerciseStyle'
 import {
   changeDataDir,
   chooseExportDir,
@@ -178,13 +178,11 @@ const providerItems = computed<SettingItem[]>(() => {
       id: 'script-style',
       name: '讲稿风格',
       hint: `${scriptStyleLabel(providers.scriptStyle.preset)}${providers.scriptStyle.customPrompt ? ' · 已配统一提示词' : ''}`,
-      status: 'done',
     },
     {
       id: 'exercise-style',
       name: '出题风格',
       hint: `${exerciseStyleLabel(providers.exerciseStyle.preset)}${providers.exerciseStyle.customPrompt ? ' · 已配自定义要求' : ''}`,
-      status: 'done',
     },
   ]
 })
@@ -423,10 +421,9 @@ watch(
   { deep: true },
 )
 
-function appendExerciseChip(chip: string) {
-  const cur = exerciseCustomDraft.value.trim()
-  if (cur.includes(chip)) return
-  exerciseCustomDraft.value = cur ? `${cur}\n${chip}` : chip
+function onExercisePresetChange(val: ExerciseStylePreset) {
+  exerciseStylePreset.value = val
+  exerciseCustomDraft.value = exerciseStylePrompt(val)
 }
 
 async function saveExerciseStyle() {
@@ -446,9 +443,9 @@ async function clearExerciseCustomStyle() {
 
 const modKey = isMac ? '⌘' : 'Ctrl'
 const globalShortcuts = [
-  { k: [modKey, 'K'], what: '搜索页面、课程、讲义页' },
-  { k: [modKey, 'J'], what: '打开 / 收起 AI 备课助手（@知识点）' },
-  { k: [modKey, '1~3'], what: '切换一级页面' },
+  { k: [modKey, 'K'], what: '搜索页面、课程、课件页' },
+  { k: [modKey, 'J'], what: '打开本页 AI 助手 / 自由提问' },
+  { k: [modKey, '1~4'], what: '切换一级页面（课程 / 自由提问 / 任务 / 设置）' },
   { k: [modKey, ','], what: '打开设置' },
 ]
 const editorShortcuts = [
@@ -487,6 +484,7 @@ const editorShortcuts = [
 
     <!-- ② 列表 -->
     <aside v-if="(currentCategory?.items.length ?? 0) > 1" class="list">
+      <div class="list-head">{{ currentCategory?.label }}</div>
       <div class="list-scroll">
         <button
           v-for="it in currentCategory?.items ?? []"
@@ -677,7 +675,12 @@ const editorShortcuts = [
                 <div class="form-row">
                   <label>命题风格</label>
                   <div class="ctrl style-preset-ctrl">
-                    <el-radio-group v-model="exerciseStylePreset" size="small" class="thinking-group">
+                    <el-radio-group
+                      :model-value="exerciseStylePreset"
+                      size="small"
+                      class="thinking-group"
+                      @update:model-value="(v: unknown) => onExercisePresetChange(v as ExerciseStylePreset)"
+                    >
                       <el-radio-button v-for="opt in EXERCISE_STYLE_OPTIONS" :key="opt.value" :value="opt.value">
                         {{ opt.label }}
                       </el-radio-button>
@@ -686,19 +689,8 @@ const editorShortcuts = [
                   </div>
                 </div>
                 <div class="form-row">
-                  <label>自定义要求</label>
+                  <label>命题要求</label>
                   <div class="ctrl style-prompt-ctrl">
-                    <div class="ex-chip-bar">
-                      <button
-                        v-for="chip in EXERCISE_PROMPT_CHIPS"
-                        :key="chip"
-                        type="button"
-                        class="ex-prompt-chip"
-                        @click="appendExerciseChip(chip)"
-                      >
-                        + {{ chip }}
-                      </button>
-                    </div>
                     <el-input
                       v-model="exerciseCustomDraft"
                       type="textarea"
@@ -1044,6 +1036,18 @@ const editorShortcuts = [
   min-height: 0;
 }
 
+.list-head {
+  flex: 0 0 auto;
+  min-height: var(--h-topbar);
+  display: flex;
+  align-items: center;
+  padding: 0 16px;
+  border-bottom: 1px solid var(--border);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  color: var(--text-2);
+}
+
 .list-add {
   flex: 0 0 auto;
   padding: 10px 10px 9px;
@@ -1084,8 +1088,12 @@ const editorShortcuts = [
 }
 
 .list-item.on {
-  background: var(--accent-weak);
-  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+  background: var(--bg-elevated);
+  border-color: var(--border-strong);
+}
+
+.list-item.on .li-main b {
+  color: var(--text-1);
 }
 
 .li-main {
@@ -1110,7 +1118,9 @@ const editorShortcuts = [
   font-size: var(--fs-xs);
   font-style: normal;
   line-height: 1.45;
-  overflow-wrap: anywhere;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .list-item.on .li-main em {
@@ -1752,7 +1762,6 @@ const editorShortcuts = [
   border-radius: var(--r-btn);
   background: var(--warn-weak);
   border: 1px solid color-mix(in srgb, var(--warn) 28%, transparent);
-  border-left: 3px solid var(--warn-fill);
   color: var(--warn);
   font-size: var(--fs-sm);
   line-height: 1.6;

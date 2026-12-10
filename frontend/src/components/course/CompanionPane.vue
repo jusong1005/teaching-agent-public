@@ -691,8 +691,7 @@ async function copyGuideHtml() {
   padding: 9px 12px;
   border-radius: var(--r-btn);
   border: 1px solid var(--border);
-  border-left: 3px solid var(--accent);
-  background: var(--bg-app);
+  background: var(--bg-elevated);
   color: var(--text-2);
   font-size: var(--fs-sm);
   line-height: 1.6;

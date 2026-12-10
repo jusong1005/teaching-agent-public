@@ -21,6 +21,7 @@ withDefaults(
       <div class="head-left">
         <slot name="head-lead" />
         <h1 :title="title">{{ title }}</h1>
+        <span v-if="sub" class="head-sep" aria-hidden="true">/</span>
         <span v-if="sub" class="page-sub" :title="sub">{{ sub }}</span>
         <span v-if="sample" class="chip chip--outline">示例数据</span>
         <MetaLine v-if="meta.length" :parts="meta" />
@@ -66,7 +67,7 @@ withDefaults(
 .page-head.has-center {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
-  align-items: center;
+  align-items: stretch;
   column-gap: var(--sp-3);
 }
 
@@ -91,6 +92,9 @@ withDefaults(
 }
 
 .head-left h1 {
+  flex: 0 1 auto;
+  min-width: 0;
+  white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -98,8 +102,9 @@ withDefaults(
 .head-center {
   flex: 0 0 auto;
   justify-self: center;
+  align-self: stretch;
   display: flex;
-  align-items: center;
+  align-items: stretch;
   justify-content: center;
 }
 
@@ -115,6 +120,13 @@ withDefaults(
 
 .head-actions :deep(.el-button + .el-button) {
   margin-left: 0;
+}
+
+.head-sep {
+  flex: 0 0 auto;
+  color: var(--border-strong);
+  font-size: var(--fs-sm);
+  user-select: none;
 }
 
 .page-sub {

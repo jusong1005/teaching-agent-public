@@ -278,7 +278,7 @@ onBeforeUnmount(() => {
 
         <p class="wl-foot-tip">
           <AppIcon name="grip" :size="11" />
-          <span>按住面板顶栏可拖拽换位 · 双击顶栏专注放大</span>
+          <span>按住面板顶栏可拖拽换位</span>
         </p>
       </div>
     </Transition>
@@ -296,7 +296,7 @@ onBeforeUnmount(() => {
   height: 28px;
   padding: 0 10px;
   border: 1px solid var(--btn-border);
-  border-radius: var(--r-pill);
+  border-radius: var(--r-btn);
   background: var(--btn-bg);
   color: var(--text-1);
   font-size: 12px;
@@ -306,12 +306,13 @@ onBeforeUnmount(() => {
   gap: 5px;
   white-space: nowrap;
   cursor: pointer;
-  transition: background-color var(--dur-fast), color var(--dur-fast), box-shadow var(--dur-fast);
+  transition: background-color var(--dur-fast), border-color var(--dur-fast), color var(--dur-fast);
 }
 
 .wl-trigger:hover,
 .wl-trigger.on {
   background: var(--btn-hover-bg);
+  border-color: var(--btn-hover-border);
 }
 
 .wl-trigger.on {
@@ -390,14 +391,18 @@ onBeforeUnmount(() => {
 }
 
 .wl-preset-card {
+  width: 100%;
   display: flex;
   flex-direction: column;
+  align-items: stretch;
   gap: 6px;
   padding: 8px;
   border: 1px solid var(--border);
   border-radius: var(--r-panel);
   background: var(--bg-elevated);
   text-align: left;
+  appearance: none;
+  -webkit-appearance: none;
   cursor: pointer;
   transition: border-color var(--dur-fast), background-color var(--dur-fast), box-shadow var(--dur-fast);
 }
@@ -415,18 +420,23 @@ onBeforeUnmount(() => {
 
 /* 迷你可视化线框 */
 .wf {
+  width: 100%;
   height: 40px;
   padding: 4px;
   border-radius: 7px;
   background: var(--bg-app);
   border: 1px solid var(--border);
   display: flex;
+  align-items: stretch;
   gap: 3px;
   box-sizing: border-box;
 }
 
 .wf-stage {
-  flex: 1.5;
+  display: block;
+  flex: 1.5 1 0;
+  min-width: 0;
+  min-height: 0;
   border-radius: 4px;
   background: #232a2d;
 }
@@ -437,39 +447,51 @@ onBeforeUnmount(() => {
 }
 
 .wf-notes {
-  flex: 0.9;
+  display: block;
+  flex: 0.9 1 0;
+  min-width: 0;
+  min-height: 0;
   border-radius: 4px;
   background: var(--bg-surface);
   border: 1px solid var(--border-strong);
 }
 
 .wf-ai {
-  flex: 0.72;
+  display: block;
+  flex: 0.72 1 0;
+  min-width: 0;
+  min-height: 0;
   border-radius: 4px;
   background: color-mix(in srgb, var(--accent) 24%, var(--bg-surface));
   border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
 }
 
 .wf--presenter .wf-ai--tall {
-  flex: 0.68;
+  flex: 0.68 1 0;
 }
 
 .wf-stack {
-  flex: 1.8;
+  flex: 1.8 1 0;
+  min-width: 0;
+  height: 100%;
   display: flex;
   flex-direction: column;
+  align-items: stretch;
   gap: 3px;
 }
 
 .wf-stack .wf-stage {
-  flex: 1.35;
+  width: 100%;
+  flex: 1.35 1 0;
 }
 
 .wf-stack .wf-notes {
-  flex: 0.85;
+  width: 100%;
+  flex: 0.85 1 0;
 }
 
 .wl-preset-meta {
+  width: 100%;
   display: flex;
   align-items: center;
   justify-content: space-between;

@@ -30,11 +30,9 @@ import { API_BASE, ApiError, api, type ExamInventory, type ExamItem, type Import
 import { isDesktop } from '@/lib/desktop'
 import { ensureRenderer } from '@/lib/renderer'
 import { UNASSIGNED, useLiveStore, type ChapterItem } from '@/stores/live'
-import { useAssistantStore } from '@/stores/assistant'
 import { useProviderStore } from '@/stores/providers'
 
 const live = useLiveStore()
-const assistant = useAssistantStore()
 const providers = useProviderStore()
 const route = useRoute()
 const router = useRouter()
@@ -59,13 +57,11 @@ function loadSideOpen(): boolean {
 }
 
 const sideOpen = ref(loadSideOpen())
-/** 试卷页在无试卷或并排打开 AI 助手时临时收起左栏（不覆盖用户偏好，有试卷/关闭助手时自动恢复） */
+/** 试卷页在无试卷时临时收起左栏（不覆盖用户偏好，有试卷时自动恢复） */
 const autoCollapsedExamEmpty = ref(false)
-const autoCollapsedExamAi = ref(false)
 
 function toggleSide() {
   autoCollapsedExamEmpty.value = false
-  autoCollapsedExamAi.value = false
   sideOpen.value = !sideOpen.value
   try {
     localStorage.setItem(TREE_OPEN_KEY, String(sideOpen.value))
@@ -299,7 +295,7 @@ async function loadExams() {
       }
       if (autoCollapsedExamEmpty.value) {
         autoCollapsedExamEmpty.value = false
-        if (!autoCollapsedExamAi.value) sideOpen.value = true
+        sideOpen.value = true
       }
     } else {
       selectedExamId.value = ''
@@ -342,7 +338,7 @@ function onExamCreated(exam: ExamItem, list: ExamItem[], inventory: ExamInventor
   examCreating.value = false
   if (autoCollapsedExamEmpty.value && list.length > 0) {
     autoCollapsedExamEmpty.value = false
-    if (!autoCollapsedExamAi.value) sideOpen.value = true
+    sideOpen.value = true
   }
 }
 
@@ -370,12 +366,6 @@ async function onExamDelete(exam: ExamItem) {
 
 /* ------------------------------------------------------------ 概览栏 */
 
-const overview = ref<InstanceType<typeof ChapterOverview> | null>(null)
-function openGenerate() {
-  if (tab.value === 'overview') overview.value?.scrollToGenerate()
-  else void router.replace({ query: { ...route.query, tab: 'overview', focus: 'generate' } })
-}
-
 onMounted(() => {
   if (live.status === 'idle' || live.status === 'offline') void live.connect()
 })
@@ -396,27 +386,12 @@ const slidesImmersive = computed(() => showWorkspaceTabs.value && tab.value === 
 /** 仅「试卷」和尚未进入沉浸课件页的「课件」保留 ShellPage 左侧栏；概览/习题/知识图谱全宽显示 */
 const showSidePanel = computed(() => tab.value === 'exams' || (tab.value === 'slides' && !slidesImmersive.value))
 
-// 试卷页并排展开 AI 助手时，若空间不足自动临时收起左栏「试卷清单」，关闭助手后恢复
-watch(
-  () => [tab.value, assistant.open, assistant.isOverlay] as const,
-  ([t, open, overlay]) => {
-    const dockedOnExams = t === 'exams' && open && !overlay
-    if (dockedOnExams) {
-      const avail = window.innerWidth - 52 - assistant.occupiedWidth
-      if (sideOpen.value && avail < 1260) {
-        sideOpen.value = false
-        autoCollapsedExamAi.value = true
-      }
-    } else if (autoCollapsedExamAi.value) {
-      autoCollapsedExamAi.value = false
-      if (!autoCollapsedExamEmpty.value) sideOpen.value = true
-    }
-    if (t !== 'exams' && autoCollapsedExamEmpty.value) {
-      autoCollapsedExamEmpty.value = false
-      sideOpen.value = loadSideOpen()
-    }
-  },
-)
+watch(tab, (t) => {
+  if (t !== 'exams' && autoCollapsedExamEmpty.value) {
+    autoCollapsedExamEmpty.value = false
+    sideOpen.value = loadSideOpen()
+  }
+})
 const activeExamTitle = computed(() => {
   if (examCreating.value) return '新建试卷'
   return exams.value.find((e) => e.id === selectedExamId.value)?.title ?? '试卷'
@@ -462,35 +437,6 @@ const pageSub = computed(() => {
           {{ t.label }}
         </button>
       </nav>
-    </template>
-
-    <template #actions>
-      <el-button size="small" @click="openImport()">
-        <AppIcon name="upload" :size="13" /> 导入课件
-      </el-button>
-      <el-button size="small" @click="tab === 'exams' ? loadExams() : rescan()">
-        <AppIcon name="refresh" :size="13" /> 刷新
-      </el-button>
-      <el-button
-        v-if="showWorkspaceTabs && tab !== 'exams' && live.status !== 'offline'"
-        size="small"
-        type="primary"
-        plain
-        class="cmd-gen-btn"
-        @click="openGenerate"
-      >
-        <AppIcon name="wand" :size="13" /> 生成
-      </el-button>
-      <el-button
-        v-if="live.online && hasAnything && !slidesImmersive"
-        size="small"
-        :type="assistant.open ? 'primary' : 'default'"
-        :plain="!assistant.open"
-        title="打开或收起 AI 备课助手（支持 @知识点 自由提问与拔高出题，快捷键 Ctrl+J）"
-        @click="assistant.toggle()"
-      >
-        <AppIcon name="sparkles" :size="13" /> AI 助手
-      </el-button>
     </template>
 
     <ImportCoursewareDialog v-model="importOpen" :course="importCourse" @imported="onImported" />
@@ -609,7 +555,7 @@ const pageSub = computed(() => {
         </SlidesPane>
         <ExercisesPane v-else-if="tab === 'exercises'" />
         <GraphPane v-else-if="tab === 'graph'" />
-        <ChapterOverview v-else ref="overview" />
+        <ChapterOverview v-else />
       </div>
     </div>
 
@@ -681,25 +627,26 @@ const pageSub = computed(() => {
 
 .ws-tabs {
   display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  padding: 3px;
-  border-radius: var(--r-pill);
-  background: var(--btn-bg);
+  align-items: stretch;
+  gap: 22px;
+  height: 100%;
 }
 
 .ws-tab {
-  height: 32px;
-  padding: 0 16px;
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 0 2px;
   border: 0;
-  border-radius: var(--r-pill);
   background: transparent;
   color: var(--text-2);
   font-size: var(--fs-md);
   font-weight: 500;
   white-space: nowrap;
   cursor: pointer;
-  transition: background-color var(--dur-fast), color var(--dur-fast), box-shadow var(--dur-fast);
+  user-select: none;
+  transition: color var(--dur-fast);
 }
 
 .ws-tab:hover {
@@ -707,10 +654,18 @@ const pageSub = computed(() => {
 }
 
 .ws-tab.on {
-  background: var(--bg-surface);
-  color: var(--accent);
+  color: var(--text-1);
   font-weight: 600;
-  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.08);
+}
+
+.ws-tab.on::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 2px;
+  background: var(--accent);
 }
 
 @media (max-width: 1100px) {

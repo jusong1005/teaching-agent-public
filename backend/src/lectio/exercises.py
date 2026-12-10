@@ -40,8 +40,11 @@ from typing import Any, Sequence
 from xml.sax.saxutils import escape
 
 from . import knowledge as _knowledge
+from . import net as _net
 from . import pacing as _pacing
 from . import prompts
+from . import providers as _providers
+from . import store as _store
 from .llm import BudgetExceeded, LLMClient
 from .pacing import _valid_section
 
@@ -72,8 +75,17 @@ AVOID_PROMPT_LIMIT = 60
 EXPLANATION_BATCH_SIZE = 12
 SAME_KIND_DUP_RATIO = 0.84
 CROSS_KIND_DUP_RATIO = 0.90
+SAME_KIND_BIGRAM_RATIO = 0.62
+CROSS_KIND_BIGRAM_RATIO = 0.78
+EMBED_SAME_KIND_RATIO = 0.86
+EMBED_CROSS_KIND_RATIO = 0.90
 _DEDUP_MIN_LEN = 10
 _CROSS_KIND_MIN_LEN = 14
+_STEM_BOILERPLATE_RE = re.compile(
+    r"下列关于|以下关于|关于|说法正确的是|说法错误的是|描述正确的是|描述错误的是|"
+    r"叙述正确的是|叙述错误的是|正确的是|错误的是|下列哪项|以下哪项|哪一项|"
+    r"下列说法中|以下说法中|下列说法|以下说法|叙述中|属于|的是"
+)
 
 _FENCE = re.compile(r"^```[a-zA-Z]*\s*|\s*```$")
 _PAGE_WORDS = re.compile(
@@ -1008,13 +1020,56 @@ def _dedup_text(stem: str) -> str:
     return _SQUEEZE.sub("", _BLANK_MARKER_RE.sub("", stem or "")).lower()
 
 
+_DEDUP_PARTICLES_RE = re.compile(r"[的和与及在中对将把被了]")
+
+
+def _dedup_bigrams(text: str) -> set[str]:
+    """去掉常见出题套话与虚词后的 2-gram + 英文词元集合，对调换语序不敏感。"""
+    stripped = _DEDUP_PARTICLES_RE.sub("", _STEM_BOILERPLATE_RE.sub("", _dedup_text(text)))
+    grams: set[str] = set()
+    for tok in re.findall(r"[a-z0-9_]{2,}", stripped):
+        grams.add(tok)
+    cjk = "".join(re.findall(r"[\u4e00-\u9fff]", stripped))
+    for i in range(max(0, len(cjk) - 1)):
+        grams.add(cjk[i : i + 2])
+    return grams
+
+
+def _jaccard(a: set[str], b: set[str]) -> float:
+    if not a or not b:
+        return 0.0
+    inter = len(a & b)
+    if not inter:
+        return 0.0
+    return inter / len(a | b)
+
+
+def _distinctive_answer(q: dict[str, Any]) -> str:
+    """提取可用于联合判重的答案正文（判断题仅对/错无区分度，返回空串）。"""
+    qtype = str(q.get("type") or "").strip().lower()
+    if qtype == "judge":
+        return ""
+    if qtype in ("single", "multiple"):
+        opts = q.get("options") if isinstance(q.get("options"), dict) else {}
+        ans = q.get("answer")
+        letters = ans if isinstance(ans, list) else ([ans] if isinstance(ans, str) else [])
+        texts = [str(opts.get(a) or "").strip() for a in letters if isinstance(a, str) and opts.get(a)]
+        return " ".join(texts).strip()
+    ans = q.get("answer")
+    if isinstance(ans, list):
+        return " ".join(str(x).strip() for x in ans if str(x).strip())
+    return str(ans or "").strip()
+
+
 def is_near_duplicate_stem(
     candidate_stem: str,
     existing_stem: str,
     *,
     same_kind: bool = True,
+    candidate_answer: str = "",
+    existing_answer: str = "",
 ) -> bool:
-    """检测精确或同题型改写雷同题干，同时保护正反极性对比与不同数值/运算符顺序考题。"""
+    """检测精确或改写雷同题干（含 2-gram、答案联合与跨题型拦截），保护极性相反与不同代码/数值题。"""
     k1 = stem_key(candidate_stem)
     k2 = stem_key(existing_stem)
     if not k1 or not k2:
@@ -1028,10 +1083,9 @@ def is_near_duplicate_stem(
         return False
     if d1 == d2:
         return True
-    if not same_kind:
-        return False
 
-    if min(len(d1), len(d2)) < _DEDUP_MIN_LEN:
+    min_len = min(len(d1), len(d2))
+    if min_len < (_DEDUP_MIN_LEN if same_kind else _CROSS_KIND_MIN_LEN):
         return False
     if _has_negation(candidate_stem) != _has_negation(existing_stem):
         return False
@@ -1039,18 +1093,191 @@ def is_near_duplicate_stem(
     if (sig1 or sig2) and sig1 != sig2:
         return False
 
+    if not same_kind and candidate_answer and existing_answer:
+        if _jaccard(_dedup_bigrams(candidate_answer), _dedup_bigrams(existing_answer)) < 0.5:
+            return False
+
     max_len = max(len(d1), len(d2))
-    if min(len(d1), len(d2)) / max_len < SAME_KIND_DUP_RATIO:
-        return False
-    return SequenceMatcher(None, d1, d2).ratio() >= SAME_KIND_DUP_RATIO
+    seq_thresh = SAME_KIND_DUP_RATIO if same_kind else CROSS_KIND_DUP_RATIO
+    if min_len / max_len >= seq_thresh and SequenceMatcher(None, d1, d2).ratio() >= seq_thresh:
+        return True
+
+    g1, g2 = _dedup_bigrams(candidate_stem), _dedup_bigrams(existing_stem)
+    bg_thresh = SAME_KIND_BIGRAM_RATIO if same_kind else CROSS_KIND_BIGRAM_RATIO
+    stem_jac = _jaccard(g1, g2)
+    if min(len(g1), len(g2)) >= 6 and stem_jac >= bg_thresh:
+        return True
+
+    if same_kind and candidate_answer and existing_answer and stem_jac >= 0.45:
+        ag1 = _dedup_bigrams(candidate_stem + " " + candidate_answer)
+        ag2 = _dedup_bigrams(existing_stem + " " + existing_answer)
+        if min(len(ag1), len(ag2)) >= 6 and _jaccard(ag1, ag2) >= 0.76:
+            return True
+
+    return False
 
 
-def _is_duplicate_in_pool(stem: str, kind: str, pool: Sequence[tuple[str, str]]) -> bool:
-    for existing_stem, existing_kind in pool:
+def _is_duplicate_in_pool(
+    stem: str,
+    kind: str,
+    pool: Sequence[tuple[str, ...]],
+    *,
+    answer: str = "",
+) -> bool:
+    for entry in pool:
+        existing_stem = entry[0]
+        existing_kind = entry[1] if len(entry) > 1 else ""
+        existing_ans = entry[2] if len(entry) > 2 else ""
         same_kind = bool(kind and existing_kind and kind == existing_kind) or not existing_kind
-        if is_near_duplicate_stem(stem, existing_stem, same_kind=same_kind):
+        if is_near_duplicate_stem(
+            stem,
+            existing_stem,
+            same_kind=same_kind,
+            candidate_answer=answer,
+            existing_answer=existing_ans,
+        ):
             return True
     return False
+
+
+def _cosine_similarity(a: Sequence[float], b: Sequence[float]) -> float:
+    if not a or len(a) != len(b):
+        return 0.0
+    dot = sum(x * y for x, y in zip(a, b))
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(y * y for y in b))
+    return dot / (na * nb) if na > 0 and nb > 0 else 0.0
+
+
+def _fetch_embeddings(
+    texts: Sequence[str],
+    api_key: str,
+    base_url: str,
+    model: str,
+    timeout: float = 12.0,
+) -> list[list[float]]:
+    """调用 OpenAI 兼容 `/embeddings` 接口批量向量化；失败由上层捕获并静默降级。"""
+    import urllib.request
+
+    url = f"{base_url.rstrip('/')}/embeddings"
+    payload = json.dumps({"model": model, "input": list(texts)}, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+            "User-Agent": "lectio/0.3",
+        },
+        method="POST",
+    )
+    with _net.safe_urlopen(req, timeout=timeout) as resp:
+        raw = _net.read_limited(resp, label="向量服务响应")
+    data = json.loads(raw.decode("utf-8"))
+    items = sorted(data.get("data") or [], key=lambda x: int(x.get("index", 0)))
+    return [[float(v) for v in (it.get("embedding") or [])] for it in items]
+
+
+class _SemanticDedupPool:
+    """自动复用已配置云端 Embedding 的语义查重池；无可用服务商或请求失败时自动降级为无操作。"""
+
+    def __init__(self, existing: Sequence[dict[str, Any]], *, enabled: bool = True) -> None:
+        self._cfg = _providers.resolve_embedding() if enabled else None
+        self._entries: list[tuple[str, str, tuple[str, ...], bool, list[float]]] = []
+        if self._cfg and existing:
+            self._embed_and_add(existing)
+
+    @property
+    def active(self) -> bool:
+        return self._cfg is not None
+
+    @staticmethod
+    def _embed_text(q: dict[str, Any]) -> tuple[str, str]:
+        stem = str(q.get("question") or "").strip()
+        ans = _distinctive_answer(q)
+        text = f"{stem}\n答案：{ans}" if ans else stem
+        key = stem_key(text) or stem_key(stem)
+        return key, text[:800]
+
+    def _resolve_vectors(self, questions: Sequence[dict[str, Any]]) -> dict[str, list[float]]:
+        if not self._cfg or not questions:
+            return {}
+        api_key, base_url, model = self._cfg
+        key_to_text: dict[str, str] = {}
+        for q in questions:
+            k, txt = self._embed_text(q)
+            if k and txt:
+                key_to_text[k] = txt
+        if not key_to_text:
+            return {}
+        try:
+            cached = _store.get_embeddings(list(key_to_text), model)
+        except Exception:
+            cached = {}
+        missing = [(k, txt) for k, txt in key_to_text.items() if k not in cached]
+        fresh: dict[str, list[float]] = {}
+        for start in range(0, len(missing), 20):
+            batch = missing[start : start + 20]
+            try:
+                vecs = _fetch_embeddings([t for _, t in batch], api_key, base_url, model)
+                if len(vecs) != len(batch):
+                    self._cfg = None
+                    break
+                for (k, _), vec in zip(batch, vecs):
+                    if vec:
+                        fresh[k] = vec
+            except Exception:
+                self._cfg = None
+                break
+        if fresh:
+            try:
+                _store.put_embeddings(fresh, model)
+            except Exception:
+                pass
+            cached.update(fresh)
+        return cached
+
+    def _embed_and_add(self, questions: Sequence[dict[str, Any]]) -> None:
+        vecs = self._resolve_vectors(questions)
+        for q in questions:
+            k, _ = self._embed_text(q)
+            vec = vecs.get(k)
+            if vec:
+                stem = str(q.get("question") or "")
+                self._entries.append((stem, str(q.get("type") or ""), _code_signature(stem), _has_negation(stem), vec))
+
+    def filter_unique(self, candidates: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+        if not self._cfg or not candidates:
+            return list(candidates)
+        vecs = self._resolve_vectors(candidates)
+        if not vecs:
+            return list(candidates)
+        kept: list[dict[str, Any]] = []
+        for q in candidates:
+            k, _ = self._embed_text(q)
+            vec = vecs.get(k)
+            if not vec:
+                kept.append(q)
+                continue
+            stem = str(q.get("question") or "")
+            kind = str(q.get("type") or "")
+            sig = _code_signature(stem)
+            neg = _has_negation(stem)
+            dup = False
+            for _, e_kind, e_sig, e_neg, e_vec in self._entries:
+                if neg != e_neg:
+                    continue
+                if (sig or e_sig) and sig != e_sig:
+                    continue
+                same_kind = bool(kind and e_kind and kind == e_kind) or not e_kind
+                thresh = EMBED_SAME_KIND_RATIO if same_kind else EMBED_CROSS_KIND_RATIO
+                if _cosine_similarity(vec, e_vec) >= thresh:
+                    dup = True
+                    break
+            if not dup:
+                self._entries.append((stem, kind, sig, neg, vec))
+                kept.append(q)
+        return kept
 
 
 def _select_avoid_stems(
@@ -1791,9 +2018,10 @@ def _generate_kind(client: LLMClient, model: str, context: str, kind: str, count
 
         before_n = len(collected)
         for q in questions:
-            if _is_duplicate_in_pool(q["question"], kind, seen_pool):
+            ans = _distinctive_answer(q)
+            if _is_duplicate_in_pool(q["question"], kind, seen_pool, answer=ans):
                 continue
-            seen_pool.append((q["question"], kind))
+            seen_pool.append((q["question"], kind, ans))
             tpl = opening_template_key(q["question"])
             if tpl:
                 template_counts[tpl] = template_counts.get(tpl, 0) + 1
@@ -1833,8 +2061,9 @@ def _generate_kind(client: LLMClient, model: str, context: str, kind: str, count
         for q in monotonous_overflow:
             if len(collected) >= count:
                 break
-            if not _is_duplicate_in_pool(q["question"], kind, seen_pool):
-                seen_pool.append((q["question"], kind))
+            ans = _distinctive_answer(q)
+            if not _is_duplicate_in_pool(q["question"], kind, seen_pool, answer=ans):
+                seen_pool.append((q["question"], kind, ans))
                 collected.append(q)
 
     if collected or not last:
@@ -1891,8 +2120,8 @@ def generate(client: LLMClient, model: str, pages: Sequence[Any], counts: dict[s
             except BudgetExceeded as e:
                 results[kind] = ([], "", f"{TYPE_LABELS[kind]}：{e}")
 
-    seen_pool: list[tuple[str, str]] = [
-        (str(q.get("question") or ""), str(q.get("type") or ""))
+    seen_pool: list[tuple[str, str, str]] = [
+        (str(q.get("question") or ""), str(q.get("type") or ""), _distinctive_answer(q))
         for q in existing
         if isinstance(q, dict) and str(q.get("question") or "").strip()
     ]
@@ -1905,13 +2134,17 @@ def generate(client: LLMClient, model: str, pages: Sequence[Any], counts: dict[s
         if note:
             notes.append(note)
         for q in questions:
-            if not stem_key(q["question"]) or _is_duplicate_in_pool(q["question"], kind, seen_pool):
+            ans = _distinctive_answer(q)
+            if not stem_key(q["question"]) or _is_duplicate_in_pool(q["question"], kind, seen_pool, answer=ans):
                 continue
-            seen_pool.append((q["question"], kind))
+            seen_pool.append((q["question"], kind, ans))
             if catalog:
                 q["knowledge_points"], used_pages = check_points(q["knowledge_points"], q["page"], catalog)
                 fell_back += used_pages
-            out.append({"id": uuid.uuid4().hex[:10], **q, "reviewed": False, "created_at": now})
+            out.append({"id": uuid.uuid4().hex[:10], "difficulty": "中", **q, "reviewed": False, "created_at": now})
+    sem_pool = _SemanticDedupPool(existing, enabled=isinstance(client, LLMClient) and bool(getattr(client, "api_key", "")))
+    if sem_pool.active and out:
+        out = sem_pool.filter_unique(out)
     if fell_back:
         notes.append(f"{fell_back} 道题给的知识点不在清单里，已按出处页对应")
     return {"questions": out, "summary": summary, "notes": notes}
@@ -2002,9 +2235,10 @@ def _generate_quota_batch(
 
         before_n = len(collected)
         for q in questions:
-            if _is_duplicate_in_pool(q["question"], kind, seen_pool):
+            ans = _distinctive_answer(q)
+            if _is_duplicate_in_pool(q["question"], kind, seen_pool, answer=ans):
                 continue
-            seen_pool.append((q["question"], kind))
+            seen_pool.append((q["question"], kind, ans))
             tpl = opening_template_key(q["question"])
             if tpl:
                 template_counts[tpl] = template_counts.get(tpl, 0) + 1
@@ -2046,8 +2280,9 @@ def _generate_quota_batch(
         for q in batch_overflow:
             if len(collected) >= batch_total:
                 break
-            if not _is_duplicate_in_pool(q["question"], kind, seen_pool):
-                seen_pool.append((q["question"], kind))
+            ans = _distinctive_answer(q)
+            if not _is_duplicate_in_pool(q["question"], kind, seen_pool, answer=ans):
+                seen_pool.append((q["question"], kind, ans))
                 collected.append(q)
 
     if collected or not last:
@@ -2066,19 +2301,20 @@ def _assign_batch_questions(
     batch_items: Sequence[tuple[dict[str, Any], int]],
     seen: set[str],
     valid_catalog: Sequence[dict[str, Any]],
-    seen_pool: list[tuple[str, str]] | None = None,
+    seen_pool: list[tuple[str, ...]] | None = None,
 ) -> list[list[dict[str, Any]]]:
     """将模型返回的合格题目去重后匹配归位到本批目标知识点，并按目标题量精确截断。"""
     candidates: list[dict[str, Any]] = []
     local_seen: set[str] = set()
-    local_pool: list[tuple[str, str]] = list(seen_pool or [])
+    local_pool: list[tuple[str, ...]] = list(seen_pool or [])
     for q in questions:
         key = stem_key(q["question"])
         q_kind = str(q.get("type") or "")
-        if not key or key in seen or key in local_seen or _is_duplicate_in_pool(q["question"], q_kind, local_pool):
+        ans = _distinctive_answer(q)
+        if not key or key in seen or key in local_seen or _is_duplicate_in_pool(q["question"], q_kind, local_pool, answer=ans):
             continue
         local_seen.add(key)
-        local_pool.append((q["question"], q_kind))
+        local_pool.append((q["question"], q_kind, ans))
         candidates.append(dict(q))
 
     buckets: list[list[dict[str, Any]]] = [[] for _ in batch_items]
@@ -2167,7 +2403,7 @@ def _assign_batch_questions(
         for q in bucket:
             seen.add(stem_key(q["question"]))
             if seen_pool is not None:
-                seen_pool.append((q["question"], str(q.get("type") or "")))
+                seen_pool.append((q["question"], str(q.get("type") or ""), _distinctive_answer(q)))
             others = [
                 t for t in pick_points(q.get("knowledge_points") or [], valid_catalog, limit=MAX_LINKED_POINTS + 1)
                 if t != target_title
@@ -2331,11 +2567,12 @@ def generate_by_point_quotas(
                 batch_results[key] = ([], "", f"{TYPE_LABELS[key[0]]}：{e}")
 
     seen = {stem_key(str(q.get("question") or "")) for q in existing if isinstance(q, dict) and stem_key(str(q.get("question") or ""))}
-    seen_pool: list[tuple[str, str]] = [
-        (str(q.get("question") or ""), str(q.get("type") or ""))
+    seen_pool: list[tuple[str, str, str]] = [
+        (str(q.get("question") or ""), str(q.get("type") or ""), _distinctive_answer(q))
         for q in existing
         if isinstance(q, dict) and str(q.get("question") or "").strip()
     ]
+    sem_pool = _SemanticDedupPool(existing, enabled=isinstance(client, LLMClient) and bool(getattr(client, "api_key", "")))
     out: list[dict[str, Any]] = []
     summary = ""
     now = time.strftime("%Y-%m-%d %H:%M:%S")
@@ -2346,10 +2583,12 @@ def generate_by_point_quotas(
             summary = summary or batch_summary
             if batch_note:
                 notes.append(batch_note)
+            if sem_pool.active and questions:
+                questions = sem_pool.filter_unique(questions)
             buckets = _assign_batch_questions(questions, b_items, seen, valid_catalog, seen_pool=seen_pool)
             for (kp, target_n), bucket in zip(b_items, buckets):
                 for q in bucket:
-                    out.append({"id": uuid.uuid4().hex[:10], **q, "reviewed": False, "created_at": now})
+                    out.append({"id": uuid.uuid4().hex[:10], "difficulty": "中", **q, "reviewed": False, "created_at": now})
                 if len(bucket) < target_n:
                     notes.append(
                         f"知识点「{kp['title']}」的{TYPE_LABELS[kind]}请求 {target_n} 道，实际生成 {len(bucket)} 道"

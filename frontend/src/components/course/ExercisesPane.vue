@@ -38,20 +38,23 @@ import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 
 import AppIcon from '@/components/AppIcon.vue'
+import MentionComposer from '@/components/assistant/MentionComposer.vue'
 import EmptyState from '@/components/EmptyState.vue'
 import PagePreview from '@/components/course/PagePreview.vue'
 import {
   ApiError,
   api,
+  type ExerciseDifficulty,
   type ExerciseSet,
   type ExerciseStylePreset,
   type GraphPoint,
   type Knowledge,
+  type MentionItem,
   type PointExerciseQuota,
   type Question,
   type QuestionType,
 } from '@/api/client'
-import { EXERCISE_PROMPT_CHIPS, EXERCISE_STYLE_OPTIONS, exerciseStyleLabel } from '@/lib/exerciseStyle'
+import { EXERCISE_STYLE_OPTIONS, exerciseStyleLabel, exerciseStylePrompt } from '@/lib/exerciseStyle'
 import { pageRanges, shortCourseName, stripSectionPrefix } from '@/lib/format'
 import { knowledgeLabel } from '@/lib/knowledge'
 import { useAssistantStore } from '@/stores/assistant'
@@ -156,11 +159,9 @@ function loadPreviewOpen(): boolean {
   }
 }
 const previewOpen = ref(loadPreviewOpen())
-let autoHiddenByAssistant = false
 
 function setPreviewOpen(next: boolean, persist = true) {
   previewOpen.value = next
-  autoHiddenByAssistant = false
   if (persist) {
     try {
       localStorage.setItem(PREVIEW_OPEN_KEY, String(next))
@@ -170,59 +171,45 @@ function setPreviewOpen(next: boolean, persist = true) {
   }
 }
 
-function togglePreview() {
-  setPreviewOpen(!previewOpen.value, true)
-}
-
-// 窄屏下展开右侧「并排停靠」的 AI 助手时自动临时收起中间课件预览，避免三栏挤压；关闭或切浮层时自动恢复
-watch(
-  () => [assistant.open, assistant.isOverlay] as const,
-  ([open, overlay]) => {
-    const dockedOpen = open && !overlay
-    if (dockedOpen && previewOpen.value && typeof window !== 'undefined' && window.innerWidth < 1520) {
-      previewOpen.value = false
-      autoHiddenByAssistant = true
-    } else if (!dockedOpen && autoHiddenByAssistant) {
-      previewOpen.value = true
-      autoHiddenByAssistant = false
-    }
-  },
-  { immediate: true },
-)
-
 const sets = ref<Record<string, ExerciseSet>>({})
 const loading = ref(false)
-const validating = ref(false)
 const filter = ref<'all' | 'open' | 'reviewed'>('all')
 const typeFilter = ref<'all' | QuestionType>('all')
+const diffFilter = ref<'all' | ExerciseDifficulty | 'none'>('all')
 const pointFilter = ref<string[]>([])
 const kpBarExpanded = ref(false)
 const form = reactive({ single: 10, multiple: 5, judge: 5, blank: 0, short: 0, pageFrom: 1, pageTo: 1 })
 const genOpen = ref(false)
-const genMode = ref<GenMode>('chapter')
+const genMode = ref<GenMode>('quota')
+const genDifficulty = ref<'' | ExerciseDifficulty>('')
+const DIFFICULTY_OPTIONS: ReadonlyArray<{ value: '' | ExerciseDifficulty; label: string }> = [
+  { value: '', label: '均衡' },
+  { value: '易', label: '偏易' },
+  { value: '中', label: '偏中' },
+  { value: '难', label: '偏难' },
+]
 const stylePreset = ref<ExerciseStylePreset>(providers.exerciseStyle.preset)
-const customPrompt = ref(providers.exerciseStyle.customPrompt)
+const customPrompt = ref(providers.exerciseStyle.customPrompt || exerciseStylePrompt(providers.exerciseStyle.preset))
 const savingDefaultStyle = ref(false)
+const batchMode = ref(false)
+const pickedKeys = ref<string[]>([])
+const batchDeleting = ref(false)
 const styleModifiedFromDefault = computed(
   () =>
     stylePreset.value !== providers.exerciseStyle.preset ||
     customPrompt.value.trim() !== providers.exerciseStyle.customPrompt.trim(),
 )
-const activeStyleOption = computed(
-  () => EXERCISE_STYLE_OPTIONS.find((o) => o.value === stylePreset.value) ?? EXERCISE_STYLE_OPTIONS[0],
-)
 watch(
   () => providers.exerciseStyle,
   (val) => {
     stylePreset.value = val.preset
-    customPrompt.value = val.customPrompt
+    customPrompt.value = val.customPrompt || exerciseStylePrompt(val.preset)
   },
   { deep: true },
 )
-function appendPromptChip(chip: string) {
-  const cur = customPrompt.value.trim()
-  if (cur.includes(chip)) return
-  customPrompt.value = cur ? `${cur}\n${chip}` : chip
+function selectStylePreset(preset: ExerciseStylePreset) {
+  stylePreset.value = preset
+  customPrompt.value = exerciseStylePrompt(preset)
 }
 async function saveStyleAsDefault() {
   savingDefaultStyle.value = true
@@ -232,30 +219,79 @@ async function saveStyleAsDefault() {
   else ElMessage.error('保存失败')
 }
 
-function openAiFreeExercise() {
-  assistant.setMode('exercise')
-  assistant.exercisePresetOverride = stylePreset.value !== 'standard' ? stylePreset.value : ''
-  // 若当前已按知识点筛选，顺手把筛选中的知识点挂成 @ 胶囊
-  if (single.value && pointFilter.value.length) {
-    for (const title of pointFilter.value.slice(0, 4)) {
-      const pt = chapterPointOptions.value.find((o) => o.title === title)
-      if (pt) {
-        assistant.addMention({
-          id: `point:${scope.value}:${pt.title}`,
-          kind: 'point',
-          label: pt.title,
-          sub: `${shortCourseName(scope.value)} · ${pt.section}`,
-          chapterId: scope.value,
-          chapterTitle: shortCourseName(scope.value),
-          section: pt.section,
-          title: pt.title,
-          pages: [...pt.pages],
-        })
-      }
-    }
-  }
-  assistant.setOpen(true)
+function toggleBatchMode() {
+  batchMode.value = !batchMode.value
+  pickedKeys.value = []
 }
+
+function togglePickQuestion(q: Item) {
+  const k = itemKey(q)
+  if (pickedKeys.value.includes(k)) {
+    pickedKeys.value = pickedKeys.value.filter((x) => x !== k)
+  } else {
+    pickedKeys.value = [...pickedKeys.value, k]
+  }
+}
+
+function togglePickAllShown() {
+  const visible = shown.value.map(itemKey)
+  const allPicked = visible.length > 0 && visible.every((k) => pickedKeys.value.includes(k))
+  pickedKeys.value = allPicked ? [] : visible
+}
+
+async function batchDeleteSelected() {
+  const pickedSet = new Set(pickedKeys.value)
+  const targets = items.value.filter((q) => pickedSet.has(itemKey(q)))
+  if (!targets.length) return
+  try {
+    await ElMessageBox.confirm(`将删除已选的 ${targets.length} 道习题，删除后不可恢复。`, '批量删除习题', {
+      confirmButtonText: '删除',
+      cancelButtonText: '取消',
+      type: 'warning',
+      confirmButtonClass: 'el-button--danger',
+    })
+  } catch {
+    return
+  }
+  batchDeleting.value = true
+  try {
+    const res = await api.exercisesBatchDelete(targets.map((q) => ({ chapterId: q.chapterId, id: q.id })))
+    pickedKeys.value = []
+    batchMode.value = false
+    await load(false)
+    live.exerciseVersion += 1
+    ElMessage.success(`已删除 ${res.deleted} 道习题`)
+  } catch (error) {
+    ElMessage.error(`批量删除失败：${message(error)}`)
+  } finally {
+    batchDeleting.value = false
+  }
+}
+
+const promptMentions = ref<MentionItem[]>([])
+function addPromptMention(item: MentionItem) {
+  if (promptMentions.value.some((m) => m.id === item.id)) return
+  promptMentions.value = [...promptMentions.value, item]
+}
+function removePromptMention(id: string) {
+  promptMentions.value = promptMentions.value.filter((m) => m.id !== id)
+}
+function clearPromptMentions() {
+  promptMentions.value = []
+}
+watch(
+  () => [genOpen.value, scope.value, single.value] as const,
+  ([open, cid, isSingle]) => {
+    if (!open || !isSingle || !cid) return
+    const owner = live.groupOf(cid)
+    const gid = owner && !owner.virtual ? owner.id : ''
+    void assistant.loadCatalog(gid, cid)
+  },
+  { immediate: true },
+)
+watch(scope, () => {
+  promptMentions.value = []
+})
 const chapterKnowledge = ref<Knowledge | null>(null)
 const defaultQuota = reactive<QuotaCounts>({ single: 1, multiple: 0, judge: 1, blank: 0, short: 0 })
 const selectedPointKeys = ref<string[]>([])
@@ -378,24 +414,21 @@ function formatTypeBrief(counts: QuotaCounts, sep = ' / '): string {
 }
 const styleTag = computed(() => {
   const parts: string[] = []
+  if (genDifficulty.value) parts.push(`偏${genDifficulty.value}`)
   if (stylePreset.value !== 'standard') parts.push(exerciseStyleLabel(stylePreset.value))
   if (customPrompt.value.trim()) parts.push('自定义要求')
+  if (promptMentions.value.length) parts.push(`@${promptMentions.value.length} 项`)
   return parts.join(' + ')
 })
 const genSummary = computed(() => {
   const base =
-    genMode.value === 'quota' && chapterPointOptions.value.length
+    chapterPointOptions.value.length > 0
       ? selectedQuotaRows.value.length
-        ? `已选 ${selectedQuotaRows.value.length} 个知识点 · 合计 ${quotaTotal.value} 道题（${formatTypeBrief(quotaSums.value)}）`
-        : `默认每点 ${formatTypeBrief(defaultQuota)}`
-      : `${formatTypeBrief(form, ' · ')} · ${genPageSummary.value}`
+        ? `待生成：已选 ${selectedQuotaRows.value.length} 个知识点 · 共 ${quotaTotal.value} 道题（${formatTypeBrief(quotaSums.value)}）`
+        : `待生成：点「配置参数」勾选知识点并设定题量`
+      : `待生成：${formatTypeBrief(form, ' · ')} · ${genPageSummary.value}`
   return styleTag.value ? `${base} · ${styleTag.value}` : base
 })
-
-function selectGenMode(mode: GenMode) {
-  genMode.value = mode
-  if (!genOpen.value) genOpen.value = true
-}
 
 function makeDefaultQuotaInit(): QuotaCounts {
   const s = clampQuota(defaultQuota.single)
@@ -487,7 +520,7 @@ function previewQuotaPoint(pt: ChapterPointOption) {
 }
 
 watch(chapterPointOptions, (pts) => {
-  if (!pts.length && genMode.value === 'quota') genMode.value = 'chapter'
+  genMode.value = pts.length ? 'quota' : 'chapter'
   const valid = new Set(pts.filter((p) => p.hasPages).map((p) => p.key))
   selectedPointKeys.value = selectedPointKeys.value.filter((k) => valid.has(k))
 })
@@ -529,9 +562,37 @@ function pointTitlesOf(q: Question): string[] {
   return (q.knowledge_points ?? []).map((p) => p.trim()).filter(Boolean)
 }
 
+/** 按审核状态、题型与难易度筛选后的基线题池：让知识点筛选胶囊上的题数与下方可见列表始终一致 */
+const baseFilteredItems = computed(() =>
+  items.value.filter((q) => {
+    if (filter.value !== 'all' && (filter.value === 'reviewed') !== q.reviewed) return false
+    if (typeFilter.value !== 'all' && q.type !== typeFilter.value) return false
+    if (diffFilter.value === 'none' && Boolean(q.difficulty)) return false
+    if (diffFilter.value !== 'all' && diffFilter.value !== 'none' && (q.difficulty || '') !== diffFilter.value) return false
+    return true
+  }),
+)
+
+/** 各难易度题数（跟随当前审核状态、题型与知识点筛选实时统计） */
+const diffCounts = computed(() => {
+  const picked = pointFilter.value.length ? new Set(pointFilter.value) : null
+  const c = { total: 0, 易: 0, 中: 0, 难: 0, none: 0 }
+  for (const q of items.value) {
+    if (filter.value !== 'all' && (filter.value === 'reviewed') !== q.reviewed) continue
+    if (typeFilter.value !== 'all' && q.type !== typeFilter.value) continue
+    if (picked && !pointTitlesOf(q).some((t) => picked.has(t))) continue
+    c.total += 1
+    if (q.difficulty === '易') c.易 += 1
+    else if (q.difficulty === '中') c.中 += 1
+    else if (q.difficulty === '难') c.难 += 1
+    else c.none += 1
+  }
+  return c
+})
+
 const pointCounts = computed(() => {
   const counts = new Map<string, number>()
-  for (const q of items.value) {
+  for (const q of baseFilteredItems.value) {
     const uniq = new Set(pointTitlesOf(q))
     for (const t of uniq) counts.set(t, (counts.get(t) ?? 0) + 1)
   }
@@ -560,39 +621,7 @@ const availablePoints = computed(() => {
   return out
 })
 
-/** 下拉框分组：单章有知识图谱时按节分组并标出每点题数（含 0 题提示）；多章或无图谱时按有题知识点平铺 */
-const pointFilterGroups = computed<{ label: string; options: { title: string; count: number }[] }[]>(() => {
-  const counts = pointCounts.value
-  if (single.value && chapterPointGroups.value.length) {
-    const groups: { label: string; options: { title: string; count: number }[] }[] = []
-    const covered = new Set<string>()
-    for (const g of chapterPointGroups.value) {
-      const opts: { title: string; count: number }[] = []
-      const localSeen = new Set<string>()
-      for (const pt of g.points) {
-        if (localSeen.has(pt.title)) continue
-        localSeen.add(pt.title)
-        covered.add(pt.title)
-        opts.push({ title: pt.title, count: counts.get(pt.title) ?? 0 })
-      }
-      if (opts.length) groups.push({ label: g.section || '本章知识点', options: opts })
-    }
-    const extras = availablePoints.value
-      .filter((t) => !covered.has(t))
-      .map((t) => ({ title: t, count: counts.get(t) ?? 0 }))
-    if (extras.length) groups.push({ label: '其他知识点', options: extras })
-    return groups
-  }
-  if (!availablePoints.value.length) return []
-  return [
-    {
-      label: '知识点',
-      options: availablePoints.value.map((t) => ({ title: t, count: counts.get(t) ?? 0 })),
-    },
-  ]
-})
-
-const KP_BAR_COLLAPSE_LIMIT = 10
+const KP_BAR_COLLAPSE_LIMIT = 4
 const kpBarPoints = computed(() => {
   if (kpBarExpanded.value || availablePoints.value.length <= KP_BAR_COLLAPSE_LIMIT) return availablePoints.value
   // 折叠时优先保证已选中的知识点可见，再按顺序补齐
@@ -610,14 +639,12 @@ watch(availablePoints, (list) => {
 })
 
 const isFiltered = computed(
-  () => filter.value !== 'all' || typeFilter.value !== 'all' || pointFilter.value.length > 0,
+  () => filter.value !== 'all' || typeFilter.value !== 'all' || diffFilter.value !== 'all' || pointFilter.value.length > 0,
 )
 
 const shown = computed(() => {
   const picked = pointFilter.value.length ? new Set(pointFilter.value) : null
-  return items.value.filter((q) => {
-    if (filter.value !== 'all' && (filter.value === 'reviewed') !== q.reviewed) return false
-    if (typeFilter.value !== 'all' && q.type !== typeFilter.value) return false
+  return baseFilteredItems.value.filter((q) => {
     if (picked && !pointTitlesOf(q).some((t) => picked.has(t))) return false
     return true
   })
@@ -644,6 +671,7 @@ function filterOnlyPoint(title: string) {
 function clearAllFilters() {
   filter.value = 'all'
   typeFilter.value = 'all'
+  diffFilter.value = 'all'
   pointFilter.value = []
 }
 const exportChapterId = computed(() => (single.value ? scope.value : (chapters.value[0] ?? '')))
@@ -735,19 +763,18 @@ watch(
   },
 )
 
-async function refresh() {
-  if (await load(false)) ElMessage.success(`已刷新：${items.value.length} 道习题`)
-}
-
 async function generate() {
   const id = scope.value
   if (!single.value || live.exerciseGenerating.includes(id)) return
   live.exerciseGenerating = [...live.exerciseGenerating, id]
   try {
+    const customText = customPrompt.value.trim()
     const result = await api.generateExercises(id, {
       ...form,
-      stylePreset: stylePreset.value,
-      customPrompt: customPrompt.value.trim(),
+      stylePreset: customText ? 'standard' : stylePreset.value,
+      customPrompt: customText,
+      difficulty: genDifficulty.value || undefined,
+      mentions: promptMentions.value.length ? promptMentions.value : undefined,
     })
     sets.value = { ...sets.value, [id]: result }
     if (result.added) {
@@ -795,6 +822,7 @@ async function generateByQuotas() {
 
   live.exerciseGenerating = [...live.exerciseGenerating, id]
   try {
+    const customText = customPrompt.value.trim()
     const result = await api.generateExercises(id, {
       single: quotaSums.value.single,
       multiple: quotaSums.value.multiple,
@@ -802,8 +830,10 @@ async function generateByQuotas() {
       blank: quotaSums.value.blank,
       short: quotaSums.value.short,
       pointQuotas,
-      stylePreset: stylePreset.value,
-      customPrompt: customPrompt.value.trim(),
+      stylePreset: customText ? 'standard' : stylePreset.value,
+      customPrompt: customText,
+      difficulty: genDifficulty.value || undefined,
+      mentions: promptMentions.value.length ? promptMentions.value : undefined,
     })
     sets.value = { ...sets.value, [id]: result }
     if (result.added) {
@@ -832,42 +862,6 @@ async function generateByQuotas() {
   } finally {
     live.exerciseGenerating = live.exerciseGenerating.filter((x) => x !== id)
     live.exerciseVersion += 1
-  }
-}
-
-async function runValidate() {
-  if (!exportChapterId.value || validating.value) return
-  validating.value = true
-  try {
-    const res = await api.validateExercises(exportChapterId.value, exportScope.value)
-    if (res.ok && !res.warnings.length) {
-      ElMessage.success(`已校验 ${res.total} 道题，学习通导入格式校验全部通过`)
-      return
-    }
-    const lines: string[] = [`已校验 ${res.total} 道已审核习题：`]
-    if (res.errors.length) {
-      lines.push(`发现 ${res.errors.length} 项错误（请修正后再导出）：`)
-      for (const e of res.errors.slice(0, 12)) {
-        lines.push(`• ${e}`)
-      }
-      if (res.errors.length > 12) lines.push(`… 其余 ${res.errors.length - 12} 项错误已省略`)
-    }
-    if (res.warnings.length) {
-      lines.push(`发现 ${res.warnings.length} 项提示：`)
-      for (const w of res.warnings.slice(0, 12)) {
-        lines.push(`• ${w}`)
-      }
-      if (res.warnings.length > 12) lines.push(`… 其余 ${res.warnings.length - 12} 项提示已省略`)
-    }
-    await ElMessageBox.alert(lines.join('\n'), res.ok ? '格式校验提示' : '格式校验未通过', {
-      type: res.ok ? 'warning' : 'error',
-      confirmButtonText: '知道了',
-      customClass: 'ex-validate-alert',
-    })
-  } catch (error) {
-    ElMessage.error(`校验失败：${message(error)}`)
-  } finally {
-    validating.value = false
   }
 }
 
@@ -1035,11 +1029,14 @@ const draft = reactive({
   blankText: '',
   shortText: '',
   explanation: '',
+  difficulty: '' as '' | ExerciseDifficulty,
   points: '',
   pointList: [] as string[],
   page: 0,
 })
 const saving = ref(false)
+const aiEditInstruction = ref('')
+const aiEditing = ref(false)
 /** 编辑的这道题所在章的知识图谱（按节分组的知识点名字）；空 = 这一章还没生成知识点，知识点照旧手填 */
 const editCatalog = ref<{ section: string; titles: string[] }[]>([])
 const editLastPage = computed(() => {
@@ -1063,9 +1060,67 @@ async function edit(q: Item) {
   draft.blankText = q.type === 'blank' ? answerBlanks(q).join('；') : ''
   draft.shortText = q.type === 'short' ? answerShort(q) : ''
   draft.explanation = q.explanation
+  draft.difficulty = (q.difficulty || '') as '' | ExerciseDifficulty
   draft.points = q.knowledge_points.join('、')
   draft.pointList = (q.graph_points ?? []).map((p) => p.title)
   draft.page = q.page
+  aiEditInstruction.value = ''
+  aiEditing.value = false
+}
+
+async function runAiEditQuestion() {
+  const q = editing.value
+  const instruction = aiEditInstruction.value.trim()
+  if (!q || !instruction || aiEditing.value) return
+  aiEditing.value = true
+  try {
+    let answer: string | string[] = draft.single
+    let options: Record<string, string> = draft.options
+    if (q.type === 'multiple') {
+      answer = draft.multiple
+    } else if (q.type === 'judge') {
+      options = q.options
+    } else if (q.type === 'blank') {
+      options = {}
+      answer = draft.blankText.split(/[;；\r\n]+/).map((s) => s.trim()).filter(Boolean)
+    } else if (q.type === 'short') {
+      options = {}
+      answer = draft.shortText.trim()
+    }
+    const res = await api.aiEditQuestion(q.chapterId, q.id, {
+      instruction,
+      current: {
+        question: draft.question,
+        options,
+        answer,
+        explanation: draft.explanation,
+        difficulty: draft.difficulty,
+        page: draft.page,
+      },
+    })
+    const next = res.question
+    draft.question = next.question
+    if (q.type === 'single' || q.type === 'multiple') {
+      draft.options = { a: '', b: '', c: '', d: '', ...next.options }
+    }
+    if (q.type === 'multiple') {
+      draft.multiple = Array.isArray(next.answer) ? [...next.answer] : [String(next.answer)]
+    } else if (q.type === 'blank') {
+      draft.blankText = answerBlanks(next).join('；')
+    } else if (q.type === 'short') {
+      draft.shortText = answerShort(next)
+    } else {
+      draft.single = Array.isArray(next.answer) ? (next.answer[0] ?? 'a') : String(next.answer)
+    }
+    draft.explanation = next.explanation || ''
+    if (next.difficulty) draft.difficulty = next.difficulty
+    aiEditInstruction.value = ''
+    ElMessage.success('已生成修改并填入下方，确认后点「保存」即可')
+  } catch (error) {
+    ElMessage.error(`AI 修改失败：${message(error)}`)
+  } finally {
+    aiEditing.value = false
+  }
 }
 
 async function saveEdit() {
@@ -1093,6 +1148,7 @@ async function saveEdit() {
     options,
     answer,
     explanation: draft.explanation,
+    difficulty: draft.difficulty,
     knowledge_points: editCatalog.value.length ? draft.pointList : draft.points,
     page: draft.page,
   })
@@ -1166,59 +1222,37 @@ void load()
             <el-option value="blank" label="填空题" />
             <el-option value="short" label="简答题" />
           </el-select>
-          <el-select
-            v-model="pointFilter"
-            multiple
-            filterable
-            clearable
-            collapse-tags
-            collapse-tags-tooltip
-            :max-collapse-tags="1"
-            size="small"
-            :disabled="!availablePoints.length"
-            :placeholder="availablePoints.length ? '按知识点筛选' : '暂无知识点'"
-            class="point-select"
-            aria-label="知识点筛选"
-          >
-            <template #prefix>
-              <AppIcon name="funnel" :size="12" class="point-select-icon" />
-            </template>
-            <el-option-group v-for="g in pointFilterGroups" :key="g.label" :label="g.label">
-              <el-option
-                v-for="opt in g.options"
-                :key="`${g.label}/${opt.title}`"
-                :value="opt.title"
-                :label="opt.title"
-                :disabled="opt.count === 0"
-              >
-                <span class="kp-opt">
-                  <span class="kp-opt-title">{{ opt.title }}</span>
-                  <span class="kp-opt-count num" :class="{ zero: opt.count === 0 }">{{ opt.count }} 题</span>
-                </span>
-              </el-option>
-            </el-option-group>
+          <el-select v-model="diffFilter" size="small" class="diff-select" aria-label="难度筛选">
+            <el-option value="all" label="全部难度">
+              <span class="diff-opt"><span>全部难度</span><em class="num">{{ diffCounts.total }}</em></span>
+            </el-option>
+            <el-option value="易" label="易">
+              <span class="diff-opt"><span>易</span><em class="num">{{ diffCounts.易 }}</em></span>
+            </el-option>
+            <el-option value="中" label="中">
+              <span class="diff-opt"><span>中</span><em class="num">{{ diffCounts.中 }}</em></span>
+            </el-option>
+            <el-option value="难" label="难">
+              <span class="diff-opt"><span>难</span><em class="num">{{ diffCounts.难 }}</em></span>
+            </el-option>
+            <el-option v-if="diffCounts.none > 0" value="none" label="未标注">
+              <span class="diff-opt"><span>未标注</span><em class="num">{{ diffCounts.none }}</em></span>
+            </el-option>
           </el-select>
-          <span class="toolbar-stat num">
-            <AppIcon name="circle-check" :size="13" class="stat-icon" :class="{ ok: reviewedCount > 0 }" />
-            <span>
-              <template v-if="shown.length !== items.length">筛选 {{ shown.length }} / </template>{{ items.length }} 道 · 已审核 {{ reviewedCount }} 道
-            </span>
+          <span v-if="!availablePoints.length" class="toolbar-stat num">
+            <template v-if="shown.length !== items.length">{{ shown.length }} / </template>{{ items.length }} 道 · 已审 {{ reviewedCount }}
           </span>
         </div>
         <div class="toolbar-ops">
-          <button
-            v-if="items.length > 0 || Boolean(selected)"
-            type="button"
-            class="preview-toggle-btn"
-            :class="previewOpen ? 'is-open' : 'is-closed'"
-            :title="previewOpen ? '点击隐藏右侧课件与讲义预览，腾出更多刷题空间' : '点击展开右侧课件与讲义预览'"
-            @click="togglePreview"
+          <el-button
+            v-if="items.length"
+            size="small"
+            :type="batchMode ? 'danger' : 'default'"
+            :plain="batchMode"
+            @click="toggleBatchMode"
           >
-            <span v-if="previewOpen" class="pt-dot" aria-hidden="true" />
-            <AppIcon name="presentation" :size="13" />
-            <span>{{ previewOpen ? '隐藏预览' : '显示课件预览' }}</span>
-          </button>
-          <el-button size="small" :loading="loading" @click="refresh"><AppIcon name="refresh" :size="13" /> 刷新</el-button>
+            <AppIcon name="list-checks" :size="13" /> {{ batchMode ? '取消多选' : '多选删除' }}
+          </el-button>
           <el-button
             size="small"
             :disabled="isFiltered ? !shownUnreviewedCount : (!items.length || reviewedCount === items.length)"
@@ -1227,57 +1261,47 @@ void load()
           >
             {{ isFiltered ? `标为已审核（${shownUnreviewedCount}）` : '全部标为已审核' }}
           </el-button>
-          <el-button
-            v-if="exportChapterId"
-            size="small"
-            :loading="validating"
-            :disabled="!reviewedCount"
-            title="导出前按学习通规则校验已审核习题"
-            @click="runValidate"
-          >
-            <AppIcon name="shield" :size="13" /> 格式校验
+          <el-dropdown v-if="exportChapterId" trigger="click" placement="bottom-end" :disabled="!reviewedCount">
+            <el-button size="small" type="primary" plain :disabled="!reviewedCount" :title="reviewedCount ? '导出已审核习题' : '请先将至少 1 道习题标为已审核再导出'">
+              <AppIcon name="download" :size="13" /> 导出 <AppIcon name="chevron-down" :size="12" class="drop-caret" />
+            </el-button>
+            <template #dropdown>
+              <el-dropdown-menu>
+                <el-dropdown-item class="export-drop-item">
+                  <a class="drop-link" :href="api.exercisesExportUrl(exportChapterId, 'xuexitong', exportScope)">
+                    学习通 Excel 模板 (.xlsx)
+                  </a>
+                </el-dropdown-item>
+                <el-dropdown-item class="export-drop-item">
+                  <a class="drop-link" :href="api.exercisesExportUrl(exportChapterId, 'docx', exportScope)">
+                    学习通 Word 智能导入 (.docx)
+                  </a>
+                </el-dropdown-item>
+                <el-dropdown-item class="export-drop-item">
+                  <a class="drop-link" :href="api.exercisesExportUrl(exportChapterId, 'txt', exportScope)">
+                    智能导入文本 (.txt)
+                  </a>
+                </el-dropdown-item>
+                <el-dropdown-item divided class="export-drop-item">
+                  <a class="drop-link" :href="api.exercisesExportUrl(exportChapterId, 'generic', exportScope)">
+                    通用表格·含页码 (.xlsx)
+                  </a>
+                </el-dropdown-item>
+              </el-dropdown-menu>
+            </template>
+          </el-dropdown>
+        </div>
+      </div>
+
+      <div v-if="batchMode && shown.length" class="batch-bar">
+        <span class="batch-info num">已选 <b>{{ pickedKeys.length }}</b> / {{ shown.length }} 道</span>
+        <div class="batch-ops">
+          <el-button size="small" text @click="togglePickAllShown">
+            {{ shown.length > 0 && shown.every((q) => pickedKeys.includes(itemKey(q))) ? '取消全选' : '全选当前' }}
           </el-button>
-          <div v-if="exportChapterId" class="export-actions">
-            <el-tooltip
-              :content="reviewedCount ? '按超星学习通官方 20 列题库模板导出已审核习题' : '请先将至少 1 道习题标为已审核再导出'"
-              placement="top"
-            >
-              <span class="export-tip-wrap">
-                <el-button
-                  size="small"
-                  tag="a"
-                  :href="reviewedCount ? api.exercisesExportUrl(exportChapterId, 'xuexitong', exportScope) : undefined"
-                  :disabled="!reviewedCount"
-                >
-                  <AppIcon name="download" :size="13" /> 导出学习通 Excel
-                </el-button>
-              </span>
-            </el-tooltip>
-            <el-dropdown v-if="reviewedCount" trigger="click" placement="bottom-end">
-              <el-button size="small" title="其他导出格式">
-                其他格式 <AppIcon name="chevron-down" :size="12" class="drop-caret" />
-              </el-button>
-              <template #dropdown>
-                <el-dropdown-menu>
-                  <el-dropdown-item class="export-drop-item">
-                    <a class="drop-link" :href="api.exercisesExportUrl(exportChapterId, 'docx', exportScope)">
-                      学习通 Word 智能导入 (.docx)
-                    </a>
-                  </el-dropdown-item>
-                  <el-dropdown-item class="export-drop-item">
-                    <a class="drop-link" :href="api.exercisesExportUrl(exportChapterId, 'txt', exportScope)">
-                      智能导入文本 (.txt)
-                    </a>
-                  </el-dropdown-item>
-                  <el-dropdown-item class="export-drop-item">
-                    <a class="drop-link" :href="api.exercisesExportUrl(exportChapterId, 'generic', exportScope)">
-                      通用表格·含页码 (.xlsx)
-                    </a>
-                  </el-dropdown-item>
-                </el-dropdown-menu>
-              </template>
-            </el-dropdown>
-          </div>
+          <el-button size="small" type="danger" :loading="batchDeleting" :disabled="!pickedKeys.length" @click="batchDeleteSelected">
+            <AppIcon name="trash" :size="13" /> 删除已选（{{ pickedKeys.length }}）
+          </el-button>
         </div>
       </div>
 
@@ -1294,7 +1318,7 @@ void load()
             @click="pointFilter = []"
           >
             <span>全部</span>
-            <em class="num">{{ items.length }}</em>
+            <em class="num">{{ baseFilteredItems.length }}</em>
           </button>
           <button
             v-for="pt in kpBarPoints"
@@ -1308,20 +1332,24 @@ void load()
             <span class="kp-pill-txt">{{ pt }}</span>
             <em class="num">{{ pointCounts.get(pt) ?? 0 }}</em>
           </button>
-          <button
-            v-if="availablePoints.length > KP_BAR_COLLAPSE_LIMIT"
-            type="button"
-            class="kp-pill kp-pill--more"
-            @click="kpBarExpanded = !kpBarExpanded"
-          >
-            <span>{{ kpBarExpanded ? '收起' : `展开全部（${availablePoints.length}）` }}</span>
-            <AppIcon :name="kpBarExpanded ? 'chevron-up' : 'chevron-down'" :size="11" />
-          </button>
         </div>
+        <button
+          v-if="availablePoints.length > 4"
+          type="button"
+          class="kp-pill kp-pill--more"
+          :title="kpBarExpanded ? '收起知识点列表' : `展开全部 ${availablePoints.length} 个知识点`"
+          @click="kpBarExpanded = !kpBarExpanded"
+        >
+          <span>{{ kpBarExpanded ? '收起' : `展开 (${availablePoints.length})` }}</span>
+          <AppIcon :name="kpBarExpanded ? 'chevron-up' : 'chevron-down'" :size="11" />
+        </button>
         <button v-if="pointFilter.length" type="button" class="kp-bar-clear" @click="pointFilter = []">
           <AppIcon name="x" :size="11" />
           <span>清空</span>
         </button>
+        <span class="toolbar-stat num kp-stat-tail">
+          <template v-if="shown.length !== items.length">{{ shown.length }} / </template>{{ items.length }} 道 · 已审 {{ reviewedCount }}
+        </span>
       </div>
 
       <div v-if="returnToExams" class="from-exams-bar">
@@ -1343,7 +1371,7 @@ void load()
       </div>
 
       <div ref="scrollEl" class="scroll">
-        <EmptyState v-if="!loading && !hasNotes" icon="list-tree" title="暂无讲义">
+        <EmptyState v-if="!loading && !hasNotes" icon="list-tree" title="暂无讲稿">
           <el-button size="small" type="primary" @click="router.push('/courses?tab=overview&focus=generate')">前往生成</el-button>
         </EmptyState>
 
@@ -1353,29 +1381,8 @@ void load()
               <div class="gen-bar-main">
                 <span class="gen-title-wrap">
                   <span class="gen-icon" aria-hidden="true"><AppIcon name="sparkles" :size="13" /></span>
-                  <span class="gen-title">生成习题</span>
+                  <span class="gen-title">{{ chapterPointOptions.length ? '按知识点定量出题' : '生成习题' }}</span>
                 </span>
-                <div v-if="chapterPointOptions.length" class="seg gen-mode-seg" role="tablist" aria-label="出题模式">
-                  <button
-                    type="button"
-                    role="tab"
-                    :aria-selected="genMode === 'chapter'"
-                    :class="{ on: genMode === 'chapter' }"
-                    @click="selectGenMode('chapter')"
-                  >
-                    按整章 / 页码出题
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    :aria-selected="genMode === 'quota'"
-                    :class="{ on: genMode === 'quota' }"
-                    @click="selectGenMode('quota')"
-                  >
-                    <span>按知识点定量出题</span>
-                    <span class="seg-badge num">{{ chapterPointOptions.length }}</span>
-                  </button>
-                </div>
                 <span v-if="!genOpen || !chapterPointOptions.length" class="gen-summary num" :title="genSummary">{{ genSummary }}</span>
                 <button
                   v-if="!providers.hasOwnKey"
@@ -1389,15 +1396,6 @@ void load()
                 </button>
               </div>
               <div class="gen-bar-actions">
-                <button
-                  type="button"
-                  class="gen-toggle gen-toggle--ai"
-                  title="打开右侧 AI 备课助手，输入 @知识点 自由描述出题要求（如面向研究生出更难的题）"
-                  @click="openAiFreeExercise"
-                >
-                  <AppIcon name="sparkles" :size="13" />
-                  <span>@ AI 自由出题</span>
-                </button>
                 <button
                   type="button"
                   class="gen-toggle"
@@ -1417,7 +1415,7 @@ void load()
                   :disabled="!formTotal"
                   @click="generate"
                 >
-                  <AppIcon name="wand" :size="13" /> 生成<em class="paid">计费</em>
+                  <AppIcon name="wand" :size="13" /> 生成<em class="paid">· 计费</em>
                 </el-button>
                 <el-button
                   v-else-if="!genOpen"
@@ -1428,7 +1426,7 @@ void load()
                   :disabled="quotaTotal <= 0 || quotaTotal > 120"
                   @click="generateByQuotas"
                 >
-                  <AppIcon name="wand" :size="13" /> 生成 {{ quotaTotal }} 道习题<em class="paid">计费</em>
+                  <AppIcon name="wand" :size="13" /> 生成 {{ quotaTotal }} 道习题<em class="paid">· 计费</em>
                 </el-button>
               </div>
             </div>
@@ -1725,8 +1723,23 @@ void load()
                   </div>
                 </div>
 
-                <!-- 命题风格与教师自定义要求（整章/按知识点两种模式共用） -->
+                <!-- 命题风格、目标难度与教师自定义要求 -->
                 <div class="gen-style-box">
+                  <div class="gen-style-head">
+                    <span class="gen-style-title">难易度</span>
+                    <div class="gen-style-presets" role="radiogroup" aria-label="目标难易度">
+                      <button
+                        v-for="opt in DIFFICULTY_OPTIONS"
+                        :key="opt.value || 'auto'"
+                        type="button"
+                        class="gen-style-pill"
+                        :class="{ on: genDifficulty === opt.value }"
+                        @click="genDifficulty = opt.value"
+                      >
+                        {{ opt.label }}
+                      </button>
+                    </div>
+                  </div>
                   <div class="gen-style-head">
                     <span class="gen-style-title">命题风格与要求</span>
                     <div class="gen-style-presets" role="radiogroup" aria-label="命题风格">
@@ -1737,7 +1750,7 @@ void load()
                         class="gen-style-pill"
                         :class="{ on: stylePreset === opt.value }"
                         :title="opt.desc"
-                        @click="stylePreset = opt.value"
+                        @click="selectStylePreset(opt.value)"
                       >
                         {{ opt.label }}
                       </button>
@@ -1754,35 +1767,26 @@ void load()
                         设为默认
                       </el-button>
                       <el-button
-                        v-if="customPrompt.trim()"
+                        v-if="customPrompt.trim() || promptMentions.length"
                         size="small"
                         text
-                        @click="customPrompt = ''"
+                        @click="customPrompt = ''; clearPromptMentions()"
                       >
                         清空
                       </el-button>
                     </div>
                   </div>
-                  <p class="gen-style-desc muted">{{ activeStyleOption.desc }}</p>
-                  <div class="gen-style-chips">
-                    <button
-                      v-for="chip in EXERCISE_PROMPT_CHIPS"
-                      :key="chip"
-                      type="button"
-                      class="gen-prompt-chip"
-                      @click="appendPromptChip(chip)"
-                    >
-                      + {{ chip }}
-                    </button>
-                  </div>
-                  <el-input
+                  <MentionComposer
                     v-model="customPrompt"
-                    type="textarea"
-                    :rows="2"
-                    :autosize="{ minRows: 2, maxRows: 4 }"
-                    maxlength="1500"
-                    show-word-limit
-                    placeholder="可选：写下你对本批题目的具体要求（将作为提示词注入），例如「出得更接地气、贴近实际应用」「面向研究生加大难度、偏推导和案例分析」…"
+                    inline
+                    :max-length="1500"
+                    :mentions="promptMentions"
+                    :catalog="assistant.catalog"
+                    :catalog-loading="assistant.catalogLoading"
+                    placeholder="点击上方风格预设会自动同步到这里，也可输入 @ 引用课件页、知识点或已有习题，写下你的具体命题要求…"
+                    @add-mention="addPromptMention"
+                    @remove-mention="removePromptMention"
+                    @clear-mentions="clearPromptMentions"
                   />
                 </div>
               </div>
@@ -1807,31 +1811,45 @@ void load()
             @click="selectQuestion(q)"
           >
             <header class="q-head">
-              <span class="q-idx num">{{ i + 1 }}</span>
-              <span class="chip chip--outline">{{ TYPE_LABEL[q.type] }}</span>
-              <span class="chip" :class="q.reviewed ? 'chip--ok' : 'chip--warn'">
-                <AppIcon :name="q.reviewed ? 'circle-check' : 'clock'" :size="11" />
-                {{ q.reviewed ? '已审核' : '未审核' }}
+              <input
+                v-if="batchMode"
+                type="checkbox"
+                class="q-batch-check"
+                :checked="pickedKeys.includes(itemKey(q))"
+                @click.stop="togglePickQuestion(q)"
+              />
+              <span class="q-idx num">{{ String(i + 1).padStart(2, '0') }}</span>
+              <span class="q-meta-inline">
+                <span>{{ TYPE_LABEL[q.type] }}</span>
+                <template v-if="q.difficulty">
+                  <span class="q-dot">·</span>
+                  <span :class="q.difficulty === '难' ? 'q-diff-hard' : ''">{{ q.difficulty }}</span>
+                </template>
+                <template v-if="!single">
+                  <span class="q-dot">·</span>
+                  <span>{{ shortCourseName(q.chapterId) }}</span>
+                </template>
+                <template v-if="q.page">
+                  <span class="q-dot">·</span>
+                  <button type="button" class="page-link num" @click.stop="selectQuestion(q)">第 {{ q.page }} 页</button>
+                </template>
               </span>
+              <span v-if="!q.reviewed" class="chip chip--warn">未审核</span>
+              <span v-else class="q-reviewed-lbl">已审核</span>
               <span v-if="isRecentNew(q)" class="chip chip--accent">新生成</span>
-              <span v-if="!single" class="chip">{{ shortCourseName(q.chapterId) }}</span>
-              <button v-if="q.page" type="button" class="page-link num" @click.stop="selectQuestion(q)">
-                <AppIcon name="file" :size="11" />
-                第 {{ q.page }} 页
-              </button>
               <span class="spacer" />
               <div class="q-ops">
                 <el-button
                   size="small"
                   text
-                  type="primary"
+                  :type="q.reviewed ? undefined : 'primary'"
                   title="快捷键 R 切换审核状态；J / K 切换上一题、下一题"
                   @click.stop="patch(q, { reviewed: !q.reviewed })"
                 >
                   {{ q.reviewed ? '取消审核' : '标为已审核' }}
                 </el-button>
                 <el-button size="small" text @click.stop="edit(q)">编辑</el-button>
-                <el-button size="small" text type="danger" @click.stop="remove(q)">删除</el-button>
+                <el-button size="small" text class="q-del-btn" @click.stop="remove(q)">删除</el-button>
               </div>
             </header>
             <p class="stem">{{ q.question }}</p>
@@ -1963,6 +1981,28 @@ void load()
       append-to-body
       @update:model-value="(open: boolean) => { if (!open) editing = null }"
     >
+      <div v-if="editing" class="ai-edit-bar">
+        <AppIcon name="sparkles" :size="14" class="ai-edit-ico" />
+        <el-input
+          v-model="aiEditInstruction"
+          size="small"
+          clearable
+          maxlength="600"
+          :disabled="aiEditing"
+          placeholder="输入 AI 修改要求，如：提高难度、换个实际场景、干扰项更有迷惑性…"
+          @keydown.enter.prevent="runAiEditQuestion"
+        />
+        <el-button
+          size="small"
+          type="primary"
+          plain
+          :loading="aiEditing"
+          :disabled="!aiEditInstruction.trim()"
+          @click="runAiEditQuestion"
+        >
+          AI 修改
+        </el-button>
+      </div>
       <el-form v-if="editing" label-width="72px" class="edit">
         <el-form-item label="题干">
           <el-input v-model="draft.question" type="textarea" :autosize="{ minRows: 2, maxRows: 5 }" />
@@ -1994,6 +2034,13 @@ void load()
             <el-radio v-for="(text, key) in editing.type === 'judge' ? editing.options : draft.options" :key="key" :value="String(key)">
               {{ editing.type === 'judge' ? text : String(key).toUpperCase() }}
             </el-radio>
+          </el-radio-group>
+        </el-form-item>
+        <el-form-item label="难易度">
+          <el-radio-group v-model="draft.difficulty">
+            <el-radio value="易">易</el-radio>
+            <el-radio value="中">中</el-radio>
+            <el-radio value="难">难</el-radio>
           </el-radio-group>
         </el-form-item>
         <el-form-item label="解析">
@@ -2031,11 +2078,11 @@ void load()
 .ex {
   position: relative;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) clamp(310px, 34%, 416px);
-  gap: var(--sp-4);
+  grid-template-columns: minmax(0, 1fr) clamp(320px, 34%, 420px);
+  gap: 0;
   height: 100%;
   min-height: 0;
-  padding: var(--sp-4) var(--sp-5);
+  padding: 0;
 }
 
 .ex.no-preview {
@@ -2128,40 +2175,56 @@ void load()
   flex-direction: column;
   min-width: 0;
   min-height: 0;
+  border-right: 1px solid var(--border);
+}
+
+.ex.no-preview .ex-list {
+  border-right: 0;
 }
 
 .toolbar {
   flex: 0 0 auto;
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px 12px;
-  padding: 8px 12px;
-  margin-bottom: var(--sp-3);
-  border: 1px solid var(--border);
-  border-radius: var(--r-card);
-  background: var(--bg-surface);
-  box-shadow: var(--shadow-1);
+  gap: 8px;
+  padding: 7px 16px;
+  margin-bottom: 0;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
+  background: var(--bg-app);
+  box-shadow: none;
 }
 
 .toolbar-left {
+  flex: 1 1 auto;
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
-  gap: 8px 10px;
+  gap: 5px;
   min-width: 0;
 }
 
 .scope-select {
-  flex: 0 1 200px;
-  min-width: 148px;
+  flex: 0 1 192px;
+  width: 192px;
+  min-width: 112px;
   max-width: 100%;
 }
 
-.type-select {
-  flex: 0 0 96px;
-  width: 96px;
+.type-select,
+.diff-select {
+  flex: 0 0 82px;
+  width: 82px;
+}
+
+@media (max-width: 1220px) {
+  .toolbar,
+  .toolbar-left {
+    flex-wrap: wrap;
+  }
 }
 
 .point-select {
@@ -2211,14 +2274,15 @@ void load()
 .kp-filter-bar {
   flex: 0 0 auto;
   display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  padding: 7px 11px;
-  margin-bottom: var(--sp-3);
-  border: 1px solid var(--border);
-  border-radius: var(--r-card);
-  background: var(--bg-surface);
-  box-shadow: var(--shadow-1);
+  align-items: center;
+  gap: 6px;
+  padding: 5px 16px;
+  margin-bottom: 0;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
+  background: var(--bg-app);
+  box-shadow: none;
 }
 
 .kp-bar-head {
@@ -2226,10 +2290,9 @@ void load()
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding-top: 3px;
   color: var(--text-3);
   font-size: var(--fs-xs);
-  font-weight: 600;
+  font-weight: 500;
   line-height: 18px;
   white-space: nowrap;
 }
@@ -2238,42 +2301,61 @@ void load()
   flex: 1;
   min-width: 0;
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
-  gap: 5px 6px;
+  gap: 4px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.kp-bar-chips::-webkit-scrollbar {
+  display: none;
 }
 
 .kp-bar-chips.expanded {
-  max-height: 124px;
+  flex-wrap: wrap;
+  max-height: 120px;
   overflow-y: auto;
   padding-right: 4px;
+  mask-image: none;
+  -webkit-mask-image: none;
+}
+
+.kp-stat-tail {
+  flex: 0 0 auto;
+  margin-left: auto;
+  padding-left: 8px;
+  border-left: 1px solid var(--border);
+  height: 18px;
 }
 
 .kp-pill {
+  flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
   gap: 5px;
   max-width: 220px;
-  padding: 2px 9px;
-  border: 1px solid var(--border);
-  border-radius: var(--r-pill);
-  background: var(--bg-elevated);
+  padding: 2px 8px;
+  border: 1px solid transparent;
+  border-radius: var(--r-chip);
+  background: transparent;
   color: var(--text-2);
   font-size: var(--fs-xs);
   font-weight: 500;
   line-height: 18px;
+  white-space: nowrap;
   cursor: pointer;
   transition: border-color var(--dur-fast), background-color var(--dur-fast), color var(--dur-fast);
 }
 
 .kp-pill:hover {
-  border-color: var(--accent);
-  background: var(--bg-surface);
-  color: var(--accent);
+  border-color: var(--border);
+  background: var(--bg-elevated);
+  color: var(--text-1);
 }
 
 .kp-pill.on {
-  border-color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 30%, transparent);
   background: var(--accent-weak);
   color: var(--accent);
   font-weight: 600;
@@ -2304,9 +2386,9 @@ void load()
 }
 
 .kp-pill--more {
-  border-style: dashed;
+  border-color: var(--border);
   background: transparent;
-  color: var(--text-3);
+  color: var(--text-2);
 }
 
 .kp-bar-clear {
@@ -2391,21 +2473,26 @@ void load()
 .seg {
   display: inline-flex;
   align-items: center;
+  height: var(--h-ctl-sm);
+  box-sizing: border-box;
   padding: 2px;
   border: 1px solid var(--border);
   border-radius: var(--r-btn);
-  background: var(--bg-app);
+  background: var(--bg-elevated);
 }
 
 .seg button {
-  padding: 3px 11px;
+  display: inline-flex;
+  align-items: center;
+  height: 100%;
+  padding: 0 8px;
   border: 0;
   border-radius: var(--r-chip);
   background: transparent;
   color: var(--text-2);
   font-size: var(--fs-sm);
   font-weight: 500;
-  line-height: 20px;
+  line-height: 1;
   cursor: pointer;
   white-space: nowrap;
   transition: background-color var(--dur-fast), color var(--dur-fast), box-shadow var(--dur-fast);
@@ -2417,23 +2504,30 @@ void load()
 
 .seg button.on {
   background: var(--bg-surface);
-  color: var(--accent);
+  color: var(--text-1);
   font-weight: 600;
-  box-shadow: var(--shadow-1);
+  box-shadow: inset 0 0 0 1px var(--border-strong), 0 1px 2px rgba(24, 26, 24, 0.06);
+}
+
+:global(.dark) .seg button.on {
+  background: #28303a;
+  color: #f4f6f8;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.16);
 }
 
 .toolbar-stat {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 3px 9px;
-  border: 1px solid var(--border);
-  border-radius: var(--r-pill);
-  background: var(--bg-app);
-  color: var(--text-2);
+  height: var(--h-ctl-sm);
+  box-sizing: border-box;
+  gap: 4px;
+  padding: 0 4px;
+  border: 0;
+  background: transparent;
+  color: var(--text-3);
   font-size: var(--fs-xs);
   font-weight: 500;
-  line-height: 18px;
+  line-height: 1;
   white-space: nowrap;
 }
 
@@ -2446,16 +2540,44 @@ void load()
 }
 
 .toolbar-ops {
+  flex: 0 0 auto;
   display: inline-flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   max-width: 100%;
   margin-left: auto;
 }
 
 .toolbar-ops .el-button + .el-button {
   margin-left: 0;
+}
+
+.batch-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-elevated);
+}
+
+.batch-info {
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+}
+
+.batch-ops {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.q-batch-check {
+  width: 15px;
+  height: 15px;
+  cursor: pointer;
+  accent-color: var(--accent);
 }
 
 .export-actions {
@@ -2487,10 +2609,11 @@ void load()
   flex: 1;
   min-height: 0;
   overflow: auto;
+  scrollbar-gutter: stable;
   display: flex;
   flex-direction: column;
-  gap: var(--sp-3);
-  padding-right: 4px;
+  gap: 0;
+  padding-right: 0;
 }
 
 .ex-side {
@@ -2501,16 +2624,16 @@ void load()
 .side-frame {
   height: 100%;
   min-height: 0;
-  border-radius: var(--r-card);
-  box-shadow: var(--shadow-1);
+  border-radius: 0;
+  box-shadow: none;
 }
 
 .side-empty {
   position: relative;
   height: 100%;
-  border: 1px dashed var(--border);
-  border-radius: var(--r-card);
-  background: var(--bg-surface);
+  border: 0;
+  border-radius: 0;
+  background: var(--bg-elevated);
   color: var(--text-3);
 }
 
@@ -2543,24 +2666,24 @@ void load()
 
 .gen-studio {
   flex: 0 0 auto;
-  border: 1px solid var(--border);
-  border-radius: var(--r-card);
-  background: var(--bg-surface);
-  box-shadow: var(--shadow-1);
-  transition: border-color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease);
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
+  background: var(--bg-elevated);
+  box-shadow: none;
 }
 
 .gen-studio.open {
-  border-color: color-mix(in srgb, var(--accent) 34%, var(--border));
-  box-shadow: var(--shadow-2);
+  border-bottom-color: var(--border-strong);
+  box-shadow: none;
 }
 
 .gen-bar {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px 12px;
-  padding: 8px 12px;
+  gap: 6px 10px;
+  padding: 6px 16px;
 }
 
 .gen-bar-main {
@@ -2601,13 +2724,12 @@ void load()
   align-items: center;
   min-width: 0;
   max-width: 100%;
-  padding: 2px 9px;
-  border: 1px solid var(--border);
-  border-radius: var(--r-pill);
-  background: var(--bg-app);
-  color: var(--text-2);
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-3);
   font-size: var(--fs-xs);
-  font-weight: 500;
+  font-weight: 400;
   line-height: 18px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2649,21 +2771,21 @@ void load()
   align-items: center;
   gap: 4px;
   height: var(--h-ctl-sm);
-  padding: 0 10px;
-  border: 1px solid var(--border);
+  padding: 0 11px;
+  border: 1px solid var(--btn-border);
   border-radius: var(--r-btn);
-  background: var(--bg-elevated);
-  color: var(--text-2);
+  background: var(--btn-bg);
+  color: var(--text-1);
   font-size: var(--fs-xs);
-  font-weight: 600;
+  font-weight: 500;
   white-space: nowrap;
   cursor: pointer;
   transition: border-color var(--dur-fast), background-color var(--dur-fast), color var(--dur-fast);
 }
 
 .gen-toggle:hover {
-  border-color: var(--border-strong);
-  background: var(--bg-subtle);
+  border-color: var(--btn-hover-border);
+  background: var(--btn-hover-bg);
   color: var(--text-1);
 }
 
@@ -2682,10 +2804,10 @@ void load()
 }
 
 .gen-drawer {
-  padding: 12px 14px 14px;
+  padding: 14px 24px 16px;
   border-top: 1px solid var(--border);
   background: var(--bg-elevated);
-  border-radius: 0 0 var(--r-card) var(--r-card);
+  border-radius: 0;
 }
 
 .gen-style-box {
@@ -2718,9 +2840,9 @@ void load()
 
 .gen-style-pill {
   padding: 3px 10px;
-  border: 1px solid var(--border);
-  border-radius: var(--r-pill);
-  background: var(--bg-surface);
+  border: 1px solid var(--btn-border);
+  border-radius: var(--r-btn);
+  background: var(--btn-bg);
   color: var(--text-2);
   font-size: var(--fs-xs);
   cursor: pointer;
@@ -2760,8 +2882,8 @@ void load()
 .gen-prompt-chip {
   padding: 2px 8px;
   border: 1px solid var(--border);
-  border-radius: var(--r-pill);
-  background: var(--bg-subtle);
+  border-radius: var(--r-chip);
+  background: var(--bg-surface);
   color: var(--text-2);
   font-size: var(--fs-xs);
   cursor: pointer;
@@ -2844,18 +2966,6 @@ void load()
 
 .gen-submit {
   flex: 0 0 auto;
-}
-
-.gen-studio :deep(.el-button--primary.is-disabled),
-.gen-studio :deep(.el-button--primary.is-disabled:hover) {
-  background: var(--bg-subtle);
-  border-color: var(--border);
-  color: var(--text-3);
-}
-
-.gen-studio :deep(.el-button--primary.is-disabled) .paid {
-  background: var(--bg-sunken);
-  color: var(--text-3);
 }
 
 .gen-mode-seg {
@@ -3014,7 +3124,7 @@ void load()
   min-width: 0;
   padding: 3px 9px;
   border: 1px solid var(--border);
-  border-radius: var(--r-pill);
+  border-radius: var(--r-chip);
   background: var(--bg-elevated);
   color: var(--text-2);
   font-size: var(--fs-xs);
@@ -3273,13 +3383,15 @@ void load()
 }
 
 .paid {
-  margin-left: 6px;
-  padding: 0 5px;
-  border-radius: var(--r-xs);
-  background: rgb(0 0 0 / 22%);
-  font-size: 10px;
+  margin-left: 4px;
+  padding: 0;
+  background: transparent;
+  color: inherit;
+  opacity: 0.72;
+  font-size: 11px;
+  font-weight: 400;
   font-style: normal;
-  line-height: 15px;
+  line-height: 1;
 }
 
 .none-wrap {
@@ -3295,42 +3407,25 @@ void load()
   text-align: center;
 }
 
-/* ------------------------------------------------------------ 习题卡片 */
+/* ------------------------------------------------------------ 开放式习题条目（去卡片化 + 去左侧粗竖条） */
 
 .q {
-  padding: 14px 16px 14px 18px;
-  border: 1px solid var(--border);
-  border-radius: var(--r-card);
-  background: var(--bg-surface);
-  box-shadow: var(--shadow-1);
+  padding: 22px 24px;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
   cursor: pointer;
-  transition: border-color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease), background-color var(--dur-fast) var(--ease);
-}
-
-.q.unreviewed {
-  box-shadow: inset 3.5px 0 0 var(--warn-fill), var(--shadow-1);
-}
-
-.q.reviewed {
-  box-shadow: inset 3.5px 0 0 var(--ok-fill), var(--shadow-1);
+  transition: background-color var(--dur-fast) var(--ease);
 }
 
 .q:hover {
-  border-color: var(--border-strong);
-}
-
-.q.unreviewed:hover {
-  box-shadow: inset 3.5px 0 0 var(--warn-fill), var(--shadow-2);
-}
-
-.q.reviewed:hover {
-  box-shadow: inset 3.5px 0 0 var(--ok-fill), var(--shadow-2);
+  background: color-mix(in srgb, var(--bg-elevated) 55%, transparent);
 }
 
 .q.on {
-  border-color: var(--border-strong);
-  background: var(--bg-surface);
-  box-shadow: inset 3px 0 0 var(--text-1), var(--shadow-2);
+  background: color-mix(in srgb, var(--accent) 4%, var(--bg-elevated));
 }
 
 .q-head {
@@ -3343,20 +3438,50 @@ void load()
 .q-idx {
   display: inline-flex;
   align-items: center;
-  justify-content: center;
-  min-width: 24px;
-  height: 22px;
-  padding: 0 6px;
-  border-radius: var(--r-chip);
-  background: var(--bg-subtle);
-  color: var(--text-2);
+  color: var(--text-3);
+  font-family: var(--font-mono);
   font-size: var(--fs-xs);
-  font-weight: 700;
+  font-weight: 600;
 }
 
 .q.on .q-idx {
-  background: var(--accent-btn-bg);
-  color: var(--accent-btn-text);
+  color: var(--text-1);
+  font-weight: 700;
+}
+
+.q-meta-inline {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+}
+
+.q-dot {
+  opacity: 0.55;
+}
+
+.q-diff-hard {
+  color: var(--warn);
+  font-weight: 600;
+}
+
+.q-reviewed-lbl {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  color: var(--ok);
+}
+
+.q-reviewed-lbl::before {
+  content: '';
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
 }
 
 .q-ops {
@@ -3370,25 +3495,30 @@ void load()
   margin-left: 0;
 }
 
+.q-del-btn {
+  color: var(--text-3);
+}
+
+.q-del-btn:hover {
+  color: var(--danger);
+}
+
 .page-link {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 2px 9px;
-  border: 1px solid color-mix(in srgb, var(--accent) 24%, transparent);
-  border-radius: var(--r-pill);
-  background: var(--accent-weak);
-  color: var(--accent);
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-2);
   font-size: var(--fs-xs);
-  font-weight: 600;
-  line-height: 18px;
+  font-weight: 500;
   cursor: pointer;
-  transition: background-color var(--dur-fast), border-color var(--dur-fast);
+  transition: color var(--dur-fast);
 }
 
 .page-link:hover {
-  border-color: var(--accent);
-  background: var(--accent-soft);
+  color: var(--accent);
+  text-decoration: underline;
 }
 
 .stem {
@@ -3415,11 +3545,11 @@ void load()
   display: flex;
   align-items: flex-start;
   gap: 9px;
-  padding: 9px 11px;
+  padding: 9px 12px;
   border: 1px solid var(--border);
   border-radius: var(--r-btn);
-  background: var(--bg-elevated);
-  color: var(--text-2);
+  background: var(--bg-surface);
+  color: color-mix(in srgb, var(--text-1) 88%, var(--text-2));
   font-size: var(--fs-md);
   line-height: 1.5;
   transition: border-color var(--dur-fast), background-color var(--dur-fast);
@@ -3427,16 +3557,17 @@ void load()
 
 .opt-key {
   flex: 0 0 auto;
-  width: 22px;
-  height: 22px;
+  width: 20px;
+  height: 20px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   border: 1px solid var(--border);
-  border-radius: var(--r-pill);
-  background: var(--bg-surface);
+  border-radius: var(--r-chip);
+  background: var(--bg-elevated);
   color: var(--text-2);
-  font-size: var(--fs-xs);
+  font-family: var(--font-mono);
+  font-size: 11px;
   font-weight: 700;
   margin-top: 1px;
 }
@@ -3544,11 +3675,10 @@ void load()
   align-items: flex-start;
   gap: 9px;
   margin: 12px 0 0;
-  padding: 9px 12px;
+  padding: 10px 13px;
   border: 1px solid var(--border);
-  border-left: 3px solid color-mix(in srgb, var(--accent) 52%, var(--border));
   border-radius: var(--r-btn);
-  background: var(--bg-app);
+  background: var(--bg-elevated);
   color: var(--text-2);
   font-size: var(--fs-sm);
   line-height: 1.65;
@@ -3588,7 +3718,7 @@ void load()
   align-items: center;
   max-width: 100%;
   border: 1px solid var(--border);
-  border-radius: var(--r-pill);
+  border-radius: var(--r-chip);
   background: var(--bg-elevated);
   color: var(--text-2);
   overflow: hidden;
@@ -3652,6 +3782,54 @@ void load()
   color: var(--accent);
 }
 
+:global(.diff-opt) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+}
+
+:global(.diff-opt em) {
+  font-style: normal;
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.diff-chip.diff--easy {
+  background: color-mix(in srgb, var(--ok-fill) 14%, transparent);
+  color: var(--ok-text, #15803d);
+  border-color: color-mix(in srgb, var(--ok-fill) 35%, transparent);
+}
+
+.diff-chip.diff--mid {
+  background: var(--bg-subtle);
+  color: var(--text-2);
+  border-color: var(--border);
+}
+
+.diff-chip.diff--hard {
+  background: color-mix(in srgb, var(--warn-fill) 16%, transparent);
+  color: var(--warn-text, #b45309);
+  border-color: color-mix(in srgb, var(--warn-fill) 40%, transparent);
+}
+
+.ai-edit-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: var(--sp-3) var(--sp-5) 0;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--accent) 26%, var(--border));
+  border-radius: var(--r-card);
+  background: var(--accent-soft);
+}
+
+.ai-edit-ico {
+  flex: 0 0 auto;
+  color: var(--accent);
+}
+
 .edit {
   padding: var(--sp-4) var(--sp-5) 0;
 }
@@ -3668,10 +3846,6 @@ void load()
 
   .ex-side {
     height: 560px;
-  }
-
-  .preview-edge-tab {
-    display: none;
   }
 }
 

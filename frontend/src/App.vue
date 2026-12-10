@@ -5,7 +5,6 @@ import { ElButton, ElMessage, ElMessageBox, ElNotification } from 'element-plus'
 
 import { ApiError, api } from '@/api/client'
 import { clearSetupSeen, markSetupSeen, setupSeen } from '@/lib/setup'
-import AiAssistantDrawer from '@/components/assistant/AiAssistantDrawer.vue'
 import CommandPalette from '@/components/CommandPalette.vue'
 import IconRail from '@/components/IconRail.vue'
 import StartupSplash from '@/components/StartupSplash.vue'
@@ -44,9 +43,8 @@ const updater = useUpdaterStore()
 const router = useRouter()
 const route = useRoute()
 
-/** 一级页面的顺序，对应 Ctrl+1~3，和左侧导航从上到下的顺序一致：课程 / 任务 / 设置。
- *  讲义、习题、播放都在课程页里（2026-11-17 起），答疑删掉了。 */
-const RAIL_ROUTES = ['/courses', '/tasks', '/settings']
+/** 一级页面的顺序，对应 Ctrl+1~4，和左侧导航从上到下的顺序一致：课程 / 自由提问 / 任务 / 设置。 */
+const RAIL_ROUTES = ['/courses', '/ask', '/tasks', '/settings']
 
 function onKey(e: KeyboardEvent) {
   if (!(e.ctrlKey || e.metaKey)) return
@@ -60,10 +58,14 @@ function onKey(e: KeyboardEvent) {
     return
   }
 
-  // Ctrl+J 打开/收起 AI 备课助手（输入框里也生效）
+  // Ctrl+J：在课件/编辑页切换本场景 AI，其余页面跳至「自由提问」独立页
   if (e.key.toLowerCase() === 'j' && !e.shiftKey && !e.altKey) {
     e.preventDefault()
-    assistant.toggle()
+    if (assistant.hasEmbeddedHost) {
+      assistant.toggle()
+    } else {
+      void router.push('/ask')
+    }
     return
   }
 
@@ -399,7 +401,6 @@ onBeforeUnmount(() => {
         <StartupSplash v-if="booting" />
         <router-view v-else />
       </div>
-      <AiAssistantDrawer v-if="!assistant.hasEmbeddedHost" />
     </div>
     <CommandPalette v-model:open="ui.searchOpen" />
     <UpdateDialog />

@@ -37,10 +37,10 @@ const points = computed(() => {
 </script>
 
 <template>
-  <div class="stat card" :class="`tone-${deltaTone}`">
+  <div class="stat" :class="`tone-${deltaTone}`">
     <div class="top">
+      <span v-if="icon" class="icon-chip"><AppIcon :name="icon" :size="13" /></span>
       <span class="label">{{ label }}</span>
-      <span v-if="icon" class="icon-chip"><AppIcon :name="icon" :size="14" /></span>
     </div>
     <div class="value num">
       {{ value }}<small v-if="unit">{{ unit }}</small>
@@ -48,7 +48,6 @@ const points = computed(() => {
     <div v-if="delta || sub || points" class="bottom">
       <span v-if="delta" class="delta" :class="`delta--${deltaTone}`">{{ delta }}</span>
       <span v-if="sub" class="sub" :title="sub">{{ sub }}</span>
-      <span class="spacer" />
       <svg v-if="points" class="spark" viewBox="0 0 92 26" preserveAspectRatio="none">
         <polyline :points="points" fill="none" stroke="var(--accent)" stroke-width="1.6" />
       </svg>
@@ -59,66 +58,42 @@ const points = computed(() => {
 <style scoped>
 .stat {
   position: relative;
-  padding: 15px 17px;
+  padding: 18px 14px;
   display: flex;
   flex-direction: column;
-  justify-content: flex-start;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
   overflow: hidden;
-  transition: border-color var(--dur-fast), transform var(--dur-fast);
-}
-
-.stat::before {
-  content: '';
-  position: absolute;
-  left: 0;
-  right: 0;
-  top: 0;
-  height: 2px;
-  background: color-mix(in srgb, var(--accent) 32%, transparent);
-}
-
-.stat.tone-ok::before {
-  background: var(--ok-fill);
-}
-.stat.tone-warn::before {
-  background: var(--warn-fill);
-}
-.stat.tone-danger::before {
-  background: var(--danger-fill);
-}
-
-.stat:hover {
-  border-color: var(--border-strong);
+  border: 0;
+  background: transparent;
 }
 
 .top {
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  gap: 8px;
+  justify-content: center;
+  gap: 6px;
 }
 
 .label {
   color: var(--text-3);
-  font-size: var(--fs-sm);
-  font-weight: 600;
+  font-size: var(--fs-xs);
+  font-weight: 500;
 }
 
 .icon-chip {
-  margin-left: auto;
-  width: 28px;
-  height: 28px;
-  display: grid;
-  place-items: center;
-  border-radius: var(--r-btn);
-  background: var(--accent-weak);
-  color: var(--accent);
+  color: var(--text-3);
+  display: inline-flex;
+  align-items: center;
 }
 
 .value {
   margin-top: 8px;
-  font-size: var(--fs-2xl);
-  font-weight: 700;
-  letter-spacing: -0.025em;
+  font-family: var(--font-serif);
+  font-size: 26px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
   line-height: 1.15;
   color: var(--text-1);
 }
@@ -133,9 +108,9 @@ const points = computed(() => {
 .bottom {
   display: flex;
   align-items: center;
+  justify-content: center;
   gap: 8px;
-  margin-top: 8px;
-  min-height: 22px;
+  margin-top: 6px;
   flex-wrap: nowrap;
   overflow: hidden;
 }

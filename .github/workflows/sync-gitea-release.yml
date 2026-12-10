@@ -3,6 +3,9 @@ name: Sync Releases to Gitea
 on:
   release:
     types: [published, edited]
+  workflow_run:
+    workflows: ["Build & Publish macOS"]
+    types: [completed]
   push:
     branches:
       - main
@@ -11,7 +14,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "要同步到 Gitea 的 Release 标签（如 v0.3.12；留空则自动同步最新正式版）"
+        description: "要同步到 Gitea 的 Release 标签（如 v0.3.13；留空则自动同步最新正式版）"
         required: false
         default: ""
 
@@ -61,7 +64,7 @@ jobs:
           git push gitea --tags --force
 
       - name: Sync GitHub Release & Binary Assets to Gitea
-        if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'release' || github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success')
         run: |
           python3 - <<'PY'
           import json

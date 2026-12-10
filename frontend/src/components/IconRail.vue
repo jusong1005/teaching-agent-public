@@ -10,11 +10,13 @@ import { rememberedPage } from '@/components/course/SlidesPane.vue'
 import { createGroup, deleteChapter, deleteGroup, moveChapterToGroup, renameGroup } from '@/lib/courseGroups'
 import { divider, type MenuEntry } from '@/lib/menu'
 import { useLiveStore, type ChapterItem, type CourseGroup } from '@/stores/live'
+import { useProviderStore } from '@/stores/providers'
 import { useUpdaterStore } from '@/stores/updater'
 
 const route = useRoute()
 const router = useRouter()
 const live = useLiveStore()
+const providers = useProviderStore()
 const updater = useUpdaterStore()
 
 const TAB_KEY = 'ta.courseTab'
@@ -23,7 +25,7 @@ type ModuleId = 'overview' | 'slides' | 'editor' | 'exercises' | 'exams' | 'grap
 const COURSE_MODULES: { id: ModuleId; label: string; icon: string }[] = [
   { id: 'overview', label: '概览', icon: 'gauge' },
   { id: 'slides', label: '课件', icon: 'presentation' },
-  { id: 'editor', label: '编辑讲义', icon: 'pencil' },
+  { id: 'editor', label: '编辑讲稿', icon: 'pencil' },
   { id: 'exercises', label: '习题', icon: 'graduation' },
   { id: 'exams', label: '试卷', icon: 'file' },
   { id: 'graph', label: '知识图谱', icon: 'network' },
@@ -73,6 +75,7 @@ const activeModule = computed<ModuleId | ''>(() => {
 
 function open(path: string) {
   closeDrawer()
+  if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
   if (route.fullPath !== path) void router.push(path)
 }
 
@@ -472,7 +475,7 @@ const running = computed(() => live.runningJobs.length)
 
 <template>
   <nav class="rail" aria-label="主导航">
-    <!-- 左侧 52px 极细图标轨 -->
+    <!-- 左侧 68px 图标 + 文字导航轨 -->
     <div class="rail-strip">
       <div class="rail-top">
         <button
@@ -484,7 +487,20 @@ const running = computed(() => live.runningJobs.length)
           aria-label="课程目录"
           @click="toggleDrawer()"
         >
-          <AppIcon name="library" :size="17" />
+          <AppIcon name="library" :size="18" />
+          <span class="strip-lbl">课程</span>
+        </button>
+
+        <button
+          type="button"
+          class="strip-btn"
+          :class="{ on: route.path === '/ask' }"
+          title="自由提问（独立 AI 对话页）"
+          aria-label="自由提问"
+          @click="open('/ask')"
+        >
+          <AppIcon name="messages" :size="17" />
+          <span class="strip-lbl">提问</span>
         </button>
 
         <button
@@ -494,7 +510,8 @@ const running = computed(() => live.runningJobs.length)
           aria-label="导入课件"
           @click="triggerImport"
         >
-          <AppIcon name="upload" :size="16" />
+          <AppIcon name="upload" :size="17" />
+          <span class="strip-lbl">导入</span>
         </button>
 
         <button
@@ -505,13 +522,15 @@ const running = computed(() => live.runningJobs.length)
           aria-label="任务"
           @click="open('/tasks')"
         >
-          <AppIcon name="list-checks" :size="16" />
+          <AppIcon name="list-checks" :size="17" />
+          <span class="strip-lbl">任务</span>
           <span v-if="running" class="strip-badge num">{{ running }}</span>
         </button>
       </div>
 
       <div class="rail-bottom">
         <button
+          v-if="!providers.hasOwnKey"
           type="button"
           class="strip-btn"
           :class="{ on: route.path === '/setup' }"
@@ -519,7 +538,8 @@ const running = computed(() => live.runningJobs.length)
           aria-label="初始设置"
           @click="open('/setup')"
         >
-          <AppIcon name="rocket" :size="16" />
+          <AppIcon name="rocket" :size="17" />
+          <span class="strip-lbl">引导</span>
         </button>
         <button
           type="button"
@@ -529,7 +549,9 @@ const running = computed(() => live.runningJobs.length)
           aria-label="设置"
           @click="open('/settings')"
         >
-          <AppIcon name="settings" :size="16" />
+          <AppIcon name="settings" :size="17" />
+          <span class="strip-lbl">设置</span>
+          <span v-if="updater.showBadge" class="strip-upd-dot" aria-hidden="true" />
         </button>
       </div>
     </div>
@@ -541,9 +563,21 @@ const running = computed(() => live.runningJobs.length)
     <aside class="rail-drawer" :class="{ open: drawerOpen }" :aria-hidden="!drawerOpen || undefined">
       <div class="drawer-head">
         <span class="drawer-title">课程目录</span>
-        <button type="button" class="drawer-close" title="收起课程目录" aria-label="收起课程目录" @click="closeDrawer">
-          <AppIcon name="x" :size="15" />
-        </button>
+        <div class="drawer-head-ops">
+          <button
+            v-if="live.online && live.groups.length"
+            type="button"
+            class="drawer-batch-btn"
+            title="多选课件进行批量移动或批量删除"
+            @click="openBatchEdit(live.currentGroup?.id ?? '')"
+          >
+            <AppIcon name="list-checks" :size="13" />
+            <span>多选管理</span>
+          </button>
+          <button type="button" class="drawer-close" title="收起课程目录" aria-label="收起课程目录" @click="closeDrawer">
+            <AppIcon name="x" :size="15" />
+          </button>
+        </div>
       </div>
 
       <div class="drawer-body">
@@ -738,17 +772,54 @@ const running = computed(() => live.runningJobs.length)
 
 .strip-btn {
   position: relative;
-  width: 34px;
-  height: 34px;
-  display: grid;
-  place-items: center;
-  padding: 0;
+  width: 52px;
+  min-height: 44px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  padding: 5px 2px;
   border: 0;
-  border-radius: 9px;
+  border-radius: 7px;
   background: transparent;
   color: var(--text-2);
   cursor: pointer;
-  transition: background-color var(--dur-fast), color var(--dur-fast);
+}
+
+.strip-lbl {
+  font-size: 11px;
+  line-height: 1.15;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+}
+
+.drawer-head-ops {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.drawer-batch-btn {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-surface);
+  color: var(--text-2);
+  font-size: 11px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color var(--dur-fast), color var(--dur-fast), border-color var(--dur-fast);
+}
+
+.drawer-batch-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-weak);
 }
 
 .strip-btn:hover {
@@ -756,9 +827,15 @@ const running = computed(() => live.runningJobs.length)
   color: var(--text-1);
 }
 
-.strip-btn.on {
-  background: var(--accent-weak);
+.strip-btn.on,
+.strip-btn.on:hover {
+  background: var(--bg-app);
   color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+
+.strip-btn.on .strip-lbl {
+  font-weight: 600;
 }
 
 .strip-badge {
@@ -835,9 +912,11 @@ const running = computed(() => live.runningJobs.length)
 }
 
 .drawer-title {
+  flex: 0 0 auto;
   font-size: var(--fs-md);
   font-weight: 700;
   color: var(--text-1);
+  white-space: nowrap;
 }
 
 .drawer-close {
@@ -923,6 +1002,7 @@ const running = computed(() => live.runningJobs.length)
   font-weight: 600;
   text-align: left;
   white-space: nowrap;
+  overflow: hidden;
   cursor: pointer;
   transition: background-color var(--dur-fast), color var(--dur-fast);
 }
@@ -973,6 +1053,7 @@ const running = computed(() => live.runningJobs.length)
 .cname {
   flex: 1;
   min-width: 0;
+  white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -1043,6 +1124,7 @@ const running = computed(() => live.runningJobs.length)
   font-size: var(--fs-sm);
   text-align: left;
   white-space: nowrap;
+  overflow: hidden;
   cursor: pointer;
   transition: background-color var(--dur-fast), color var(--dur-fast);
 }
@@ -1088,6 +1170,7 @@ const running = computed(() => live.runningJobs.length)
 .ch-name {
   flex: 1;
   min-width: 0;
+  white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -1117,7 +1200,13 @@ const running = computed(() => live.runningJobs.length)
   color: var(--text-3);
 }
 
+.drawer-section-label > span:first-child {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
 .drawer-cur-name {
+  flex: 0 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;

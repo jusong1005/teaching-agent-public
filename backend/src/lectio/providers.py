@@ -1060,3 +1060,42 @@ def resolve_override(provider_id: str = "", model: str = "") -> Resolved:
     out.text_model = mdl or item.get("textModel") or out.text_model
     out.thinking = item.get("thinking") or "auto"
     return out
+
+
+_EMBEDDING_HOST_MODELS: tuple[tuple[str, str], ...] = (
+    ("dashscope.aliyuncs.com", "text-embedding-v3"),
+    ("open.bigmodel.cn", "embedding-3"),
+    ("api.siliconflow.cn", "BAAI/bge-m3"),
+    ("api.openai.com", "text-embedding-3-small"),
+)
+
+
+def resolve_embedding() -> tuple[str, str, str] | None:
+    """从已配置的服务商中自动匹配支持 `/embeddings` 的接口，返回 `(api_key, base_url, model)`；无可用时返回 `None`。"""
+    data = _load()
+    providers = data.get("providers") or {}
+    roles = data.get("roles") or {}
+    ordered_ids: list[str] = []
+    text_pid = str(roles.get("text") or "").strip()
+    if text_pid and text_pid in providers:
+        ordered_ids.append(text_pid)
+    for pid in providers:
+        if pid not in ordered_ids:
+            ordered_ids.append(pid)
+
+    for pid in ordered_ids:
+        item = providers.get(pid)
+        if not isinstance(item, dict) or item.get("enabled") is False:
+            continue
+        base_url = str(item.get("baseUrl") or "").strip().rstrip("/")
+        host = (urlparse(base_url).hostname or "").lower()
+        model = next(
+            (m for h, m in _EMBEDDING_HOST_MODELS if host == h or host.endswith("." + h)),
+            "",
+        )
+        if not model:
+            continue
+        key = _key_of(item)
+        if key:
+            return key, base_url, model
+    return None

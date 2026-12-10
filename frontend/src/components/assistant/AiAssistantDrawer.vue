@@ -2,7 +2,7 @@
 /** 右侧可停靠/可拉宽「AI 备课共创助手」抽屉：支持 `@` 自由提问、讲稿/讲义改写预览落盘、出题草稿入库、快捷切模型与个人提示词模板库。 */
 import { computed, nextTick, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessageBox } from 'element-plus'
 
 import AppIcon from '@/components/AppIcon.vue'
 import MentionComposer from '@/components/assistant/MentionComposer.vue'
@@ -12,48 +12,54 @@ import type {
   AssistantMode,
   AssistantScriptDraft,
   ExerciseStylePreset,
-  PromptTemplate,
   QuestionType,
   RewriteTarget,
 } from '@/api/client'
 import { detectExerciseIntent, detectRewriteIntent } from '@/lib/assistantIntent'
 import { EXERCISE_STYLE_OPTIONS, exerciseStyleLabel } from '@/lib/exerciseStyle'
-import { useAssistantStore } from '@/stores/assistant'
+import { makeChapterSessionScope, useAssistantStore } from '@/stores/assistant'
 import { useLiveStore } from '@/stores/live'
 import { useProviderStore } from '@/stores/providers'
 
 const props = withDefaults(
   defineProps<{
-    /** 内嵌到课件页 / 编辑讲义页的左侧单抽屉中：占满容器，不显示右侧拖拽条与停靠切换 */
+    /** 内嵌到课件页 / 编辑讲稿页 / 自由提问页中：占满容器，不显示右侧拖拽条 */
     embedded?: boolean
-    /** 场景提示：editor（编辑讲义页）使用更紧凑、聚焦本页改稿的空态卡片 */
+    /** 独立整页模式（自由提问页）：隐藏顶栏关闭按钮，展开阅读宽度 */
+    fullPage?: boolean
+    /** 锁定单一模式：课件/编辑页 = rewrite，习题页 = exercise，自由提问页 = ask */
+    lockedMode?: AssistantMode
+    /** 外部指定当前章节（如自由提问页手动切换 PPT） */
+    chapterOverride?: string
+    /** 外部指定会话作用域（由独立提问页左侧历史目录托管） */
+    scopeOverride?: string
+    /** 隐藏内置历史目录按钮（独立提问页已在左侧常驻目录） */
+    hideHistoryBar?: boolean
+    /** 场景提示：editor（编辑讲稿页）使用聚焦本页改稿的空态卡片 */
     context?: 'default' | 'editor'
-    /** 作为独立工作区模块时启用顶栏拖拽换位与一键放大 */
+    /** 兼容保留，不再启用拖拽放大 */
     draggablePanel?: boolean
     maximized?: boolean
   }>(),
-  { embedded: false, context: 'default', draggablePanel: false, maximized: false },
+  {
+    embedded: false,
+    fullPage: false,
+    lockedMode: undefined,
+    chapterOverride: '',
+    scopeOverride: '',
+    hideHistoryBar: false,
+    context: 'default',
+    draggablePanel: false,
+    maximized: false,
+  },
 )
 
 const emit = defineEmits<{
   close: []
   'drag-start': [event: MouseEvent]
   'toggle-maximize': []
+  'history-updated': []
 }>()
-
-function onHeadMouseDown(event: MouseEvent) {
-  if (!props.draggablePanel) return
-  const target = event.target as HTMLElement | null
-  if (target?.closest('button, input, a, select')) return
-  emit('drag-start', event)
-}
-
-function onHeadDblClick(event: MouseEvent) {
-  if (!props.draggablePanel) return
-  const target = event.target as HTMLElement | null
-  if (target?.closest('button, input, a, select')) return
-  emit('toggle-maximize')
-}
 
 const assistant = useAssistantStore()
 const live = useLiveStore()
@@ -63,7 +69,121 @@ const router = useRouter()
 const scrollEl = ref<HTMLElement | null>(null)
 const drawerEl = ref<HTMLElement | null>(null)
 const dragging = ref(false)
-const importFileInput = ref<HTMLInputElement | null>(null)
+/** 内置轻量历史目录浮层（抽屉内切换同一 PPT 的多条对话 + 多选删除） */
+const historyPanelOpen = ref(false)
+const historyManageMode = ref(false)
+const pickedSessionScopes = ref<string[]>([])
+const localSessionScope = ref('')
+const msgSelectMode = ref(false)
+const pickedMsgIds = ref<string[]>([])
+const lastPickedMsgId = ref('')
+const deletingMsgs = ref(false)
+
+function toggleMsgSelectMode() {
+  msgSelectMode.value = !msgSelectMode.value
+  pickedMsgIds.value = []
+  lastPickedMsgId.value = ''
+}
+
+/** 找到某条用户提问紧跟在后面的配对 AI 回答 ID（含提问本身） */
+function pairedTurnIds(userMsgId: string): string[] {
+  const list = assistant.messages
+  const idx = list.findIndex((m) => m.id === userMsgId)
+  if (idx < 0) return [userMsgId]
+  const out = [list[idx].id]
+  if (list[idx].role === 'user') {
+    for (let i = idx + 1; i < list.length && list[i].role !== 'user'; i += 1) {
+      out.push(list[i].id)
+    }
+  }
+  return out
+}
+
+/** 找到某条 AI 回答对应的上一条用户提问 ID（没有则返回空） */
+function parentUserMsgId(aiMsgId: string): string {
+  const list = assistant.messages
+  const idx = list.findIndex((m) => m.id === aiMsgId)
+  if (idx <= 0 || list[idx].role === 'user') return ''
+  for (let i = idx - 1; i >= 0; i -= 1) {
+    if (list[i].role === 'user') return list[i].id
+  }
+  return ''
+}
+
+function expandWithPairedReplies(ids: string[]): string[] {
+  const out = new Set<string>()
+  for (const id of ids) {
+    for (const pid of pairedTurnIds(id)) out.add(pid)
+  }
+  return [...out]
+}
+
+function onMsgSelectClick(msgId: string, event: MouseEvent) {
+  if (!msgSelectMode.value) return
+  event.preventDefault()
+  event.stopPropagation()
+  if (event.shiftKey && lastPickedMsgId.value) {
+    const allIds = assistant.messages.map((m) => m.id)
+    const a = allIds.indexOf(lastPickedMsgId.value)
+    const b = allIds.indexOf(msgId)
+    if (a >= 0 && b >= 0) {
+      const range = allIds.slice(Math.min(a, b), Math.max(a, b) + 1)
+      pickedMsgIds.value = expandWithPairedReplies([...pickedMsgIds.value, ...range])
+      lastPickedMsgId.value = msgId
+      return
+    }
+  }
+  const msg = assistant.messages.find((m) => m.id === msgId)
+  if (msg?.role === 'user') {
+    const group = pairedTurnIds(msgId)
+    const groupSet = new Set(group)
+    if (pickedMsgIds.value.includes(msgId)) {
+      pickedMsgIds.value = pickedMsgIds.value.filter((id) => !groupSet.has(id))
+    } else {
+      pickedMsgIds.value = [...new Set([...pickedMsgIds.value, ...group])]
+    }
+  } else {
+    const parentId = parentUserMsgId(msgId)
+    if (parentId && pickedMsgIds.value.includes(parentId)) {
+      const groupSet = new Set(pairedTurnIds(parentId))
+      pickedMsgIds.value = pickedMsgIds.value.filter((id) => !groupSet.has(id))
+    } else if (pickedMsgIds.value.includes(msgId)) {
+      pickedMsgIds.value = pickedMsgIds.value.filter((id) => id !== msgId)
+    } else {
+      pickedMsgIds.value = [...pickedMsgIds.value, msgId]
+    }
+  }
+  lastPickedMsgId.value = msgId
+}
+
+function togglePickAllMsgs() {
+  const all = assistant.messages.map((m) => m.id)
+  pickedMsgIds.value = pickedMsgIds.value.length === all.length ? [] : all
+}
+
+async function deletePickedMessages() {
+  if (!pickedMsgIds.value.length || deletingMsgs.value) return
+  try {
+    await ElMessageBox.confirm(`将删除已选的 ${pickedMsgIds.value.length} 条对话消息，删除后不可恢复。`, '删除选定对话', {
+      confirmButtonText: '删除',
+      cancelButtonText: '取消',
+      type: 'warning',
+      confirmButtonClass: 'el-button--danger',
+    })
+  } catch {
+    return
+  }
+  deletingMsgs.value = true
+  try {
+    await assistant.deleteMessages([...pickedMsgIds.value])
+    pickedMsgIds.value = []
+    lastPickedMsgId.value = ''
+    msgSelectMode.value = false
+    emit('history-updated')
+  } finally {
+    deletingMsgs.value = false
+  }
+}
 
 /** 记录每条消息里哪些草稿（题目或改写页）处于取消勾选状态（key = `${msgId}:${draftId}`） */
 const uncheckedMap = reactive<Record<string, boolean>>({})
@@ -73,34 +193,11 @@ const expandedDraftMap = reactive<Record<string, boolean>>({})
 const showBeforeMap = reactive<Record<string, boolean>>({})
 /** 记录老师在改写卡片里手动微调后的正文（key = `${msgId}:${draftId}`） */
 const editedRewriteMap = reactive<Record<string, string>>({})
-/** 改写讲义时是否勾选同步更新口播讲稿 */
+/** 改写讲稿统一直接写回口播讲稿 */
 const syncScriptOnApply = reactive<Record<string, boolean>>({})
 /** 记录哪些已发送消息展开了完整 `@` 引用列表 / 来源列表 */
 const expandedMsgMentions = reactive<Record<string, boolean>>({})
 const expandedMsgSources = reactive<Record<string, boolean>>({})
-
-/* ------------------------------------------------------------ 提示词模板库弹窗状态 */
-const tplDialogOpen = ref(false)
-const tplFilter = ref<'all' | 'custom' | 'builtin'>('all')
-const tplEditorOpen = ref(false)
-const tplSaving = ref(false)
-const tplForm = reactive<{
-  id: string
-  name: string
-  category: string
-  mode: AssistantMode
-  target: RewriteTarget
-  stylePreset: ExerciseStylePreset | ''
-  prompt: string
-}>({
-  id: '',
-  name: '',
-  category: '',
-  mode: 'ask',
-  target: 'script',
-  stylePreset: '',
-  prompt: '',
-})
 
 const TYPE_LABEL: Record<QuestionType, string> = {
   single: '单选题',
@@ -110,36 +207,71 @@ const TYPE_LABEL: Record<QuestionType, string> = {
   short: '简答题',
 }
 
-const MODE_LABEL: Record<AssistantMode, string> = {
-  ask: '自由提问',
-  rewrite: '改写讲稿',
-  exercise: '出题草稿',
-}
-
+const currentChapterId = computed(() => (props.chapterOverride || live.currentId || '').trim())
 const currentGroupId = computed(() => {
+  if (props.chapterOverride) {
+    const g = live.groupOf(props.chapterOverride)
+    if (g) return g.virtual ? '__unassigned' : g.id
+  }
   const g = live.currentGroup
   if (!g) return ''
   return g.virtual ? '__unassigned' : g.id
 })
-
-const currentChapterId = computed(() => live.currentId || '')
-const currentPageNo = computed(() => live.page?.index || 0)
+const currentPageNo = computed(() => (props.chapterOverride && props.chapterOverride !== live.currentId ? 0 : live.page?.index || 0))
 const currentPageTopic = computed(() => {
   const row = live.detail?.pageRows?.find((r) => r.index === currentPageNo.value)
   return (row?.topic || live.page?.topic || '').trim()
 })
-const currentChapterTitle = computed(() =>
-  (live.currentCourse?.title || currentChapterId.value).replace(/\.(pptx?|pdf)$/i, ''),
+const currentChapterTitle = computed(() => {
+  const cid = currentChapterId.value
+  const match = live.courses.find((c) => c.id === cid)
+  return (match?.title || cid || '当前课件').replace(/\.(pptx?|pdf)$/i, '')
+})
+
+const effectiveMode = computed<AssistantMode>(() => props.lockedMode ?? assistant.mode)
+
+watch(
+  () => props.lockedMode,
+  (m) => {
+    if (m) {
+      assistant.setMode(m)
+      if (m === 'rewrite') assistant.setRewriteTarget('script')
+    }
+  },
+  { immediate: true },
 )
 
-const historyScope = computed(() => currentGroupId.value || currentChapterId.value || '__global')
-
-const scopeName = computed(() => {
-  const g = live.currentGroup
-  if (g && !g.virtual) return g.name
-  if (live.currentCourse?.title) return live.currentCourse.title.replace(/\.(pptx?|pdf)$/i, '')
-  return '当前课程'
+/** 每个 PPT（单章）独立隔离 AI 历史作用域 */
+const defaultChapterScope = computed(() => {
+  const cid = currentChapterId.value || '__global'
+  const tag = props.lockedMode || 'main'
+  return `ch:${cid}::${tag}`
 })
+
+watch(
+  [currentChapterId, effectiveMode],
+  ([cid, mode]) => {
+    assistant.switchDraftBucket(mode, cid)
+    localSessionScope.value = defaultChapterScope.value
+    historyPanelOpen.value = false
+    historyManageMode.value = false
+    pickedSessionScopes.value = []
+    msgSelectMode.value = false
+    pickedMsgIds.value = []
+    lastPickedMsgId.value = ''
+  },
+  { immediate: true },
+)
+
+const historyScope = computed(() => props.scopeOverride || localSessionScope.value || defaultChapterScope.value)
+
+const drawerTitle = computed(() => {
+  if (effectiveMode.value === 'rewrite') return 'AI 改写讲稿'
+  if (effectiveMode.value === 'exercise') return 'AI 自由出题'
+  return '自由提问'
+})
+
+const scopeName = computed(() => currentChapterTitle.value)
 
 const nudgeDismissed = ref(false)
 watch(
@@ -149,24 +281,23 @@ watch(
   },
 )
 
-const looksLikeExercise = computed(() => !nudgeDismissed.value && detectExerciseIntent(assistant.draftText))
+const looksLikeExercise = computed(() => !props.lockedMode && !nudgeDismissed.value && detectExerciseIntent(assistant.draftText))
 
-const looksLikeRewrite = computed(() => !nudgeDismissed.value && detectRewriteIntent(assistant.draftText))
+const looksLikeRewrite = computed(() => !props.lockedMode && !nudgeDismissed.value && detectRewriteIntent(assistant.draftText))
 
 const placeholderText = computed(() => {
-  if (assistant.mode === 'exercise') {
-    return '输入 @知识点 再描述出题要求，如「帮我生成一些更难的题目，主要面向研究生的」…'
+  if (effectiveMode.value === 'exercise') {
+    return '输入 @知识点 描述出题要求，如「面向研究生出 5 道原理推导题」…'
   }
-  if (assistant.mode === 'rewrite') {
-    const tgt = assistant.rewriteTarget === 'script' ? '口播讲稿' : '课件讲义'
-    return `输入 @知识点 / @第N页 描述${tgt}改写要求，如「讲得更详细并补一个生活类比」「精简压缩 25%」…`
+  if (effectiveMode.value === 'rewrite') {
+    return '输入 @知识点 / @第N页 描述口播讲稿改写要求，如「讲得更通俗并补一个生活案例」…'
   }
   return '输入 @知识点 / @第N页 自由提问，如「给研究生补充前沿案例」「梳理学生常见误区」…'
 })
 
 const submitLabel = computed(() => {
-  if (assistant.mode === 'exercise') return '生成草稿题'
-  if (assistant.mode === 'rewrite') return '生成改写'
+  if (effectiveMode.value === 'exercise') return '生成草稿题'
+  if (effectiveMode.value === 'rewrite') return '生成改写'
   return '发送'
 })
 
@@ -236,6 +367,16 @@ const modelSelectValue = computed({
   },
 })
 
+const activeModelLabel = computed(() => {
+  const val = modelSelectValue.value
+  if (!val) return defaultTextModelLabel.value
+  for (const g of modelGroups.value) {
+    const hit = g.options.find((o) => o.value === val)
+    if (hit) return `${g.providerName} · ${hit.label}`
+  }
+  return defaultTextModelLabel.value
+})
+
 // 若保存的模型所属服务商已删掉或清掉 Key，自动回退默认
 watch(modelGroups, (groups) => {
   if (!assistant.selectedProviderId) return
@@ -243,14 +384,28 @@ watch(modelGroups, (groups) => {
   if (!ok) assistant.setModelOverride('', '')
 })
 
-// 抽屉打开或切换课程/章节/知识图谱更新时刷新可 @ 索引、对话历史与模板库
+// 抽屉打开或切换章节/会话/图谱时刷新可 @ 索引与本 PPT 对话历史
 watch(
-  () => [props.embedded || assistant.open, currentGroupId.value, currentChapterId.value, live.knowledgeVersion, live.exerciseVersion] as const,
-  ([open, gid, cid]) => {
+  () =>
+    [
+      props.embedded || assistant.open,
+      currentGroupId.value,
+      currentChapterId.value,
+      historyScope.value,
+      live.knowledgeVersion,
+      live.exerciseVersion,
+    ] as const,
+  ([open, gid, cid, sc]) => {
     if (!open || !live.online) return
+    if (props.lockedMode) {
+      assistant.setMode(props.lockedMode)
+      if (props.lockedMode === 'rewrite') assistant.setRewriteTarget('script')
+    }
     void assistant.loadCatalog(gid, cid, true)
-    void assistant.loadHistory(historyScope.value)
-    void assistant.loadTemplates()
+    void assistant.loadHistory(sc, true)
+    if (!props.hideHistoryBar) {
+      void assistant.loadSessions(cid, props.lockedMode ?? '')
+    }
   },
   { immediate: true },
 )
@@ -280,7 +435,7 @@ function startResize(event: MouseEvent) {
   dragging.value = true
   const startX = event.clientX
   const startW = drawerEl.value ? Math.round(drawerEl.value.getBoundingClientRect().width) : assistant.width
-  const maxAllowed = Math.min(620, Math.max(320, Math.round(window.innerWidth * 0.42)))
+  const maxAllowed = Math.max(360, window.innerWidth - 220)
   const move = (e: MouseEvent) => {
     assistant.setWidth(Math.min(maxAllowed, startW + (startX - e.clientX)))
   }
@@ -293,10 +448,52 @@ function startResize(event: MouseEvent) {
   document.addEventListener('mouseup', up)
 }
 
+function createNewLocalSession() {
+  localSessionScope.value = makeChapterSessionScope(currentChapterId.value)
+  assistant.historyScope = localSessionScope.value
+  assistant.messages = []
+  historyPanelOpen.value = false
+  assistant.focusToken += 1
+}
+
+function selectLocalSession(scope: string) {
+  localSessionScope.value = scope
+  historyPanelOpen.value = false
+  void assistant.loadHistory(scope, true)
+}
+
+function togglePickedSession(scope: string) {
+  if (pickedSessionScopes.value.includes(scope)) {
+    pickedSessionScopes.value = pickedSessionScopes.value.filter((s) => s !== scope)
+  } else {
+    pickedSessionScopes.value = [...pickedSessionScopes.value, scope]
+  }
+}
+
+async function deletePickedSessions() {
+  if (!pickedSessionScopes.value.length) return
+  try {
+    await ElMessageBox.confirm(`将删除已选的 ${pickedSessionScopes.value.length} 条 AI 历史对话。`, '批量删除历史记录', {
+      confirmButtonText: '删除',
+      cancelButtonText: '取消',
+      type: 'warning',
+    })
+  } catch {
+    return
+  }
+  const deleting = [...pickedSessionScopes.value]
+  await assistant.deleteSessions(deleting, currentChapterId.value, props.lockedMode ?? '')
+  pickedSessionScopes.value = []
+  historyManageMode.value = false
+  if (deleting.includes(localSessionScope.value)) {
+    localSessionScope.value = assistant.sessions[0]?.scope || defaultChapterScope.value
+  }
+}
+
 async function onClearHistory() {
   if (!assistant.messages.length) return
   try {
-    await ElMessageBox.confirm('将清空当前课程的 AI 备课助手记录（不影响已入库的习题与讲义）。', '清空对话记录', {
+    await ElMessageBox.confirm('将清空当前这条对话记录（不影响已入库的习题与讲稿）。', '清空对话记录', {
       confirmButtonText: '清空',
       cancelButtonText: '取消',
       type: 'warning',
@@ -305,19 +502,31 @@ async function onClearHistory() {
     return
   }
   await assistant.clearHistory(historyScope.value)
+  if (!props.hideHistoryBar) {
+    void assistant.loadSessions(currentChapterId.value, props.lockedMode ?? '')
+  }
+  emit('history-updated')
 }
 
-function sendNow() {
+async function sendNow() {
   if (!providers.hasOwnKey) {
     void router.push('/settings')
     return
   }
-  void assistant.send({
+  if (props.lockedMode) {
+    assistant.setMode(props.lockedMode)
+    if (props.lockedMode === 'rewrite') assistant.setRewriteTarget('script')
+  }
+  await assistant.send({
     scope: historyScope.value,
     groupId: currentGroupId.value,
     chapterId: currentChapterId.value,
     activePage: currentPageNo.value,
   })
+  if (!props.hideHistoryBar) {
+    void assistant.loadSessions(currentChapterId.value, props.lockedMode ?? '')
+  }
+  emit('history-updated')
 }
 
 function useStarter(
@@ -466,129 +675,6 @@ async function openSlideForRewrite(item: AssistantScriptDraft) {
 
 /* ------------------------------------------------------------ 提示词模板库操作 */
 
-const filteredTemplates = computed(() => {
-  if (tplFilter.value === 'custom') return assistant.templates.filter((t) => !t.builtin)
-  if (tplFilter.value === 'builtin') return assistant.templates.filter((t) => t.builtin)
-  return assistant.templates
-})
-
-const customTemplateCount = computed(() => assistant.templates.filter((t) => !t.builtin).length)
-
-function openTemplatesDialog(prefillFromDraft = false) {
-  void assistant.loadTemplates(true)
-  tplDialogOpen.value = true
-  if (prefillFromDraft) {
-    openNewTemplateForm(true)
-  } else {
-    tplEditorOpen.value = false
-  }
-}
-
-function openNewTemplateForm(fromCurrentDraft = false) {
-  tplForm.id = ''
-  tplForm.name = ''
-  tplForm.mode = fromCurrentDraft ? assistant.mode : 'ask'
-  tplForm.target = fromCurrentDraft ? assistant.rewriteTarget : 'script'
-  tplForm.stylePreset = fromCurrentDraft ? assistant.exercisePresetOverride : ''
-  tplForm.category =
-    tplForm.mode === 'exercise' ? '出题' : tplForm.mode === 'rewrite' ? '改稿' : '备课'
-  tplForm.prompt = fromCurrentDraft ? assistant.draftText.trim() : ''
-  tplEditorOpen.value = true
-}
-
-function editTemplate(tpl: PromptTemplate) {
-  tplForm.id = tpl.builtin ? '' : tpl.id
-  tplForm.name = tpl.builtin ? `${tpl.name}（副本）` : tpl.name
-  tplForm.category = tpl.category
-  tplForm.mode = tpl.mode
-  tplForm.target = tpl.target || 'script'
-  tplForm.stylePreset = tpl.stylePreset || ''
-  tplForm.prompt = tpl.prompt
-  tplEditorOpen.value = true
-}
-
-async function submitTemplateForm() {
-  if (!tplForm.name.trim() || !tplForm.prompt.trim()) {
-    ElMessage.warning('请填写模板名称与提示词内容')
-    return
-  }
-  tplSaving.value = true
-  try {
-    const ok = await assistant.saveTemplate({
-      id: tplForm.id || undefined,
-      name: tplForm.name.trim(),
-      category: tplForm.category.trim(),
-      mode: tplForm.mode,
-      target: tplForm.mode === 'rewrite' ? tplForm.target : '',
-      stylePreset: tplForm.mode === 'exercise' ? tplForm.stylePreset : '',
-      prompt: tplForm.prompt.trim(),
-    })
-    if (ok) {
-      tplEditorOpen.value = false
-    }
-  } finally {
-    tplSaving.value = false
-  }
-}
-
-function useTemplateItem(tpl: PromptTemplate) {
-  assistant.applyTemplate(tpl)
-  tplDialogOpen.value = false
-  ElMessage.success(`已套用模板「${tpl.name}」`)
-}
-
-function exportTemplatesJson() {
-  const custom = assistant.templates.filter((t) => !t.builtin)
-  const list = custom.length ? custom : assistant.templates
-  const payload = {
-    source: 'Lectio Prompt Templates',
-    exportedAt: new Date().toISOString(),
-    templates: list.map(({ name, category, mode, target, stylePreset, prompt }) => ({
-      name,
-      category,
-      mode,
-      target,
-      stylePreset,
-      prompt,
-    })),
-  }
-  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json;charset=utf-8' })
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = url
-  a.download = 'lectio-prompt-templates.json'
-  a.click()
-  URL.revokeObjectURL(url)
-  ElMessage.success(`已导出 ${list.length} 条模板，可直接发给同事导入`)
-}
-
-function triggerImportTemplates() {
-  importFileInput.value?.click()
-}
-
-async function onImportTemplatesFile(event: Event) {
-  const input = event.target as HTMLInputElement
-  const file = input.files?.[0]
-  input.value = ''
-  if (!file) return
-  try {
-    const raw = await file.text()
-    const parsed = JSON.parse(raw) as unknown
-    const items = Array.isArray(parsed)
-      ? parsed
-      : parsed && typeof parsed === 'object' && Array.isArray((parsed as { templates?: unknown[] }).templates)
-        ? (parsed as { templates: unknown[] }).templates
-        : []
-    if (!items.length) {
-      ElMessage.warning('JSON 文件里没有找到有效的模板列表')
-      return
-    }
-    await assistant.importTemplates(items)
-  } catch {
-    ElMessage.error('模板 JSON 文件解析失败，请确认文件格式正确')
-  }
-}
-
 function formatDraftAnswer(q: AssistantDraftQuestion): string {
   if (q.type === 'judge') {
     const raw = Array.isArray(q.answer) ? String(q.answer[0] ?? '') : String(q.answer ?? '')
@@ -661,6 +747,11 @@ function renderMarkdown(raw: string): string {
         closeLists()
         continue
       }
+      if (/^([-*_])\1{2,}$/.test(trimmed)) {
+        closeLists()
+        out.push('<hr class="md-hr" />')
+        continue
+      }
       const h = /^(#{1,4})\s+(.+)$/.exec(trimmed)
       if (h) {
         closeLists()
@@ -708,79 +799,80 @@ function renderMarkdown(raw: string): string {
     v-if="props.embedded || assistant.open"
     ref="drawerEl"
     class="ai-drawer"
-    :class="{ dragging, overlay: !props.embedded && assistant.isOverlay, embedded: props.embedded }"
-    :style="props.embedded ? undefined : { width: `min(${assistant.width}px, max(320px, 42vw))` }"
-    aria-label="AI 备课共创助手"
+    :class="{ dragging, overlay: !props.embedded && assistant.isOverlay, embedded: props.embedded, 'full-page': props.fullPage }"
+    :style="props.embedded ? undefined : { width: `${assistant.width}px` }"
+    :aria-label="drawerTitle"
   >
     <div v-if="!props.embedded" class="ai-resizer" title="左右拖动调整面板宽度" @mousedown="startResize" />
 
-    <!-- 顶栏 -->
+    <!-- 顶栏（极简：标题 + 历史目录 + 新建 + 清空/关闭） -->
     <header
       class="ai-head"
       :class="{ 'is-draggable': props.draggablePanel }"
-      :title="props.draggablePanel ? '按住顶栏可拖拽换位 · 双击放大专注' : undefined"
-      @mousedown="onHeadMouseDown"
-      @dblclick="onHeadDblClick"
+      :title="props.draggablePanel ? '按住可拖拽至左侧或右侧停靠' : undefined"
+      @mousedown="props.draggablePanel && emit('drag-start', $event)"
     >
       <div class="ai-head-left">
         <span v-if="props.draggablePanel" class="ai-drag-grip" aria-hidden="true">
-          <AppIcon name="grip" :size="13" />
+          <AppIcon name="grip" :size="14" />
         </span>
         <span class="ai-badge" aria-hidden="true">
           <AppIcon name="sparkles" :size="14" />
         </span>
         <div class="ai-titles">
-          <h2>AI 备课助手</h2>
-          <span class="ai-scope" :title="scopeName">{{ scopeName }}</span>
+          <h2 v-if="!props.fullPage">{{ drawerTitle }}</h2>
+          <span class="ai-scope" :class="{ 'is-primary': props.fullPage }" :title="scopeName">{{ scopeName }}</span>
         </div>
       </div>
       <div class="ai-head-ops">
         <button
-          v-if="!props.embedded"
-          type="button"
-          class="dock-chip-btn"
-          :class="{ pinned: !assistant.isOverlay }"
-          :title="assistant.isOverlay ? '当前：浮层覆盖（不挤压 PPT），点击固定为并排停靠' : '当前：并排停靠，点击切回浮层覆盖'"
-          :aria-label="assistant.isOverlay ? '固定为并排停靠' : '切回浮层覆盖'"
-          @click="assistant.toggleDockMode()"
-        >
-          <AppIcon :name="assistant.isOverlay ? 'pin-off' : 'pin'" :size="13" />
-          <span>{{ assistant.isOverlay ? '浮层' : '停靠' }}</span>
-        </button>
-        <button
+          v-if="!props.hideHistoryBar"
           type="button"
           class="tpl-chip-btn"
-          title="打开个人提示词模板库（支持导入导出共享）"
-          @click="openTemplatesDialog(false)"
+          :class="{ on: historyPanelOpen }"
+          title="查看当前课件的 AI 历史对话目录"
+          @click="historyPanelOpen = !historyPanelOpen"
         >
-          <AppIcon name="book-marked" :size="13" />
-          <span>模板库</span>
+          <AppIcon name="history" :size="13" />
+          <span>历史</span>
         </button>
         <button
           v-if="assistant.messages.length"
           type="button"
+          class="tpl-chip-btn"
+          :class="{ on: msgSelectMode }"
+          title="进入选择模式，左键点击对话选中后批量删除（支持 Shift 连选）"
+          @click="toggleMsgSelectMode"
+        >
+          <AppIcon name="list-checks" :size="13" />
+          <span>{{ msgSelectMode ? '取消' : '选择' }}</span>
+        </button>
+        <button
+          v-if="!props.hideHistoryBar"
+          type="button"
           class="icon-btn"
-          title="清空本课程对话记录"
-          aria-label="清空对话记录"
+          title="新建对话"
+          aria-label="新建对话"
+          @click="createNewLocalSession"
+        >
+          <AppIcon name="plus" :size="14" />
+        </button>
+        <button
+          v-if="assistant.messages.length && !msgSelectMode"
+          type="button"
+          class="icon-btn"
+          title="清空当前对话"
+          aria-label="清空当前对话"
           @click="onClearHistory"
         >
           <AppIcon name="trash" :size="14" />
         </button>
         <button
-          v-if="props.draggablePanel"
+          v-if="!props.fullPage"
           type="button"
           class="icon-btn"
-          :title="props.maximized ? '还原工作区（Esc）' : '放大此工作区（双击顶栏）'"
-          :aria-label="props.maximized ? '还原工作区' : '放大 AI 助手'"
-          @click="emit('toggle-maximize')"
-        >
-          <AppIcon :name="props.maximized ? 'minimize' : 'maximize'" :size="13" />
-        </button>
-        <button
-          type="button"
-          class="icon-btn"
-          title="收起 AI 助手（Ctrl+J）"
-          aria-label="收起 AI 助手"
+          title="收起"
+          aria-label="收起"
           @click="closeDrawer"
         >
           <AppIcon name="x" :size="15" />
@@ -788,32 +880,47 @@ function renderMarkdown(raw: string): string {
       </div>
     </header>
 
-    <!-- 三模式切换条 -->
-    <div class="ai-mode-bar" role="tablist" aria-label="助手模式">
-      <div class="ai-mode-seg">
+    <!-- 抽屉内轻量历史目录（按当前 PPT 隔离，支持多选删除） -->
+    <div v-if="!props.hideHistoryBar && historyPanelOpen" class="ai-hist-panel">
+      <div class="ai-hist-head">
+        <span class="ai-hist-title">本课件历史目录（{{ assistant.sessions.length }}）</span>
+        <div class="ai-hist-ops">
+          <button
+            v-if="assistant.sessions.length"
+            type="button"
+            class="ai-hist-link"
+            @click="historyManageMode = !historyManageMode; pickedSessionScopes = []"
+          >
+            {{ historyManageMode ? '取消' : '多选删除' }}
+          </button>
+          <button
+            v-if="historyManageMode && pickedSessionScopes.length"
+            type="button"
+            class="ai-hist-link danger"
+            @click="deletePickedSessions"
+          >
+            删除 ({{ pickedSessionScopes.length }})
+          </button>
+        </div>
+      </div>
+      <div v-if="!assistant.sessions.length" class="ai-hist-empty muted">暂无历史对话</div>
+      <div v-else class="ai-hist-list">
         <button
+          v-for="s in assistant.sessions"
+          :key="s.scope"
           type="button"
-          class="seg-btn"
-          :class="{ on: assistant.mode === 'ask' }"
-          @click="assistant.setMode('ask')"
+          class="ai-hist-item"
+          :class="{ on: s.scope === historyScope }"
+          @click="historyManageMode ? togglePickedSession(s.scope) : selectLocalSession(s.scope)"
         >
-          自由提问
-        </button>
-        <button
-          type="button"
-          class="seg-btn"
-          :class="{ on: assistant.mode === 'rewrite' }"
-          @click="assistant.setMode('rewrite')"
-        >
-          改写讲稿
-        </button>
-        <button
-          type="button"
-          class="seg-btn"
-          :class="{ on: assistant.mode === 'exercise' }"
-          @click="assistant.setMode('exercise')"
-        >
-          出题草稿
+          <input
+            v-if="historyManageMode"
+            type="checkbox"
+            :checked="pickedSessionScopes.includes(s.scope)"
+            @click.stop="togglePickedSession(s.scope)"
+          />
+          <span class="ai-hist-name" :title="s.title">{{ s.title }}</span>
+          <span class="ai-hist-cnt num">{{ s.messageCount }}条</span>
         </button>
       </div>
     </div>
@@ -832,7 +939,7 @@ function renderMarkdown(raw: string): string {
         class="ai-empty"
         :class="{ 'ai-empty--editor': props.context === 'editor' }"
       >
-        <template v-if="props.context === 'editor'">
+        <template v-if="effectiveMode === 'rewrite'">
           <div class="ai-empty-hero ai-empty-hero--editor">
             <span v-if="currentPageNo" class="editor-page-pill">
               <AppIcon name="sparkles" :size="12" />
@@ -840,23 +947,10 @@ function renderMarkdown(raw: string): string {
                 第 {{ currentPageNo }} 页<template v-if="currentPageTopic"> · {{ currentPageTopic }}</template>
               </span>
             </span>
-            <h3>用 <code>@</code> 引用本页或知识点协同改稿</h3>
-            <p class="muted">改写结果可对比原文后一键写回讲义或口播讲稿</p>
+            <h3>用 <code>@</code> 引用本页或知识点改写讲稿</h3>
+            <p class="muted">对比原文后可一键写回口播讲稿</p>
           </div>
           <div class="ai-starters">
-            <button
-              type="button"
-              class="starter-card"
-              @click="
-                useStarter('rewrite', '把本页课件讲义扩充得更透彻，补充一个贴切案例并优化承上启下的过渡。', {
-                  target: 'notes',
-                  preferCurrentPage: true,
-                })
-              "
-            >
-              <span class="st-tag">改写本页讲义 · 补充实例与过渡</span>
-              <span class="st-txt">@本页 扩充讲义要点、补课堂案例，对比后一键写回</span>
-            </button>
             <button
               type="button"
               class="starter-card"
@@ -874,70 +968,87 @@ function renderMarkdown(raw: string): string {
               type="button"
               class="starter-card"
               @click="
-                useStarter('ask', '帮我剖析本页内容学生最容易混淆的地方，并补充 1~2 个适合课堂互动的提问或案例。', {
-                  preferCurrentPage: true,
+                useStarter('rewrite', '把这几页口播讲稿讲得更透彻一些，补充一个直观的生活或工程例子，保持自然口语。', {
+                  target: 'script',
+                  preferCurrentPage: Boolean(currentPageNo),
                 })
               "
             >
-              <span class="st-tag">教学深化 · 剖析学生易混淆点</span>
-              <span class="st-txt">@本页 梳理教学重难点、易错点与课堂互动设计</span>
+              <span class="st-tag">扩写讲稿 · 补充直观案例</span>
+              <span class="st-txt">@知识点 逐页扩写口播讲稿，对比后一键写回</span>
+            </button>
+            <button
+              type="button"
+              class="starter-card"
+              @click="
+                useStarter('rewrite', '精简压缩口播讲稿约 25%，删去重复解释和空话，保留核心逻辑。', {
+                  target: 'script',
+                  preferCurrentPage: Boolean(currentPageNo),
+                })
+              "
+            >
+              <span class="st-tag">精简讲稿 · 压缩篇幅</span>
+              <span class="st-txt">提炼主干表达，控制微课时长</span>
             </button>
           </div>
         </template>
-        <template v-else>
+        <template v-else-if="effectiveMode === 'exercise'">
           <div class="ai-empty-hero">
-            <AppIcon name="sparkles" :size="20" class="hero-ico" />
-            <h3>用 <code>@</code> 精准引用知识点，自由共创备课</h3>
-            <p class="muted">
-              可同时引用多个知识点、课件页、章节或已有习题，自由追问、直接改写讲稿/讲义并写回，或按自定义难度生成可一键入库的草稿题。
-            </p>
+            <AppIcon name="sparkles" :size="18" class="hero-ico" />
+            <h3>用 <code>@</code> 引用知识点按需自由出题</h3>
+            <p class="muted">描述难度、题型与场景要求，生成草稿题后可一键加入题库。</p>
           </div>
           <div class="ai-starters">
             <button
               type="button"
               class="starter-card"
               @click="
-                useStarter('rewrite', '把这几页口播讲稿讲得更详细透彻一些，补充一个直观例子，保持自然口语。', {
-                  target: 'script',
-                })
-              "
-            >
-              <span class="st-tag">改写讲稿 · 预览并写回</span>
-              <span class="st-txt">@知识点 逐页改写口播讲稿，对比确认后一键应用到磁盘</span>
-            </button>
-            <button
-              type="button"
-              class="starter-card"
-              @click="
                 useStarter(
                   'exercise',
-                  '帮我生成一些跟这个知识点相关的更难的题目，主要是面向研究生的，侧重原理推导与综合分析。',
+                  '帮我生成 5 道面向研究生的更难题目，侧重原理推导与综合分析。',
                   { preset: 'graduate' },
                 )
               "
             >
-              <span class="st-tag">出题草稿 · 研究生拔高</span>
-              <span class="st-txt">@知识点 生成面向研究生的更难题目（可一键加入题库）</span>
+              <span class="st-tag">研究生拔高出题</span>
+              <span class="st-txt">@知识点 侧重原理推导、边界条件与综合分析</span>
             </button>
             <button
               type="button"
               class="starter-card"
               @click="
-                useStarter('exercise', '帮我围绕这个知识点出 5 道更接地气、偏实际应用和工程场景的题目，少考死记硬背。', {
+                useStarter('exercise', '围绕所选知识点出 5 道更接地气、偏工程实践场景的题目，少考死记硬背。', {
                   preset: 'practical',
                 })
               "
             >
-              <span class="st-tag">出题草稿 · 接地气实用</span>
-              <span class="st-txt">@知识点 结合工程/生活实际场景命制实用型习题</span>
+              <span class="st-tag">接地气 · 实战场景出题</span>
+              <span class="st-txt">@知识点 结合真实业务或代码情境命题</span>
             </button>
+          </div>
+        </template>
+        <template v-else>
+          <div class="ai-empty-hero">
+            <AppIcon name="sparkles" :size="20" class="hero-ico" />
+            <h3>围绕当前课件自由提问</h3>
+            <p class="muted">输入 <code>@</code> 引用本章知识点、课件页或已有习题，支持教学深化、案例拓展与备课探讨</p>
+          </div>
+          <div class="ai-starters">
             <button
               type="button"
               class="starter-card"
               @click="useStarter('ask', '帮我剖析这个知识点学生最容易混淆的地方，并补充 2 个适合课堂互动的真实案例。')"
             >
-              <span class="st-tag">自由提问 · 教学深化</span>
-              <span class="st-txt">@知识点 剖析教学重难点与易错点，补充课堂案例</span>
+              <span class="st-tag">剖析易混点 · 课堂互动案例</span>
+              <span class="st-txt">@知识点 梳理教学重难点与高频误区</span>
+            </button>
+            <button
+              type="button"
+              class="starter-card"
+              @click="useStarter('ask', '结合这个知识点，帮我补充面向研究生的学术前沿延伸与思考题思路。')"
+            >
+              <span class="st-tag">前沿延伸 · 教学拔高</span>
+              <span class="st-txt">@知识点 拓展学科背景、工程演进与研讨切入点</span>
             </button>
           </div>
         </template>
@@ -945,7 +1056,15 @@ function renderMarkdown(raw: string): string {
 
       <template v-for="msg in assistant.messages" :key="msg.id">
         <!-- 用户消息 -->
-        <div v-if="msg.role === 'user'" class="msg msg--user">
+        <div
+          v-if="msg.role === 'user'"
+          class="msg msg--user"
+          :class="{ selectable: msgSelectMode, picked: msgSelectMode && pickedMsgIds.includes(msg.id) }"
+          @click.capture="onMsgSelectClick(msg.id, $event)"
+        >
+          <span v-if="msgSelectMode" class="msg-sel-check" :class="{ on: pickedMsgIds.includes(msg.id) }">
+            <AppIcon v-if="pickedMsgIds.includes(msg.id)" name="check" :size="11" :stroke="2.6" />
+          </span>
           <div v-if="msg.mentions?.length" class="msg-mentions">
             <span
               v-for="m in expandedMsgMentions[msg.id] || msg.mentions.length <= 3 ? msg.mentions : msg.mentions.slice(0, 2)"
@@ -971,7 +1090,15 @@ function renderMarkdown(raw: string): string {
         </div>
 
         <!-- 助手消息 -->
-        <div v-else class="msg msg--ai">
+        <div
+          v-else
+          class="msg msg--ai"
+          :class="{ selectable: msgSelectMode, picked: msgSelectMode && pickedMsgIds.includes(msg.id) }"
+          @click.capture="onMsgSelectClick(msg.id, $event)"
+        >
+          <span v-if="msgSelectMode" class="msg-sel-check" :class="{ on: pickedMsgIds.includes(msg.id) }">
+            <AppIcon v-if="pickedMsgIds.includes(msg.id)" name="check" :size="11" :stroke="2.6" />
+          </span>
           <button
             v-if="msg.sources?.length"
             type="button"
@@ -1178,7 +1305,6 @@ function renderMarkdown(raw: string): string {
               </div>
             </div>
 
-            <div v-if="msg.costCny > 0" class="msg-foot muted num">本次约 ¥{{ msg.costCny.toFixed(4) }}</div>
           </div>
         </div>
       </template>
@@ -1217,6 +1343,28 @@ function renderMarkdown(raw: string): string {
       </div>
     </div>
 
+    <!-- 选择删除底栏 -->
+    <div v-if="msgSelectMode" class="msg-select-bar">
+      <div class="msb-left">
+        <span class="msb-cnt num">已选 <b>{{ pickedMsgIds.length }}</b> / {{ assistant.messages.length }} 条</span>
+        <button type="button" class="ai-hist-link" @click="togglePickAllMsgs">
+          {{ pickedMsgIds.length === assistant.messages.length ? '取消全选' : '全选' }}
+        </button>
+      </div>
+      <div class="msb-ops">
+        <el-button size="small" @click="toggleMsgSelectMode">取消</el-button>
+        <el-button
+          size="small"
+          type="danger"
+          :disabled="!pickedMsgIds.length"
+          :loading="deletingMsgs"
+          @click="deletePickedMessages"
+        >
+          删除 ({{ pickedMsgIds.length }})
+        </el-button>
+      </div>
+    </div>
+
     <!-- 底部输入区 -->
     <footer class="ai-foot">
       <!-- 自由提问下检测到出题/改稿意图时，一键切到可落盘模式 -->
@@ -1239,32 +1387,28 @@ function renderMarkdown(raw: string): string {
         </div>
       </div>
 
-      <!-- 改写模式下的目标切换条 -->
-      <div v-if="assistant.mode === 'rewrite'" class="ex-preset-strip">
-        <span class="strip-lbl">改写目标：</span>
-        <button
-          type="button"
-          class="strip-pill"
-          :class="{ on: assistant.rewriteTarget === 'script' }"
-          @click="assistant.setRewriteTarget('script')"
-        >
-          口播讲稿
-        </button>
-        <button
-          type="button"
-          class="strip-pill"
-          :class="{ on: assistant.rewriteTarget === 'notes' }"
-          @click="assistant.setRewriteTarget('notes')"
-        >
-          课件讲义
-        </button>
-        <span v-if="!assistant.draftMentions.length && currentPageNo > 0" class="strip-hint muted">
-          未 @ 时改写当前第 {{ currentPageNo }} 页
-        </span>
+      <!-- 非锁定模式下：模式切换条放在底部输入区上方 -->
+      <div v-if="!props.lockedMode" class="ai-mode-bar ai-mode-bar--foot" role="tablist" aria-label="助手模式">
+        <div class="ai-mode-seg">
+          <button type="button" class="seg-btn" :class="{ on: assistant.mode === 'ask' }" @click="assistant.setMode('ask')">
+            自由提问
+          </button>
+          <button type="button" class="seg-btn" :class="{ on: assistant.mode === 'rewrite' }" @click="assistant.setMode('rewrite')">
+            改写讲稿
+          </button>
+          <button type="button" class="seg-btn" :class="{ on: assistant.mode === 'exercise' }" @click="assistant.setMode('exercise')">
+            出题草稿
+          </button>
+        </div>
+      </div>
+
+      <!-- 改写讲稿提示 -->
+      <div v-if="effectiveMode === 'rewrite' && !assistant.draftMentions.length && currentPageNo > 0" class="ex-preset-strip">
+        <span class="strip-hint muted">未 @ 时默认改写当前第 {{ currentPageNo }} 页口播讲稿</span>
       </div>
 
       <!-- 出题草稿模式下的快捷风格条 -->
-      <div v-if="assistant.mode === 'exercise'" class="ex-preset-strip">
+      <div v-if="effectiveMode === 'exercise'" class="ex-preset-strip">
         <span class="strip-lbl">风格：</span>
         <button
           type="button"
@@ -1288,31 +1432,6 @@ function renderMarkdown(raw: string): string {
         </button>
       </div>
 
-      <!-- 快捷模型切换 + 存为提示词模板 -->
-      <div class="ai-tool-row">
-        <label class="model-pick" title="临时切换本次对话/改稿/出题使用的服务商与模型">
-          <AppIcon name="cpu" :size="12" />
-          <select v-model="modelSelectValue" class="model-select" aria-label="切换模型">
-            <option value="">{{ defaultTextModelLabel }}</option>
-            <optgroup v-for="g in modelGroups" :key="g.providerId" :label="g.providerName">
-              <option v-for="opt in g.options" :key="opt.value" :value="opt.value">
-                {{ g.providerName }} · {{ opt.label }}
-              </option>
-            </optgroup>
-          </select>
-        </label>
-        <button
-          v-if="assistant.draftText.trim()"
-          type="button"
-          class="tool-mini-btn"
-          title="将当前指令保存为个人常用模板"
-          @click="openTemplatesDialog(true)"
-        >
-          <AppIcon name="plus" :size="12" />
-          存为模板
-        </button>
-      </div>
-
       <MentionComposer
         v-model="assistant.draftText"
         :mentions="assistant.draftMentions"
@@ -1328,132 +1447,24 @@ function renderMarkdown(raw: string): string {
         @clear-mentions="assistant.clearMentions()"
         @submit="sendNow"
         @stop="assistant.stopStreaming()"
-      />
+      >
+        <template #foot-left>
+          <label class="model-pick" title="临时切换本次使用的服务商与模型">
+            <AppIcon name="cpu" :size="13" />
+            <span class="model-label">{{ activeModelLabel }}</span>
+            <AppIcon name="chevron-down" :size="12" class="model-caret" />
+            <select v-model="modelSelectValue" class="model-select-native" aria-label="切换模型">
+              <option value="">{{ defaultTextModelLabel }}</option>
+              <optgroup v-for="g in modelGroups" :key="g.providerId" :label="g.providerName">
+                <option v-for="opt in g.options" :key="opt.value" :value="opt.value">
+                  {{ g.providerName }} · {{ opt.label }}
+                </option>
+              </optgroup>
+            </select>
+          </label>
+        </template>
+      </MentionComposer>
     </footer>
-
-    <!-- 个人提示词模板库弹窗 -->
-    <el-dialog
-      v-model="tplDialogOpen"
-      title="个人提示词模板库"
-      width="580px"
-      append-to-body
-      destroy-on-close
-    >
-      <div class="tpl-dlg">
-        <div class="tpl-top">
-          <div class="tpl-tabs">
-            <button type="button" class="strip-pill" :class="{ on: tplFilter === 'all' }" @click="tplFilter = 'all'">
-              全部 ({{ assistant.templates.length }})
-            </button>
-            <button
-              type="button"
-              class="strip-pill"
-              :class="{ on: tplFilter === 'custom' }"
-              @click="tplFilter = 'custom'"
-            >
-              我的模板 ({{ customTemplateCount }})
-            </button>
-            <button
-              type="button"
-              class="strip-pill"
-              :class="{ on: tplFilter === 'builtin' }"
-              @click="tplFilter = 'builtin'"
-            >
-              系统内置
-            </button>
-          </div>
-          <div class="tpl-top-ops">
-            <el-button size="small" @click="exportTemplatesJson">
-              <AppIcon name="download" :size="13" /> 导出 JSON
-            </el-button>
-            <el-button size="small" @click="triggerImportTemplates">
-              <AppIcon name="upload" :size="13" /> 导入
-            </el-button>
-            <el-button size="small" type="primary" @click="openNewTemplateForm(false)">
-              <AppIcon name="plus" :size="13" /> 新建模板
-            </el-button>
-            <input
-              ref="importFileInput"
-              type="file"
-              accept=".json,application/json"
-              class="sr-only"
-              @change="onImportTemplatesFile"
-            />
-          </div>
-        </div>
-
-        <!-- 新建 / 编辑模板表单 -->
-        <div v-if="tplEditorOpen" class="tpl-form">
-          <div class="tpl-form-row">
-            <el-input v-model="tplForm.name" size="small" placeholder="模板名称（如：期末高频易错题）" maxlength="40" />
-            <el-select v-model="tplForm.mode" size="small" style="width: 118px">
-              <el-option value="ask" label="自由提问" />
-              <el-option value="rewrite" label="改写讲稿" />
-              <el-option value="exercise" label="出题草稿" />
-            </el-select>
-            <el-select v-if="tplForm.mode === 'rewrite'" v-model="tplForm.target" size="small" style="width: 112px">
-              <el-option value="script" label="口播讲稿" />
-              <el-option value="notes" label="课件讲义" />
-            </el-select>
-            <el-select
-              v-else-if="tplForm.mode === 'exercise'"
-              v-model="tplForm.stylePreset"
-              size="small"
-              style="width: 118px"
-            >
-              <el-option value="" label="跟随默认风格" />
-              <el-option
-                v-for="opt in EXERCISE_STYLE_OPTIONS"
-                :key="opt.value"
-                :value="opt.value"
-                :label="opt.shortLabel"
-              />
-            </el-select>
-          </div>
-          <el-input
-            v-model="tplForm.prompt"
-            type="textarea"
-            :rows="3"
-            maxlength="2000"
-            show-word-limit
-            placeholder="输入可复用的指令正文（套用时会自动切到对应模式并填入输入框）"
-          />
-          <div class="tpl-form-actions">
-            <el-button size="small" @click="tplEditorOpen = false">取消</el-button>
-            <el-button size="small" type="primary" :loading="tplSaving" @click="submitTemplateForm">保存模板</el-button>
-          </div>
-        </div>
-
-        <!-- 模板列表 -->
-        <div class="tpl-list">
-          <div v-if="!filteredTemplates.length" class="tpl-empty muted">
-            暂无自定义模板，点击右上角「新建模板」或在输入框点击「存为模板」沉淀你的常用备课指令。
-          </div>
-          <article v-for="tpl in filteredTemplates" :key="tpl.id" class="tpl-card">
-            <div class="tpl-card-head">
-              <div class="tpl-card-title">
-                <strong>{{ tpl.name }}</strong>
-                <span class="chip chip--outline">{{ MODE_LABEL[tpl.mode] }}</span>
-                <span v-if="tpl.mode === 'rewrite' && tpl.target" class="tpl-sub-tag">
-                  {{ tpl.target === 'script' ? '口播讲稿' : '课件讲义' }}
-                </span>
-                <span v-if="tpl.builtin" class="tpl-sub-tag">内置</span>
-              </div>
-              <div class="tpl-card-ops">
-                <el-button size="small" type="primary" plain @click="useTemplateItem(tpl)">套用</el-button>
-                <el-button size="small" link @click="editTemplate(tpl)">
-                  {{ tpl.builtin ? '复制编辑' : '编辑' }}
-                </el-button>
-                <el-button v-if="!tpl.builtin" size="small" link type="danger" @click="assistant.deleteTemplate(tpl.id)">
-                  删除
-                </el-button>
-              </div>
-            </div>
-            <p class="tpl-prompt">{{ tpl.prompt }}</p>
-          </article>
-        </div>
-      </div>
-    </el-dialog>
   </aside>
 </template>
 
@@ -1465,8 +1476,7 @@ function renderMarkdown(raw: string): string {
   flex-direction: column;
   min-height: 0;
   border-left: 1px solid var(--border);
-  background: var(--bg-surface);
-  box-shadow: var(--edge-left);
+  background: var(--bg-app);
   z-index: 20;
 }
 
@@ -1479,6 +1489,121 @@ function renderMarkdown(raw: string): string {
   z-index: 1;
 }
 
+.ai-drawer.full-page .ai-body {
+  width: 100%;
+  padding: 28px max(24px, calc((100% - 820px) / 2)) 16px;
+  mask-image: linear-gradient(to bottom, transparent 0, transparent 14px, #000 52px, #000 100%);
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, transparent 14px, #000 52px, #000 100%);
+}
+
+.ai-drawer.full-page .ai-foot {
+  max-width: 868px;
+  width: 100%;
+  margin-inline: auto;
+  padding-inline: 24px;
+  border-top: 0;
+  padding-top: 4px;
+}
+
+.ai-hist-panel {
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-elevated);
+  padding: 8px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 220px;
+}
+
+.ai-hist-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ai-hist-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-2);
+}
+
+.ai-hist-ops {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ai-hist-link {
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font-size: 12px;
+  cursor: pointer;
+  padding: 0;
+}
+
+.ai-hist-link.danger {
+  color: var(--danger);
+}
+
+.ai-hist-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  overflow-y: auto;
+}
+
+.ai-hist-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.ai-hist-item:hover {
+  background: var(--bg-hover);
+  color: var(--text-1);
+}
+
+.ai-hist-item.on {
+  background: var(--accent-weak);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.ai-hist-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ai-hist-cnt {
+  flex: 0 0 auto;
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.ai-hist-empty {
+  font-size: 12px;
+  padding: 4px 0;
+}
+
+.ai-mode-bar--foot {
+  border-bottom: 0;
+  padding: 0 0 6px;
+}
+
 .ai-drawer.overlay {
   position: absolute;
   top: 0;
@@ -1489,16 +1614,7 @@ function renderMarkdown(raw: string): string {
   box-shadow: -12px 0 36px rgba(15, 29, 24, 0.14), -2px 0 8px rgba(15, 29, 24, 0.06);
 }
 
-:global(.dark) .ai-drawer.embedded {
-  width: 100%;
-  height: 100%;
-  flex: 1 1 auto;
-  border-left: 0;
-  box-shadow: none;
-  z-index: 1;
-}
-
-.ai-drawer.overlay {
+:global(.dark) .ai-drawer.overlay {
   box-shadow: -14px 0 42px rgba(0, 0, 0, 0.52), -2px 0 10px rgba(0, 0, 0, 0.3);
 }
 
@@ -1526,9 +1642,10 @@ function renderMarkdown(raw: string): string {
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  padding: 9px 10px;
+  min-height: 46px;
+  padding: 8px 14px;
   border-bottom: 1px solid var(--border);
-  background: var(--bg-surface);
+  background: var(--bg-app);
 }
 
 .ai-head.is-draggable {
@@ -1541,17 +1658,23 @@ function renderMarkdown(raw: string): string {
 }
 
 .ai-drag-grip {
+  flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
-  color: var(--text-3);
-  opacity: 0.6;
-  margin-right: -3px;
-  transition: opacity var(--dur-fast), color var(--dur-fast);
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--bg-subtle);
+  color: var(--text-2);
+  transition: background-color var(--dur-fast), border-color var(--dur-fast), color var(--dur-fast);
 }
 
 .ai-head.is-draggable:hover .ai-drag-grip {
-  opacity: 1;
-  color: var(--text-2);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+  background: var(--accent-soft);
+  color: var(--accent);
 }
 
 .ai-head-left {
@@ -1595,6 +1718,13 @@ function renderMarkdown(raw: string): string {
   max-width: 150px;
 }
 
+.ai-scope.is-primary {
+  font-size: var(--fs-md);
+  font-weight: 600;
+  color: var(--text-1);
+  max-width: 360px;
+}
+
 .ai-head-ops {
   display: flex;
   align-items: center;
@@ -1605,14 +1735,15 @@ function renderMarkdown(raw: string): string {
 .ai-mode-seg {
   display: inline-flex;
   padding: 2px;
-  border-radius: var(--r-pill);
-  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  border-radius: var(--r-btn);
+  background: var(--bg-elevated);
 }
 
 .seg-btn {
   padding: 3px 9px;
   border: 0;
-  border-radius: var(--r-pill);
+  border-radius: var(--r-chip);
   background: transparent;
   color: var(--text-2);
   font-size: 11.5px;
@@ -1624,7 +1755,7 @@ function renderMarkdown(raw: string): string {
   background: var(--bg-surface);
   color: var(--text-1);
   font-weight: 600;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+  box-shadow: 0 1px 2px rgba(24, 26, 24, 0.06);
 }
 
 .icon-btn {
@@ -1660,10 +1791,10 @@ function renderMarkdown(raw: string): string {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 12px;
+  padding: 18px 14px 14px;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 14px;
   background: var(--bg-app);
 }
 
@@ -1716,7 +1847,8 @@ function renderMarkdown(raw: string): string {
 
 .ai-empty-hero h3 {
   margin: 0 0 6px;
-  font-size: var(--fs-md);
+  font-family: var(--font-serif);
+  font-size: 20px;
   font-weight: 600;
 }
 
@@ -1743,17 +1875,18 @@ function renderMarkdown(raw: string): string {
   display: flex;
   flex-direction: column;
   gap: 3px;
-  padding: 9px 11px;
+  padding: 10px 12px;
   border: 1px solid var(--border);
-  border-radius: var(--r-card);
-  background: var(--bg-surface);
+  border-radius: var(--r-btn);
+  background: transparent;
   text-align: left;
   cursor: pointer;
-  transition: border-color var(--dur-fast), transform var(--dur-fast);
+  transition: border-color var(--dur-fast), background-color var(--dur-fast);
 }
 
 .starter-card:hover {
-  border-color: var(--accent);
+  border-color: var(--border-strong);
+  background: var(--bg-elevated);
 }
 
 .st-tag {
@@ -1791,8 +1924,8 @@ function renderMarkdown(raw: string): string {
 
 .msg-at {
   padding: 1px 7px;
-  border-radius: var(--r-pill);
-  background: var(--accent-soft);
+  border-radius: var(--r-chip);
+  background: var(--accent-weak);
   color: var(--accent);
   font-size: 11px;
   font-weight: 500;
@@ -1808,33 +1941,38 @@ function renderMarkdown(raw: string): string {
 }
 
 .msg-bubble {
-  border-radius: var(--r-card);
-  padding: 9px 12px;
-  font-size: var(--fs-sm);
-  line-height: 1.6;
+  border-radius: var(--r-btn);
+  padding: 10px 13px;
+  font-size: var(--fs-md);
+  line-height: 1.68;
   word-break: break-word;
 }
 
 .msg-bubble--user {
-  max-width: 90%;
-  background: var(--accent);
-  color: #fff;
+  max-width: 88%;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  color: var(--text-1);
   white-space: pre-wrap;
 }
 
 .mode-pill {
   display: inline-block;
-  margin-right: 5px;
-  padding: 0 5px;
-  border-radius: 4px;
-  background: rgba(255, 255, 255, 0.22);
+  margin-right: 6px;
+  padding: 0 6px;
+  border-radius: var(--r-xs);
+  background: var(--accent-weak);
+  color: var(--accent);
   font-size: 11px;
   font-weight: 600;
 }
 
 .msg-bubble--ai {
-  background: var(--bg-surface);
-  border: 1px solid var(--border);
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
+  padding: 6px 2px 16px;
   color: var(--text-1);
 }
 
@@ -1869,6 +2007,12 @@ function renderMarkdown(raw: string): string {
   background: var(--bg-subtle);
   overflow-x: auto;
   font-size: 12px;
+}
+
+.md-body :deep(.md-hr) {
+  margin: 12px 0;
+  border: 0;
+  border-top: 1px solid var(--border);
 }
 
 .draft-wrap {
@@ -2065,11 +2209,71 @@ function renderMarkdown(raw: string): string {
   }
 }
 
+.msg.selectable {
+  position: relative;
+  padding-left: 26px;
+  cursor: pointer;
+  user-select: none;
+  border-radius: 10px;
+  transition: background-color var(--dur-fast);
+}
+
+.msg.selectable:hover {
+  background: color-mix(in srgb, var(--accent) 5%, transparent);
+}
+
+.msg.selectable.picked {
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+
+.msg-sel-check {
+  position: absolute;
+  left: 4px;
+  top: 8px;
+  width: 16px;
+  height: 16px;
+  border: 1.5px solid var(--border-strong);
+  border-radius: 4px;
+  background: var(--bg-surface);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #fff;
+}
+
+.msg-sel-check.on {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+
+.msg-select-bar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 14px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-elevated);
+}
+
+.msb-left,
+.msb-ops {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.msb-cnt {
+  font-size: 12px;
+  color: var(--text-2);
+}
+
 .ai-foot {
   flex: 0 0 auto;
-  padding: 8px 10px 10px;
+  padding: 10px 14px 12px;
   border-top: 1px solid var(--border);
-  background: var(--bg-surface);
+  background: var(--bg-app);
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -2138,8 +2342,8 @@ function renderMarkdown(raw: string): string {
 .strip-pill {
   padding: 2px 8px;
   border: 1px solid var(--border);
-  border-radius: var(--r-pill);
-  background: var(--bg-subtle);
+  border-radius: var(--r-chip);
+  background: var(--bg-surface);
   color: var(--text-2);
   font-size: 11px;
   cursor: pointer;
@@ -2180,12 +2384,14 @@ function renderMarkdown(raw: string): string {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 3px 7px;
-  border: 1px solid var(--border);
-  border-radius: var(--r-pill);
-  background: var(--bg-subtle);
-  color: var(--text-2);
+  height: 26px;
+  padding: 0 9px;
+  border: 1px solid var(--btn-border);
+  border-radius: var(--r-btn);
+  background: var(--btn-bg);
+  color: var(--text-1);
   font-size: 11.5px;
+  font-weight: 500;
   white-space: nowrap;
   cursor: pointer;
   transition: border-color var(--dur-fast), color var(--dur-fast), background-color var(--dur-fast);
@@ -2193,8 +2399,9 @@ function renderMarkdown(raw: string): string {
 
 .dock-chip-btn:hover,
 .tpl-chip-btn:hover {
-  border-color: var(--accent);
-  color: var(--accent);
+  border-color: var(--btn-hover-border);
+  background: var(--btn-hover-bg);
+  color: var(--text-1);
 }
 
 .dock-chip-btn.pinned {
@@ -2204,40 +2411,51 @@ function renderMarkdown(raw: string): string {
   font-weight: 600;
 }
 
-.ai-tool-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
 .model-pick {
-  flex: 1 1 auto;
+  position: relative;
+  flex: 0 1 auto;
   display: inline-flex;
   align-items: center;
   gap: 5px;
   min-width: 0;
-  max-width: 72%;
-  padding: 2px 8px;
-  border: 1px solid var(--border);
-  border-radius: var(--r-pill);
-  background: var(--bg-subtle);
+  max-width: 240px;
+  padding: 3px 8px;
+  border: 0;
+  border-radius: var(--r-btn);
+  background: transparent;
   color: var(--text-2);
-  font-size: 11px;
+  font-size: 12px;
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
 
-.model-select {
-  flex: 1 1 auto;
-  min-width: 0;
-  border: 0;
-  background: transparent;
+.model-pick:hover {
+  background: var(--bg-subtle);
   color: var(--text-1);
-  font-size: 11px;
-  font-family: inherit;
-  outline: none;
-  max-width: 100%;
+}
+
+.model-label {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.model-select-native {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
   cursor: pointer;
+  font-size: 12px;
+}
+
+.model-caret {
+  flex: 0 0 auto;
+  color: var(--text-3);
+  pointer-events: none;
 }
 
 .tool-mini-btn {

@@ -12,6 +12,7 @@ html,
 body,
 #app {
   height: 100%;
+  background: var(--bg-app);
 }
 
 body {
@@ -42,6 +43,21 @@ input,
 textarea {
   font: inherit;
   color: inherit;
+}
+
+input[type='number']::-webkit-outer-spin-button,
+input[type='number']::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+input[type='number'] {
+  -moz-appearance: textfield;
+}
+
+.theme-switching,
+.theme-switching * {
+  transition: none !important;
 }
 
 /* ------------------------------------------------------------------ 骨架 */
@@ -108,10 +124,9 @@ textarea {
   display: flex;
   align-items: center;
   gap: var(--sp-3);
-  padding: 6px var(--sp-5);
+  padding: 0 var(--sp-5);
   border-bottom: 1px solid var(--border);
   background: var(--bg-topbar);
-  box-shadow: var(--edge-bottom);
 }
 
 .page-head h1 {
@@ -148,7 +163,8 @@ textarea {
   flex: 1;
   min-height: 0;
   overflow: auto;
-  padding: var(--sp-5) var(--sp-5) 48px;
+  scrollbar-gutter: stable;
+  padding: var(--sp-5) var(--sp-6) 48px;
 }
 
 .page-body.flush {
@@ -181,28 +197,28 @@ textarea {
   padding: var(--sp-3) var(--sp-3) var(--sp-2);
 }
 
-/* ------------------------------------------------------------------ 卡片 */
+/* ------------------------------------------------------------------ 开放区块（去卡片化） */
 
 .card {
-  background: var(--bg-surface);
-  border: 1px solid var(--border);
-  border-radius: var(--r-card);
-  box-shadow: var(--shadow-1);
-  transition: border-color var(--dur-fast), box-shadow var(--dur-fast);
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
+  box-shadow: none;
 }
 
 .card-head {
   display: flex;
   align-items: center;
   gap: var(--sp-2);
-  min-height: 46px;
-  padding: var(--sp-3) var(--sp-4);
+  min-height: 40px;
+  padding: 16px 0 10px;
 }
 
 .card-head h2,
 .card-head h3 {
   font-size: var(--fs-emph);
-  font-weight: 700;
+  font-weight: 600;
   flex: 0 0 auto;
   white-space: nowrap;
 }
@@ -217,11 +233,15 @@ textarea {
 }
 
 .card-body {
-  padding: 0 var(--sp-4) var(--sp-4);
+  padding: 0 0 22px;
 }
 
 .stack > * + * {
-  margin-top: var(--sp-4);
+  margin-top: var(--sp-3);
+}
+
+.stack > .card:last-child {
+  border-bottom: 0;
 }
 
 /* -------------------------------------------------------------- 文本工具 */

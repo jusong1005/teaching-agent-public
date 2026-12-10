@@ -519,7 +519,7 @@ defineExpose({ saveDraft, hasDraftKey })
               </el-input>
               <span class="key-actions">
                 <el-button @click="keyVisible = !keyVisible">{{ keyVisible ? '隐藏' : '显示' }}</el-button>
-                <el-button v-if="selected.keySet" plain type="danger" @click="clearMainKey">清除</el-button>
+                <el-button v-if="selected.keySet" class="key-clear-btn" @click="clearMainKey">清除</el-button>
                 <el-button type="primary" :loading="testingMain" @click="saveAndTestMain">
                   {{ keyDraft.trim() || !selected.keySet ? '保存并测试' : splitVision ? '测试文本' : '测试连接' }}
                 </el-button>
@@ -828,6 +828,10 @@ defineExpose({ saveDraft, hasDraftKey })
   height: auto;
 }
 
+.provider-card :deep(.el-radio__inner) {
+  border-color: var(--text-3);
+}
+
 .provider-card :deep(.el-radio__label) {
   display: none;
 }
@@ -860,7 +864,7 @@ defineExpose({ saveDraft, hasDraftKey })
 }
 
 .provider-sub {
-  color: var(--text-3);
+  color: var(--text-2);
   font-size: var(--fs-xs);
   font-style: normal;
 }
@@ -968,6 +972,11 @@ defineExpose({ saveDraft, hasDraftKey })
   align-items: center;
   gap: 6px;
   flex: 0 0 auto;
+}
+
+.key-clear-btn:hover {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 45%, var(--border));
 }
 
 .reuse-bar {

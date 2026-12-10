@@ -179,8 +179,7 @@ async function save() {
   margin-bottom: 12px;
   padding: 10px 12px;
   border: 1px solid var(--border);
-  border-left: 3px solid var(--accent-fill);
-  border-radius: var(--r-panel);
+  border-radius: var(--r-btn);
   background: var(--bg-elevated);
   color: var(--text-1);
   font-size: var(--fs-xs);

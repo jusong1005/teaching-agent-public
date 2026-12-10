@@ -33,7 +33,6 @@ import AiAssistantDrawer from '@/components/assistant/AiAssistantDrawer.vue'
 import { api, fileUrl, type KnowledgeVideo, type PageDetail, type TimelineEntry } from '@/api/client'
 import { chapterNumberOf, formatDuration, pageRanges, stripSectionPrefix } from '@/lib/format'
 import { knowledgeLabel, matchKnowledgeVideo, pointsOfPage, sectionOfPage, sectionStarts as knowledgeSectionStarts } from '@/lib/knowledge'
-import { parseNoteBlocks } from '@/lib/notes'
 import { ensureRenderer } from '@/lib/renderer'
 import { createWheelPager, stopScrollableCardWheel as onCardWheel } from '@/lib/wheel'
 import { useAssistantStore } from '@/stores/assistant'
@@ -508,13 +507,12 @@ watch(page, () => {
 type DrawerTab = 'tree' | 'pages' | 'notes' | 'ai'
 
 const DRAWER_W_KEY = 'ta.slidesDrawerWidth'
-const DRAWER_MIN = 316
-const DRAWER_MAX = 520
+const DRAWER_MIN = 300
 
 function loadDrawerWidth(): number {
   try {
     const v = Number(localStorage.getItem(DRAWER_W_KEY))
-    if (Number.isFinite(v) && v >= DRAWER_MIN && v <= DRAWER_MAX) return Math.round(v)
+    if (Number.isFinite(v) && v >= DRAWER_MIN) return Math.round(v)
   } catch {
     /* ignore */
   }
@@ -526,6 +524,13 @@ const activeDrawer = ref<DrawerTab | null>(assistant.open ? 'ai' : null)
 const drawerWidth = ref(loadDrawerWidth())
 const drawerDragging = ref(false)
 const pagesBodyEl = ref<HTMLElement | null>(null)
+
+const dockVisible = ref(false)
+function onDockClick(tab: DrawerTab, event: MouseEvent) {
+  openDrawer(tab)
+  dockVisible.value = false
+  ;(event.currentTarget as HTMLElement | null)?.blur()
+}
 
 function openDrawer(tab: DrawerTab) {
   if (activeDrawer.value === tab) {
@@ -563,7 +568,8 @@ function startDrawerResize(event: MouseEvent) {
   const startX = event.clientX
   const startW = drawerWidth.value
   const move = (e: MouseEvent) => {
-    const next = Math.max(DRAWER_MIN, Math.min(DRAWER_MAX, Math.round(startW + (e.clientX - startX))))
+    const maxW = Math.max(DRAWER_MIN, window.innerWidth - 220)
+    const next = Math.max(DRAWER_MIN, Math.min(maxW, Math.round(startW + (e.clientX - startX))))
     drawerWidth.value = next
   }
   const up = () => {
@@ -656,8 +662,7 @@ async function resolveReview(flagId: string) {
     page.value.review = rest.length ? rest : null
   }
 }
-const noteBlocks = computed(() => parseNoteBlocks(ready.value?.noteFile || ready.value?.note || ''))
-const scriptText = computed(() => ready.value?.speechFile || ready.value?.script || '')
+const scriptText = computed(() => ready.value?.speechFile || ready.value?.script || ready.value?.noteFile || ready.value?.note || '')
 const rawText = computed(() => ready.value?.rawText || '')
 const pageError = computed(() => (ready.value?.error || row.value?.error || '').trim())
 const retryingPage = ref(false)
@@ -688,11 +693,6 @@ async function regenCurrentPage() {
   } finally {
     retryingPage.value = false
   }
-}
-
-function choosePanel(nextPanel: 'notes' | 'script' | 'text') {
-  panel.value = nextPanel
-  autoTextPanel.value = false
 }
 
 /* ------------------------------------------------------------ 缩略图分组与知识点分段 */
@@ -948,8 +948,23 @@ onBeforeUnmount(() => {
 
   <div v-else class="slides-host">
     <div class="slides-studio" :class="{ 'drawer-open': Boolean(activeDrawer), 'drawer-dragging': drawerDragging }">
-      <!-- 左侧悬浮引导条：目录 / 页面 / 文稿 / AI（默认全收起，点击互斥展开单抽屉） -->
-      <aside class="guide-dock-col" aria-label="课件工具引导">
+      <!-- 左侧悬浮引导条：默认贴边隐藏，鼠标移到左侧边缘时悬浮显示，点击或移出后立即收起 -->
+      <aside
+        class="guide-dock-col"
+        :class="{ open: dockVisible }"
+        aria-label="课件工具引导"
+        @mouseenter="dockVisible = true"
+        @mouseleave="dockVisible = false"
+      >
+        <button
+          type="button"
+          class="guide-dock-handle"
+          title="展开课件工具（目录 / 页面 / 讲稿 / AI）"
+          aria-label="展开课件工具"
+          @click="dockVisible = true"
+        >
+          <AppIcon name="chevron-right" :size="13" />
+        </button>
         <div class="guide-dock">
           <button
             type="button"
@@ -957,7 +972,7 @@ onBeforeUnmount(() => {
             :class="{ on: activeDrawer === 'tree' }"
             :aria-pressed="activeDrawer === 'tree'"
             title="章节与知识点目录"
-            @click="openDrawer('tree')"
+            @click="onDockClick('tree', $event)"
           >
             <AppIcon name="list-tree" :size="17" />
             <span>目录</span>
@@ -968,7 +983,7 @@ onBeforeUnmount(() => {
             :class="{ on: activeDrawer === 'pages' }"
             :aria-pressed="activeDrawer === 'pages'"
             :title="`页面缩略图总览（共 ${total} 页）`"
-            @click="openDrawer('pages')"
+            @click="onDockClick('pages', $event)"
           >
             <AppIcon name="layout-grid" :size="17" />
             <span>页面</span>
@@ -978,11 +993,11 @@ onBeforeUnmount(() => {
             class="dock-item"
             :class="{ on: activeDrawer === 'notes' }"
             :aria-pressed="activeDrawer === 'notes'"
-            title="当前页讲义、口播讲稿与课件原文"
-            @click="openDrawer('notes')"
+            title="当前页口播讲稿"
+            @click="onDockClick('notes', $event)"
           >
             <AppIcon name="file" :size="17" />
-            <span>文稿</span>
+            <span>讲稿</span>
             <span v-if="notesHasAlert" class="dock-dot" :class="{ danger: Boolean(pageError) }" />
           </button>
           <span class="dock-div" aria-hidden="true" />
@@ -991,8 +1006,8 @@ onBeforeUnmount(() => {
             class="dock-item dock-item--ai"
             :class="{ on: activeDrawer === 'ai' }"
             :aria-pressed="activeDrawer === 'ai'"
-            title="AI 备课助手（快捷键 Ctrl+J）"
-            @click="openDrawer('ai')"
+            title="AI 改写讲稿（快捷键 Ctrl+J）"
+            @click="onDockClick('ai', $event)"
           >
             <AppIcon name="sparkles" :size="17" />
             <span>AI</span>
@@ -1055,24 +1070,21 @@ onBeforeUnmount(() => {
           </div>
         </template>
 
-        <!-- 文稿抽屉（讲义 / 讲稿 / 课件原文） -->
+        <!-- 讲稿抽屉（统一仅展示口播讲稿，无讲义/原文冗余页签） -->
         <template v-else-if="activeDrawer === 'notes'">
           <header class="drawer-head">
-            <div class="side-seg" role="tablist">
-              <button type="button" role="tab" :aria-selected="panel === 'notes'" :class="{ on: panel === 'notes' }" @click="choosePanel('notes')">讲义</button>
-              <button type="button" role="tab" :aria-selected="panel === 'script'" :class="{ on: panel === 'script' }" @click="choosePanel('script')">讲稿</button>
-              <button type="button" role="tab" :aria-selected="panel === 'text'" :class="{ on: panel === 'text' }" @click="choosePanel('text')">课件原文</button>
+            <div class="drawer-title">
+              <span>本页讲稿</span>
+              <span v-if="ready" class="drawer-sub muted num">{{ ready.chars }} 字</span>
             </div>
-            <span class="spacer" />
-            <span v-if="ready && panel !== 'text'" class="side-count muted num">{{ panel === 'notes' ? ready.notesChars : ready.chars }} 字</span>
-            <button type="button" class="drawer-close" title="收起（Esc）" aria-label="收起文稿" @click="closeDrawer">
+            <button type="button" class="drawer-close" title="收起（Esc）" aria-label="收起讲稿" @click="closeDrawer">
               <AppIcon name="x" :size="15" />
             </button>
           </header>
 
           <div class="notes-meta-bar">
             <span class="notes-meta-pg num">第 {{ index }} 页<template v-if="where"> · {{ where }}</template></span>
-            <span class="notes-meta-kind">{{ panel === 'notes' ? '课件讲义' : panel === 'script' ? '微课口播稿' : '课件原文' }}</span>
+            <span class="notes-meta-kind">口播讲稿</span>
           </div>
 
           <div v-if="pageError" class="side-gen-error" role="alert">
@@ -1095,19 +1107,7 @@ onBeforeUnmount(() => {
           </ul>
           <div class="side-body" :class="{ dim: loading && !ready }">
             <template v-if="ready">
-              <template v-if="panel === 'notes'">
-                <template v-if="noteBlocks.length">
-                  <template v-for="(b, i) in noteBlocks" :key="i">
-                    <h4 v-if="b.kind === 'heading'">{{ b.text }}</h4>
-                    <p v-else-if="b.kind === 'bullet'" class="bullet">{{ b.text }}</p>
-                    <p v-else-if="b.kind === 'ai' || b.kind === 'extra'" class="aside">{{ b.text }}</p>
-                    <p v-else>{{ b.text }}</p>
-                  </template>
-                </template>
-                <p v-else class="none">暂无讲义</p>
-              </template>
-              <p v-else-if="panel === 'script'" class="pre">{{ scriptText || '暂无讲稿' }}</p>
-              <p v-else class="pre">{{ rawText || '暂无文字' }}</p>
+              <p class="pre">{{ scriptText || '暂无讲稿' }}</p>
             </template>
             <div v-else-if="!loading" class="side-error">
               <span class="none">读取失败</span>
@@ -1118,16 +1118,16 @@ onBeforeUnmount(() => {
           </div>
           <footer class="drawer-foot">
             <el-button size="small" @click="askCurrentPageRewrite">
-              <AppIcon name="sparkles" :size="13" /> 用 AI 改写本页
+              <AppIcon name="sparkles" :size="13" /> AI 改写本页
             </el-button>
             <el-button size="small" type="primary" @click="openEditor">
-              <AppIcon name="pencil" :size="13" /> 编辑讲义
+              <AppIcon name="pencil" :size="13" /> 编辑讲稿
             </el-button>
           </footer>
         </template>
 
-        <!-- AI 备课助手抽屉 -->
-        <AiAssistantDrawer v-else-if="activeDrawer === 'ai'" embedded @close="closeDrawer" />
+        <!-- AI 改写讲稿抽屉（独立拆分，不与出题混杂） -->
+        <AiAssistantDrawer v-else-if="activeDrawer === 'ai'" embedded locked-mode="rewrite" @close="closeDrawer" />
       </aside>
 
       <!-- 主舞台区：沉浸居中大屏 PPT / 微课视频 -->
@@ -1182,33 +1182,26 @@ onBeforeUnmount(() => {
                 size="small"
                 :disabled="!prevKpVideo"
                 :title="prevKpVideo ? `上一段：${prevKpVideo.title}` : '已是第一段'"
+                aria-label="上一段"
                 @click="playPrevSegment"
               >
-                <AppIcon name="skip-back" :size="12" /><span class="kvb-nav-txt"> 上一段</span>
+                <AppIcon name="skip-back" :size="13" />
               </el-button>
               <el-button
                 size="small"
                 :disabled="!nextKpVideo"
                 :title="nextKpVideo ? `下一段：${nextKpVideo.title}` : '已是最后一段'"
+                aria-label="下一段"
                 @click="playNextSegment"
               >
-                <span class="kvb-nav-txt">下一段 </span><AppIcon name="skip-forward" :size="12" />
+                <AppIcon name="skip-forward" :size="13" />
               </el-button>
             </div>
 
             <span class="kvb-spacer" />
 
-            <el-checkbox
-              v-model="autoPlayNext"
-              size="small"
-              class="kvb-auto"
-              title="当前微课播放结束后自动切到下一段继续播放"
-            >
-              自动连播
-            </el-checkbox>
-
             <el-dropdown trigger="click" class="kvb-dl-menu">
-              <button type="button" class="kvb-dl kvb-dl--primary" title="下载当前微课或打包下载全部微课">
+              <button type="button" class="kvb-dl" title="下载当前微课或打包下载全部微课">
                 <AppIcon name="download" :size="13" /> 下载 <AppIcon name="chevron-down" :size="12" />
               </button>
               <template #dropdown>
@@ -1383,7 +1376,7 @@ onBeforeUnmount(() => {
               {{ formatDuration(Math.max(0, pageTime)) }} / {{ formatDuration(pageSeconds) }}
             </span>
             <el-button size="small" @click="openEditor">
-              <AppIcon name="pencil" :size="13" /> 编辑讲义
+              <AppIcon name="pencil" :size="13" /> 编辑讲稿
             </el-button>
           </div>
         </div>
@@ -1426,17 +1419,53 @@ onBeforeUnmount(() => {
   user-select: none;
 }
 
-/* ------------------------------------------------------------ 左侧悬浮引导胶囊 */
+/* ------------------------------------------------------------ 左侧贴边悬浮引导胶囊（悬停显示，平时零占位） */
 
 .guide-dock-col {
-  flex: 0 0 auto;
-  width: 64px;
+  position: absolute;
+  top: 50%;
+  left: 0;
+  transform: translateY(-50%);
+  width: 22px;
   display: flex;
   flex-direction: column;
-  align-items: center;
+  align-items: flex-start;
   justify-content: center;
-  padding: 0 4px 0 8px;
-  z-index: 25;
+  padding: 14px 0 14px 6px;
+  z-index: 45;
+  transition: width 180ms cubic-bezier(0.32, 0.72, 0, 1);
+}
+
+.guide-dock-col.open,
+.guide-dock-col:has(:focus-visible) {
+  width: 72px;
+}
+
+.guide-dock-handle {
+  position: absolute;
+  left: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 18px;
+  height: 46px;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--btn-border);
+  border-left: 0;
+  border-radius: 0 8px 8px 0;
+  background: var(--bg-surface);
+  color: var(--text-3);
+  cursor: pointer;
+  opacity: 0.9;
+  transition: opacity 150ms ease, background-color 150ms ease, color 150ms ease;
+}
+
+.guide-dock-col:hover .guide-dock-handle,
+.guide-dock-col.open .guide-dock-handle,
+.guide-dock-col:has(:focus-visible) .guide-dock-handle {
+  opacity: 0;
+  pointer-events: none;
 }
 
 .guide-dock {
@@ -1448,8 +1477,19 @@ onBeforeUnmount(() => {
   border: 1px solid var(--dock-border);
   border-radius: 15px;
   background: var(--bg-dock);
-  backdrop-filter: blur(10px);
-  box-shadow: var(--shadow-1);
+  backdrop-filter: blur(12px);
+  box-shadow: var(--shadow-2);
+  opacity: 0;
+  transform: translateX(-16px);
+  pointer-events: none;
+  transition: transform 200ms cubic-bezier(0.32, 0.72, 0, 1), opacity 150ms ease;
+}
+
+.guide-dock-col.open .guide-dock,
+.guide-dock-col:has(:focus-visible) .guide-dock {
+  opacity: 1;
+  transform: translateX(0);
+  pointer-events: auto;
 }
 
 :global([data-theme='dark']) .guide-dock {
@@ -1831,10 +1871,9 @@ onBeforeUnmount(() => {
   position: relative;
   flex: 1 1 auto;
   min-height: 220px;
-  border: 1px solid color-mix(in srgb, var(--border-strong) 45%, #000);
-  border-radius: var(--r-card);
+  border: 1px solid var(--border);
+  border-radius: var(--r-btn);
   background: var(--bg-stage);
-  box-shadow: inset 0 1px 0 rgb(255 255 255 / 6%), var(--shadow-2);
   overflow: hidden;
 }
 
@@ -1868,20 +1907,25 @@ onBeforeUnmount(() => {
   max-width: 100%;
   max-height: 100%;
   object-fit: contain;
-  border-radius: var(--r-panel);
-  border: 1px solid rgb(255 255 255 / 14%);
-  box-shadow: 0 20px 48px rgb(0 0 0 / 50%), 0 2px 8px rgb(0 0 0 / 28%);
+  border-radius: 6px;
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 12px 32px -8px rgba(24, 26, 24, 0.16), 0 2px 6px rgba(24, 26, 24, 0.06);
   background: #ffffff;
 }
 
+:global([data-theme='dark']) .screen-stage img.screen {
+  border-color: rgba(255, 255, 255, 0.10);
+  box-shadow: 0 20px 48px rgba(0, 0, 0, 0.55);
+}
+
 video.screen {
-  background: var(--bg-stage);
+  background: #141615;
 }
 
 .screen.blank {
   display: grid;
   place-items: center;
-  color: rgb(255 255 255 / 72%);
+  color: var(--text-3);
   font-size: var(--fs-md);
 }
 
@@ -2062,17 +2106,17 @@ video.screen {
   flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 4px 11px;
+  gap: 5px;
+  height: var(--h-ctl-sm);
+  padding: 0 11px;
   border: 1px solid var(--btn-border);
-  border-radius: var(--r-pill);
+  border-radius: var(--r-btn);
   background: var(--btn-bg);
-  box-shadow: var(--shadow-btn);
   color: var(--text-1);
   font-size: var(--fs-xs);
   font-weight: 500;
   white-space: nowrap;
-  transition: background-color var(--dur-fast), border-color var(--dur-fast), color var(--dur-fast), box-shadow var(--dur-fast);
+  transition: background-color var(--dur-fast), border-color var(--dur-fast), color var(--dur-fast);
 }
 
 .kvb-dl:hover {
@@ -2101,19 +2145,21 @@ video.screen {
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  padding: 3px;
-  border: 0;
-  border-radius: var(--r-pill);
-  background: var(--btn-bg);
+  padding: 2px;
+  height: var(--h-ctl-sm);
+  border: 1px solid var(--border);
+  border-radius: var(--r-btn);
+  background: var(--bg-elevated);
 }
 
 .mode-seg button {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 3px 11px;
+  height: 22px;
+  padding: 0 10px;
   border: 0;
-  border-radius: var(--r-pill);
+  border-radius: 4px;
   background: transparent;
   color: var(--text-2);
   font-size: var(--fs-xs);
@@ -2215,13 +2261,14 @@ video.screen {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 5px 12px;
-  border: 1px solid rgb(255 255 255 / 18%);
-  border-radius: var(--r-pill);
+  height: 28px;
+  padding: 0 11px;
+  border: 1px solid rgb(255 255 255 / 20%);
+  border-radius: var(--r-btn);
   background: rgb(16 17 20 / 78%);
   backdrop-filter: blur(8px);
   color: #fff;
-  font-size: var(--fs-sm);
+  font-size: var(--fs-xs);
   font-weight: 500;
   cursor: pointer;
 }
@@ -2260,19 +2307,19 @@ video.screen {
   align-items: center;
   gap: 1px;
   padding: 2px;
-  border: 1px solid transparent;
-  border-radius: var(--r-pill);
+  border: 1px solid var(--btn-border);
+  border-radius: var(--r-btn);
   background: var(--btn-bg);
 }
 
 .pg-btn {
-  width: 26px;
-  height: 24px;
+  width: 24px;
+  height: 22px;
   display: grid;
   place-items: center;
   padding: 0;
   border: 0;
-  border-radius: var(--r-pill);
+  border-radius: 4px;
   background: transparent;
   color: var(--text-2);
   cursor: pointer;
@@ -2280,7 +2327,7 @@ video.screen {
 }
 
 .pg-btn:hover:not(:disabled) {
-  background: var(--bg-surface);
+  background: var(--bg-subtle);
   color: var(--text-1);
 }
 
@@ -2293,10 +2340,10 @@ video.screen {
   display: inline-flex;
   align-items: baseline;
   gap: 2px;
-  height: 24px;
+  height: 22px;
   padding: 0 9px;
   border: 0;
-  border-radius: var(--r-pill);
+  border-radius: 4px;
   background: transparent;
   color: var(--text-1);
   font-size: 12.5px;
@@ -2307,7 +2354,7 @@ video.screen {
 
 .pg-num:hover,
 .pg-num.on {
-  background: var(--bg-surface);
+  background: var(--bg-subtle);
   color: var(--accent);
 }
 
@@ -2370,16 +2417,16 @@ video.screen {
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  padding: 3px;
-  border: 0;
-  border-radius: var(--r-pill);
-  background: var(--bg-subtle);
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-btn);
+  background: var(--bg-elevated);
 }
 
 .side-seg button {
   padding: 3px 10px;
   border: 0;
-  border-radius: var(--r-pill);
+  border-radius: 4px;
   background: transparent;
   color: var(--text-2);
   font-size: var(--fs-sm);
@@ -2531,8 +2578,8 @@ video.screen {
 .side-body .aside {
   margin: 10px 0;
   padding: 9px 13px;
-  border-left: 2px solid var(--border-strong);
-  border-radius: 0 var(--r-btn) var(--r-btn) 0;
+  border: 1px solid var(--border);
+  border-radius: var(--r-btn);
   background: var(--bg-elevated);
   color: var(--text-2);
   font-size: var(--fs-sm);

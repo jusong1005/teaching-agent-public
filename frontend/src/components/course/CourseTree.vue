@@ -292,7 +292,7 @@ const other = reactive({ open: false, x: 0, y: 0, chapter: null as ChapterItem |
 
 const otherItems = computed<MenuEntry[]>(() => [
   { key: 'full', label: '一键生成到视频', icon: 'film' },
-  { key: 'notes', label: '生成讲义与讲稿', icon: 'wand' },
+  { key: 'notes', label: '生成讲稿', icon: 'wand' },
   { key: 'render', label: '解析并渲染画面', icon: 'presentation' },
   { key: 'move', label: '移到课程…', icon: 'folder' },
   divider(),
@@ -396,12 +396,12 @@ async function confirmMove() {
       <button
         v-if="group?.chapters.length"
         type="button"
-        class="tree-collapse"
-        title="批量编辑课件"
-        aria-label="批量编辑课件"
+        class="tree-batch-btn"
+        title="多选课件进行批量删除或移动"
         @click="batchEditOpen = true"
       >
-        <AppIcon name="list-checks" :size="13" />
+        <AppIcon name="list-checks" :size="12" />
+        <span>多选删除</span>
       </button>
       <button
         type="button"
@@ -501,8 +501,8 @@ async function confirmMove() {
             <button
               type="button"
               class="rv-edit"
-              :title="`去编辑讲义修改第 ${g.page} 页`"
-              :aria-label="`编辑第 ${g.page} 页讲义`"
+              :title="`去编辑第 ${g.page} 页讲稿`"
+              :aria-label="`编辑第 ${g.page} 页讲稿`"
               @click.stop="openReviewEditor(g.page)"
             >
               <AppIcon name="pencil" :size="11" />
@@ -733,6 +733,25 @@ async function confirmMove() {
   background: var(--bg-surface);
   border-color: var(--border);
   color: var(--text-1);
+}
+
+.tree-batch-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px 7px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-surface);
+  color: var(--text-2);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.tree-batch-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-weak);
 }
 
 .tree-search {

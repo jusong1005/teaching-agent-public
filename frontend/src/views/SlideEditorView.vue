@@ -48,9 +48,8 @@ import {
   type WorkspaceLayoutState,
   type WorkspacePanelId,
 } from '@/lib/editorWorkspace'
-import { chapterNumberOf, formatCount, formatDuration, sectionLevelLabel, stripSectionPrefix } from '@/lib/format'
+import { chapterNumberOf, formatCount, formatDuration, stripSectionPrefix } from '@/lib/format'
 import { knowledgeLabel, pointsOfPage, sectionOfPage } from '@/lib/knowledge'
-import { parseNoteBlocks } from '@/lib/notes'
 import { ensureRenderer } from '@/lib/renderer'
 import { createWheelPager, stopScrollableCardWheel as onCardWheel } from '@/lib/wheel'
 import { useAssistantStore } from '@/stores/assistant'
@@ -123,7 +122,7 @@ function askCurrentPageWithAi(mode: 'ask' | 'rewrite' = 'ask') {
     return
   }
   const topic = currentRow.value?.topic?.trim() || ''
-  const target: RewriteTarget = tab.value === 'speech' ? 'script' : 'notes'
+  const target: RewriteTarget = 'script'
   assistant.openWithMention(
     {
       id: `page:${courseId.value}:${pageNo.value}`,
@@ -146,7 +145,6 @@ const inlineSel = ref<{ target: RewriteTarget; start: number; end: number; text:
 const inlineInstruction = ref('')
 const inlineBusy = ref(false)
 const inlinePreview = ref('')
-const inlineCostCny = ref(0)
 
 const INLINE_QUICK_ACTIONS: ReadonlyArray<{ label: string; prompt: string }> = [
   { label: '扩写详细', prompt: '把这段内容讲得更透彻细致一些，补充必要的因果解释' },
@@ -159,7 +157,6 @@ function clearInlineEdit() {
   inlineSel.value = null
   inlineInstruction.value = ''
   inlinePreview.value = ''
-  inlineCostCny.value = 0
 }
 
 function captureInlineSelection(target: RewriteTarget, event: Event) {
@@ -189,7 +186,6 @@ function captureInlineSelection(target: RewriteTarget, event: Event) {
   }
   inlineSel.value = { target, start, end, text: raw }
   inlinePreview.value = ''
-  inlineCostCny.value = 0
 }
 
 async function runInlineEdit(customPrompt?: string) {
@@ -219,7 +215,6 @@ async function runInlineEdit(customPrompt?: string) {
       ...assistant.modelOverrideParams,
     })
     inlinePreview.value = res.replacement
-    inlineCostCny.value = res.costCny
   } catch (error) {
     const msg = error instanceof ApiError ? error.message : error instanceof Error ? error.message : String(error)
     ElMessage.error(`局部精修失败：${msg}`)
@@ -301,11 +296,6 @@ const groups = computed(() => {
   }
   return out
 })
-
-type Tab = 'notes' | 'speech' | 'subtitle' | 'raw'
-const tab = ref<Tab>('notes')
-const notesPreview = ref(false)
-const rawCharCount = computed(() => (page.value?.rawText || '').replace(/\s/g, '').length)
 
 /* -------------------------------------------------- 本页音频试听 */
 
@@ -392,6 +382,13 @@ function isVisible(panel: WorkspacePanelId): boolean {
   return isPanelVisible(ws.value, panel)
 }
 
+const dockVisible = ref(false)
+function onDockClick(panel: AuxPanelId, event: MouseEvent) {
+  setPanelOpen(panel)
+  dockVisible.value = false
+  ;(event.currentTarget as HTMLElement | null)?.blur()
+}
+
 function setPanelOpen(panel: AuxPanelId, forceOpen?: boolean) {
   if (maximizedPanel.value && maximizedPanel.value !== panel && forceOpen !== false) {
     maximizedPanel.value = null
@@ -406,13 +403,12 @@ function setPanelOpen(panel: AuxPanelId, forceOpen?: boolean) {
 function onApplyBuiltInPreset(id: BuiltInPreset['id']) {
   maximizedPanel.value = null
   const next = applyBuiltInPreset(ws.value, id)
-  // 根据预设微调默认宽以保证 PPT 与单行顶栏最佳观感
   if (id === 'focus') {
     next.widths.right = Math.max(next.widths.right, 440)
   } else if (id === 'studio-left' || id === 'studio-right') {
     next.widths.right = Math.min(next.widths.right, 356)
-    next.widths.left = Math.min(next.widths.left, 314)
-    next.widths.right2 = Math.min(next.widths.right2, 314)
+    next.widths.left = Math.min(next.widths.left, 340)
+    next.widths.right2 = Math.min(next.widths.right2, 340)
   }
   commitWorkspace(next)
 }
@@ -453,16 +449,6 @@ function onResetWorkspace() {
   ElMessage.success('已恢复默认工作区排版')
 }
 
-function toggleMaximize(panel: WorkspacePanelId) {
-  maximizedPanel.value = maximizedPanel.value === panel ? null : panel
-}
-
-function onPanelHeaderDblClick(panel: WorkspacePanelId, event: MouseEvent) {
-  const target = event.target as HTMLElement | null
-  if (target?.closest('button, input, a, select')) return
-  toggleMaximize(panel)
-}
-
 watch(
   () => assistant.open,
   (open) => {
@@ -486,7 +472,7 @@ const wsGrid = computed(() => {
   if (maxP) {
     return {
       style: {
-        gridTemplateColumns: '64px minmax(0, 1fr)',
+        gridTemplateColumns: '12px minmax(0, 1fr)',
         gridTemplateRows: 'minmax(0, 1fr)',
       },
       rowSpan: '1 / 2',
@@ -499,7 +485,10 @@ const wsGrid = computed(() => {
       rightSplitCol: 0,
       right2SplitCol: 0,
       hasBottomSplit: false,
-      notesRenderedW: containerWidth.value - 80,
+      notesRenderedW: containerWidth.value - 28,
+      leftRenderedW: 0,
+      rightRenderedW: 0,
+      right2RenderedW: 0,
     }
   }
 
@@ -508,7 +497,7 @@ const wsGrid = computed(() => {
     const hasNotes = isPanelVisible(state, 'notes')
     return {
       style: {
-        gridTemplateColumns: '64px minmax(0, 1fr)',
+        gridTemplateColumns: '12px minmax(0, 1fr)',
         gridTemplateRows: hasNotes ? 'minmax(340px, 1fr) minmax(240px, 44%)' : 'minmax(0, 1fr)',
       },
       rowSpan: '1 / 2',
@@ -521,11 +510,14 @@ const wsGrid = computed(() => {
       rightSplitCol: 0,
       right2SplitCol: 0,
       hasBottomSplit: false,
-      notesRenderedW: containerWidth.value - 80,
+      notesRenderedW: containerWidth.value - 28,
+      leftRenderedW: 0,
+      rightRenderedW: 0,
+      right2RenderedW: 0,
     }
   }
 
-  const avail = Math.max(540, containerWidth.value - 64 - 16)
+  const avail = Math.max(540, containerWidth.value - 12 - 16)
   const hasLeft = Boolean(state.left)
   const hasRight = Boolean(state.right)
   const hasRight2 = Boolean(state.right2)
@@ -536,19 +528,18 @@ const wsGrid = computed(() => {
   let rightW = hasRight ? state.widths.right : 0
   let right2W = hasRight2 ? state.widths.right2 : 0
 
-  // 三列及以上时，自动保护中间 PPT 主画布（至少保留 480px，且多栏下讲义默认不超 360px 除非用户拖宽）
   const splitGap = sideCount * 10
-  const minStage = sideCount >= 3 ? 420 : sideCount === 2 ? 520 : 460
+  const minStage = sideCount >= 3 ? 360 : sideCount === 2 ? 400 : 320
   const budget = Math.max(260, avail - splitGap - minStage)
   const sum = leftW + rightW + right2W
   if (sum > budget && sum > 0) {
     const ratio = budget / sum
     if (hasLeft) leftW = Math.max(248, Math.round(leftW * ratio))
-    if (hasRight) rightW = Math.max(state.right === 'notes' ? 324 : 256, Math.round(rightW * ratio))
+    if (hasRight) rightW = Math.max(260, Math.round(rightW * ratio))
     if (hasRight2) right2W = Math.max(256, Math.round(right2W * ratio))
   }
 
-  const cols: string[] = ['64px']
+  const cols: string[] = ['12px']
   let colIdx = 2
   let leftCol = 0
   let leftSplitCol = 0
@@ -606,6 +597,9 @@ const wsGrid = computed(() => {
     bottomRow: hasBottom ? 3 : 0,
     hasBottomSplit: hasBottom,
     notesRenderedW,
+    leftRenderedW: leftW,
+    rightRenderedW: rightW,
+    right2RenderedW: right2W,
   }
 })
 
@@ -647,11 +641,11 @@ function startSplitterDrag(zone: DockZone, event: MouseEvent) {
   const startX = event.clientX
   const startW =
     zone === 'left'
-      ? ws.value.widths.left
+      ? (wsGrid.value.leftRenderedW || ws.value.widths.left)
       : zone === 'right'
-        ? ws.value.widths.right
+        ? (wsGrid.value.rightRenderedW || ws.value.widths.right)
         : zone === 'right2'
-          ? ws.value.widths.right2
+          ? (wsGrid.value.right2RenderedW || ws.value.widths.right2)
           : ws.value.widths.bottomHeight
 
   const move = (e: MouseEvent) => {
@@ -660,15 +654,18 @@ function startSplitterDrag(zone: DockZone, event: MouseEvent) {
       const upper = Math.max(220, Math.min(560, Math.round(rect.height * 0.6)))
       nextWidths.bottomHeight = Math.max(180, Math.min(upper, Math.round(rect.bottom - e.clientY - 12)))
     } else if (zone === 'left') {
-      nextWidths.left = Math.max(250, Math.min(460, Math.round(startW + (e.clientX - startX))))
+      const maxLeft = Math.max(360, Math.round(rect.width - 340))
+      nextWidths.left = Math.max(250, Math.min(maxLeft, Math.round(startW + (e.clientX - startX))))
     } else if (zone === 'right') {
-      // 拖动 center 与 right 之间的缝隙：向左拖扩大 right
+      // 拖动 center 与 right 之间的缝隙：向左拖扩大 right，向右拖缩小 right
       const delta = startX - e.clientX
-      nextWidths.right = Math.max(300, Math.min(680, Math.round(startW + delta)))
+      const maxRight = Math.max(360, Math.round(rect.width - 340))
+      nextWidths.right = Math.max(260, Math.min(maxRight, Math.round(startW + delta)))
     } else if (zone === 'right2') {
       // 拖动 right 与 right2 之间的缝隙：向左拖扩大 right2、同步微调 right
       const delta = startX - e.clientX
-      nextWidths.right2 = Math.max(268, Math.min(460, Math.round(startW + delta)))
+      const maxR2 = Math.max(320, Math.round(rect.width - 420))
+      nextWidths.right2 = Math.max(256, Math.min(maxR2, Math.round(startW + delta)))
     }
     ws.value = { ...ws.value, widths: nextWidths }
   }
@@ -971,16 +968,8 @@ function onKeydown(event: KeyboardEvent) {
   }
   if (event.key.toLowerCase() !== 's') return
   event.preventDefault()
-  if (tab.value === 'speech') {
-    if (live.scriptDirty) void saveScript()
-    else ElMessage.info('内容无变化')
-    return
-  }
-  if (!live.notesDirty) {
-    ElMessage.info('内容无变化')
-    return
-  }
-  void saveNotes()
+  if (live.scriptDirty) void saveScript()
+  else ElMessage.info('内容无变化')
 }
 
 /** 刷新 / 关窗口也要拦一下（浏览器只让我们给个通用提示） */
@@ -988,35 +977,6 @@ function onBeforeUnload(event: BeforeUnloadEvent) {
   if (!live.notesDirty && !live.scriptDirty) return
   event.preventDefault()
   event.returnValue = ''
-}
-
-/* ------------------------------------------------------------ 讲义写回 */
-
-const SYNC_KEY = 'ta.editor.syncScript'
-const syncScript = ref(localStorage.getItem(SYNC_KEY) !== '0')
-watch(syncScript, (on) => localStorage.setItem(SYNC_KEY, on ? '1' : '0'))
-
-async function saveNotes() {
-  // 讲稿页签里还有没保存的手改内容时不同步，免得把它冲掉
-  const sync = syncScript.value && !live.scriptDirty && Boolean(live.page?.script)
-  const result = await live.saveNotes(sync)
-  if (!result) {
-    ElMessage.error(`保存失败：${live.error || '未知错误'}`)
-    return
-  }
-  if (result.unchanged) {
-    ElMessage.info('内容无变化')
-    return
-  }
-  if (result.scriptSync?.synced) {
-    ElMessage.success((result.scriptSync.audioStale ?? result.scriptSync.hasAudio) ? '已保存，讲稿已同步，本页音频需重新合成' : '已保存，讲稿已同步')
-  } else if (result.scriptSync) {
-    ElMessage.warning(`讲义已保存，讲稿未同步：${result.scriptSync.reason || '未知原因'}`)
-  } else if (syncScript.value && live.scriptDirty) {
-    ElMessage.warning('讲义已保存。讲稿有未保存的修改，未同步')
-  } else {
-    ElMessage.success('已保存')
-  }
 }
 
 /* ------------------------------------------------------------ 讲稿写回 */
@@ -1052,9 +1012,7 @@ async function restoreScript(name: string) {
   ElMessage.success('已还原')
 }
 
-const blocks = computed(() => parseNoteBlocks(live.notesDraft))
-
-/** 本页待复核项：直接列在讲义编辑框顶上，改完讲义可就地标记已复核 */
+/** 本页待复核项：改完讲稿可就地标记已复核 */
 const reviewItems = computed(() => page.value?.review ?? [])
 const markingReview = ref('')
 async function resolveReview(flagId: string) {
@@ -1065,31 +1023,10 @@ async function resolveReview(flagId: string) {
 }
 
 /** 历史版本展开预览（点击「预览」后再决定是否还原） */
-const previewNoteRev = ref('')
 const previewScriptRev = ref('')
 watch([courseId, pageNo], () => {
-  previewNoteRev.value = ''
   previewScriptRev.value = ''
 })
-
-/** 还原某一页的某个历史版本（当前内容后端会先备份，所以可逆） */
-async function restore(name: string) {
-  try {
-    await ElMessageBox.confirm(
-      `将本页讲义还原为「${name}」？当前内容将先行备份。`,
-      '还原历史版本',
-      { confirmButtonText: '还原', cancelButtonText: '取消', type: 'warning' },
-    )
-  } catch {
-    return
-  }
-  const result = await live.restoreNotes(name)
-  if (!result) {
-    ElMessage.error(`还原失败：${live.error || '未知错误'}`)
-    return
-  }
-  ElMessage.success('已还原')
-}
 
 /** 这一门只预检过：有渲染图与文字层，还没有讲义/讲稿（导入 PPT 后先看页面就是这种状态） */
 const preflightOnly = computed(() => Boolean(live.currentCourse?.preflightOnly))
@@ -1125,15 +1062,6 @@ const qualityCheck = ref(false)
 const noResume = ref(false)
 const mergeChapterVideo = ref(false)
 const readingsOpen = ref(false)
-
-function levelName(lvl?: number): string {
-  return sectionLevelLabel(lvl, chapterNo.value)
-}
-function levelShort(lvl?: number): string {
-  if (lvl === 4) return '按知识点'
-  if (lvl === 3) return '按小节'
-  return '按节'
-}
 
 /**
  * 这几个数每门课记在本机服务里（`/run-settings`），刷新、换页、重开都还在。
@@ -1554,56 +1482,6 @@ async function regenPage() {
 }
 
 /** 「重新识别本页」正在跑哪一种；空串 = 没在跑 */
-const recognizing = ref<'' | 'extract' | 'vision'>('')
-
-/**
- * 重新取这一页的课件原文。extract = 从课件文件重新读文字层（不花钱）；
- * vision = 读图模型把画面上的字转写出来（计费，先确认）。只换原文，讲义与讲稿不动。
- */
-async function refreshRawText(mode: 'extract' | 'vision') {
-  const id = live.currentId
-  const index = live.page?.index
-  if (!id || !index || recognizing.value) return
-  if (mode === 'vision') {
-    try {
-      await ElMessageBox.confirm(
-        `将用读图模型识别第 ${index} 页画面上的文字，按用量计费。识别结果会替换本页的课件原文，讲义与讲稿不会改动。`,
-        '读图模型识别本页原文',
-        { confirmButtonText: '识别', cancelButtonText: '取消', type: 'warning' },
-      )
-    } catch {
-      return
-    }
-  }
-  recognizing.value = mode
-  try {
-    const payload: { mode: 'extract' | 'vision'; ppt?: string; chapter?: number } = { mode }
-    if (mode === 'extract') {
-      // 这门课用哪份课件以后端为准（同整章生成）；前端没有就让后端按上次生成的那份找
-      await live.loadJobKinds()
-      if (pptForRun.value) {
-        payload.ppt = pptForRun.value
-        if (pptIsZip.value) payload.chapter = chapterNo.value
-      }
-    }
-    const fresh = await api.refreshRawText(id, index, payload)
-    // 只换原文这两个字段，正在改的讲义、讲稿草稿不动
-    if (live.currentId === id && live.page && live.page.index === index) {
-      live.page.rawText = fresh.rawText
-      live.page.rawSource = fresh.rawSource
-    }
-    if (mode === 'vision') {
-      ElMessage.success(`已识别第 ${index} 页原文`)
-    } else {
-      ElMessage.success(`已重新提取第 ${index} 页原文`)
-    }
-  } catch (error) {
-    ElMessage.error(error instanceof ApiError ? error.message : String(error))
-  } finally {
-    recognizing.value = ''
-  }
-}
-
 async function stop() {
   if (!running.value) return
   const stopped = await live.stopJob(running.value.id)
@@ -1617,8 +1495,9 @@ async function stop() {
     <header class="ws-head">
       <div class="ws-head-left">
         <span class="ws-title" :title="workspaceTitle">{{ workspaceTitle }}</span>
+        <span v-if="workspaceSub" class="ws-sep" aria-hidden="true">/</span>
         <span v-if="workspaceSub" class="ws-sub" :title="pptFileName">{{ workspaceSub }}</span>
-        <span class="chip chip--accent">编辑讲义</span>
+        <span class="chip chip--accent">编辑讲稿</span>
       </div>
       <div class="ws-head-actions">
         <WorkspaceLayoutMenu
@@ -1649,8 +1528,23 @@ async function stop() {
       }"
       :style="wsGrid.style"
     >
-      <!-- 左侧贴边模块切换轨：页面 / 生成 / 文稿 / AI（4 个独立工作区，不再强制互斥） -->
-      <aside class="guide-dock-col" :style="{ gridColumn: 1, gridRow: wsGrid.rowSpan }" aria-label="编辑讲义工作区切换">
+      <!-- 左侧悬浮模块切换轨：默认贴边隐藏，鼠标移到左侧边缘时悬浮显示，点击或移出后立即收起 -->
+      <aside
+        class="guide-dock-col"
+        :class="{ open: dockVisible }"
+        aria-label="编辑讲稿工作区切换"
+        @mouseenter="dockVisible = true"
+        @mouseleave="dockVisible = false"
+      >
+        <button
+          type="button"
+          class="guide-dock-handle"
+          title="展开工作区切换（页面 / 讲稿 / AI）"
+          aria-label="展开工作区切换"
+          @click="dockVisible = true"
+        >
+          <AppIcon name="chevron-right" :size="13" />
+        </button>
         <div class="guide-dock">
           <button
             type="button"
@@ -1658,7 +1552,7 @@ async function stop() {
             :class="{ on: isVisible('pages') }"
             :aria-pressed="isVisible('pages')"
             :title="`页面导航工作区（共 ${total} 页 · Ctrl+B）`"
-            @click="setPanelOpen('pages')"
+            @click="onDockClick('pages', $event)"
           >
             <AppIcon name="layout-grid" :size="17" />
             <span>页面</span>
@@ -1670,7 +1564,7 @@ async function stop() {
             :class="{ on: isVisible('gen') }"
             :aria-pressed="isVisible('gen')"
             :title="genDockTitle"
-            @click="setPanelOpen('gen')"
+            @click="onDockClick('gen', $event)"
           >
             <AppIcon name="sliders" :size="17" />
             <span>生成</span>
@@ -1681,12 +1575,12 @@ async function stop() {
             class="dock-item"
             :class="{ on: isVisible('notes') }"
             :aria-pressed="isVisible('notes')"
-            title="显示或收起文稿编辑工作区"
-            @click="setPanelOpen('notes')"
+            title="显示或收起讲稿编辑工作区"
+            @click="onDockClick('notes', $event)"
           >
             <AppIcon name="file" :size="17" />
-            <span>文稿</span>
-            <span v-if="live.notesDirty || live.scriptDirty" class="dock-dot" title="有未保存修改" />
+            <span>讲稿</span>
+            <span v-if="live.scriptDirty" class="dock-dot" title="有未保存修改" />
           </button>
           <span class="dock-div" aria-hidden="true" />
           <button
@@ -1694,8 +1588,8 @@ async function stop() {
             class="dock-item dock-item--ai"
             :class="{ on: isVisible('ai') }"
             :aria-pressed="isVisible('ai')"
-            title="AI 备课助手工作区（Ctrl+J）"
-            @click="setPanelOpen('ai')"
+            title="AI 改写讲稿（Ctrl+J）"
+            @click="onDockClick('ai', $event)"
           >
             <AppIcon name="sparkles" :size="17" />
             <span>AI</span>
@@ -1716,11 +1610,10 @@ async function stop() {
       >
         <div
           class="rail-head ws-drag-head"
-          title="按住可拖拽至左侧或右侧停靠 · 双击专注放大"
+          title="按住可拖拽至左侧或右侧停靠"
           @mousedown="beginPanelDrag('pages', $event)"
-          @dblclick="onPanelHeaderDblClick('pages', $event)"
         >
-          <span class="ws-grip" aria-hidden="true"><AppIcon name="grip" :size="13" /></span>
+          <span class="ws-grip" aria-hidden="true"><AppIcon name="grip" :size="14" /><span class="ws-grip-txt">拖动</span></span>
           <span class="panel-label">幻灯片</span>
           <span class="mono num count">{{ total }}</span>
           <button
@@ -1736,14 +1629,6 @@ async function stop() {
             <span>待复核 {{ reviewPageCount }}</span>
           </button>
           <span class="spacer" />
-          <button
-            type="button"
-            class="rail-collapse"
-            :title="maximizedPanel === 'pages' ? '还原工作区（Esc）' : '放大此工作区'"
-            @click="toggleMaximize('pages')"
-          >
-            <AppIcon :name="maximizedPanel === 'pages' ? 'minimize' : 'maximize'" :size="13" />
-          </button>
           <button
             type="button"
             class="rail-collapse"
@@ -1815,21 +1700,12 @@ async function stop() {
       >
         <div
           class="rail-head ws-drag-head"
-          title="按住可拖拽至左侧或右侧停靠 · 双击专注放大"
+          title="按住可拖拽至左侧或右侧停靠"
           @mousedown="beginPanelDrag('gen', $event)"
-          @dblclick="onPanelHeaderDblClick('gen', $event)"
         >
-          <span class="ws-grip" aria-hidden="true"><AppIcon name="grip" :size="13" /></span>
-          <span class="gen-drawer-title">整章生成与参数</span>
+          <span class="ws-grip" aria-hidden="true"><AppIcon name="grip" :size="14" /><span class="ws-grip-txt">拖动</span></span>
+          <span class="gen-drawer-title">整章生成与音色</span>
           <span class="spacer" />
-          <button
-            type="button"
-            class="rail-collapse"
-            :title="maximizedPanel === 'gen' ? '还原工作区（Esc）' : '放大此工作区'"
-            @click="toggleMaximize('gen')"
-          >
-            <AppIcon :name="maximizedPanel === 'gen' ? 'minimize' : 'maximize'" :size="13" />
-          </button>
           <button
             type="button"
             class="rail-collapse"
@@ -1844,15 +1720,6 @@ async function stop() {
             <section class="gen-card">
               <div class="gen-card-head">
                 <span>批量任务</span>
-                <template v-if="total && !preflightOnly">
-                  <span v-if="dirtyTime" class="chip chip--warn" title="参数已保存；重新生成后才会用到">已修改，未生效</span>
-                  <span
-                    v-else-if="dirtyLevel"
-                    class="chip chip--warn"
-                    :title="`重新生成讲稿后${levelName(sectionLevel)}分组`"
-                  >现有讲稿{{ levelShort(live.currentCourse?.sectionLevel) }}分组</span>
-                  <span v-else class="chip chip--ok">与生成结果一致</span>
-                </template>
               </div>
               <el-button
                 size="small"
@@ -1860,7 +1727,7 @@ async function stop() {
                 class="gen-primary-btn"
                 :loading="starting === 'full'"
                 :disabled="!!running"
-                title="依次生成讲义与讲稿、合成音频、合成视频；未勾选忽略缓存时已完成部分会自动复用"
+                title="依次生成讲稿、合成音频、合成视频；已完成部分会自动复用"
                 @click="run('full', { withTime: true })"
               >
                 <AppIcon name="film" :size="13" /> 一键生成到视频<em class="paid">计费</em>
@@ -1875,7 +1742,7 @@ async function stop() {
                   @click="run('notes', { withTime: true })"
                 >
                   <AppIcon name="wand" :size="13" />
-                  {{ !total || preflightOnly ? '生成讲义讲稿' : '重做讲义讲稿' }}<em class="paid">计费</em>
+                  {{ !total || preflightOnly ? '生成讲稿' : '重做讲稿' }}<em class="paid">计费</em>
                 </el-button>
                 <el-button
                   size="small"
@@ -1883,40 +1750,22 @@ async function stop() {
                   plain
                   :loading="starting === 'media'"
                   :disabled="!!running || !total || preflightOnly"
-                  title="按最新讲稿与所选音色合成音频（未改动页自动复用），并接着合成微课视频"
+                  title="按最新讲稿与所选音色合成音视频（未改动页自动复用）"
                   @click="run('media')"
                 >
                   <AppIcon name="monitor-play" :size="13" /> {{ mediaLabel }}<em class="paid">计费</em>
                 </el-button>
               </div>
-              <el-button size="small" class="gen-wide-btn" :disabled="!total || preflightOnly" @click="readingsOpen = true">
-                <AppIcon name="languages" :size="13" /> 专有名词与多音字读音表
-              </el-button>
             </section>
 
             <section class="gen-card">
               <div class="gen-card-head">
-                <span>分段与时长参数</span>
-                <span v-if="kpMode && total && !preflightOnly && live.currentCourse?.time" class="muted num">
+                <span>时长与音色</span>
+                <span v-if="total && !preflightOnly && live.currentCourse?.time" class="muted num">
                   预计 {{ live.currentCourse.time }}
                 </span>
               </div>
-              <div class="gen-param-row">
-                <span class="rb-key">分段方式</span>
-                <el-select v-model="sectionLevel" size="small" class="level-select">
-                  <el-option :value="2" :label="levelName(2)" />
-                  <el-option :value="3" :label="levelName(3)" />
-                  <el-option :value="4" label="按知识点" />
-                </el-select>
-              </div>
-              <div v-if="!kpMode" class="gen-param-row">
-                <span class="rb-key">目标时长</span>
-                <span class="gen-param-ctl">
-                  <el-input-number v-model="targetMinutes" :value-on-clear="45" :min="1" :max="600" size="small" controls-position="right" class="num-w-md" />
-                  <span class="rb-unit">分钟</span>
-                </span>
-              </div>
-              <div v-if="kpMode" class="gen-param-row" title="短于此时长的知识点自动并入同节相邻知识点；设为 0 表示不合并">
+              <div class="gen-param-row" title="短于此时长的知识点自动并入同节相邻知识点；设为 0 表示不合并">
                 <span class="rb-key">单知识点下限</span>
                 <span class="gen-param-ctl">
                   <el-input-number v-model="minKpMinutes" :value-on-clear="1" :min="0" :max="30" :step="0.5" size="small" controls-position="right" class="num-w-sm" />
@@ -1924,17 +1773,10 @@ async function stop() {
                 </span>
               </div>
               <div class="gen-param-row">
-                <span class="rb-key">{{ sectionLevel === 4 ? '单知识点上限' : '单节上限' }}</span>
+                <span class="rb-key">单知识点上限</span>
                 <span class="gen-param-ctl">
                   <el-input-number v-model="sectionMinutes" :value-on-clear="3" :min="0.5" :max="120" :step="0.5" size="small" controls-position="right" class="num-w-sm" />
                   <span class="rb-unit">分钟</span>
-                </span>
-              </div>
-              <div class="gen-param-row">
-                <span class="rb-key">口播语速</span>
-                <span class="gen-param-ctl">
-                  <el-input-number v-model="speechRate" :value-on-clear="244" :min="60" :max="600" :step="1" size="small" controls-position="right" class="num-w-sm" />
-                  <span class="rb-unit">字/分</span>
                 </span>
               </div>
               <div class="gen-voice-block">
@@ -1987,35 +1829,9 @@ async function stop() {
                   >
                     <AppIcon name="mic" :size="13" /> 复刻声音
                   </el-button>
-                  <span
-                    v-if="voiceDirty"
-                    class="chip chip--warn"
-                    :title="`重新生成音频后换成${voiceDisplayName(voice)}`"
-                  >现有音频：{{ voiceDisplayName(live.currentCourse?.audioVoice) }}</span>
                 </div>
               </div>
               <span v-if="settingsSaved" class="saved-hint">{{ settingsSaved }}</span>
-            </section>
-
-            <section class="gen-card">
-              <div class="gen-card-head"><span>高级选项</span></div>
-              <el-checkbox
-                v-model="mergeChapterVideo"
-                size="small"
-                title="勾选后除按知识点微课短视频外，额外合并一份整章单文件 video.mp4"
-              >
-                同时合并整章单文件视频
-              </el-checkbox>
-              <el-checkbox v-model="qualityCheck" size="small">生成后执行质量检查</el-checkbox>
-              <el-checkbox v-model="noResume" size="small" title="忽略已生成的讲义与讲稿缓存，强制全部重新生成">忽略缓存强制重算</el-checkbox>
-              <p class="gen-micro-note">
-                <template v-if="minKpMinutes > 0">
-                  默认按知识点生成独立微课（≥{{ minKpMinutes }}分钟独立成片，&lt;{{ minKpMinutes }}分钟并入同节相邻知识点）。
-                </template>
-                <template v-else>
-                  默认按知识点独立成片（不合并短知识点）。
-                </template>
-              </p>
             </section>
         </div>
       </section>
@@ -2033,11 +1849,10 @@ async function stop() {
       >
         <AiAssistantDrawer
           embedded
+          locked-mode="rewrite"
           context="editor"
           draggable-panel
-          :maximized="maximizedPanel === 'ai'"
           @drag-start="beginPanelDrag('ai', $event)"
-          @toggle-maximize="toggleMaximize('ai')"
           @close="setPanelOpen('ai', false)"
         />
       </section>
@@ -2197,30 +2012,17 @@ async function stop() {
         </span>
 
         <div v-if="page" class="sf-metrics">
-          <span v-if="preflightOnly" class="sf-m">原文 <b class="num">{{ page.textChars ?? 0 }}</b></span>
-          <span class="sf-m">讲义 <b class="num">{{ page.notesChars ?? 0 }}</b></span>
-          <span class="sf-m">讲稿 <b class="num">{{ page.chars ?? 0 }}</b><em class="num">/{{ page.budget ?? 0 }}字</em></span>
+          <span class="sf-m">讲稿 <b class="num">{{ page.chars ?? 0 }}</b><em class="num">/{{ page.budget ?? 0 }} 字</em></span>
           <span class="sf-m">时长 <b class="num">{{ formatDuration(page.seconds ?? 0) }}</b></span>
-          <span v-if="page.usedVision" class="chip chip--outline sf-tag" title="本页已使用视觉模型解析">视觉</span>
-          <span v-else-if="page.needsVision" class="chip chip--outline sf-tag" title="本页包含图片，建议视觉模型解析">需视觉</span>
-          <span v-if="preflightOnly" class="chip chip--warn">未生成讲义</span>
+          <span v-if="preflightOnly" class="chip chip--warn">未生成讲稿</span>
           <span
             v-else
             class="chip"
-            :class="page.severe ? 'chip--danger' : page.over ? 'chip--warn' : 'chip--ok'"
-            :title="`字幕 ${page.subtitles ?? 0} 条 · ${whereLabel || page.topic || ''}`"
+            :class="page.severe || page.over ? 'chip--warn' : 'chip--ok'"
+            :title="whereLabel || page.topic || ''"
           >
             {{ page.severe ? '超出 10%+' : page.over ? '略超' : '正常' }}
           </span>
-          <button
-            type="button"
-            class="sf-max-btn"
-            :title="maximizedPanel === 'stage' ? '还原全部工作区（Esc）' : '放大幻灯片舞台专注查看'"
-            :aria-label="maximizedPanel === 'stage' ? '还原工作区' : '放大幻灯片舞台'"
-            @click="toggleMaximize('stage')"
-          >
-            <AppIcon :name="maximizedPanel === 'stage' ? 'minimize' : 'maximize'" :size="13" />
-          </button>
         </div>
       </div>
     </main>
@@ -2304,181 +2106,48 @@ async function stop() {
     >
       <div v-if="!total && !page" class="notes-empty">
         <span class="notes-empty-ico"><AppIcon name="file" :size="22" /></span>
-        <p>暂无讲义</p>
+        <p>暂无讲稿</p>
       </div>
       <template v-else>
         <div
           class="ed-head ws-drag-head"
-          title="按住可拖拽至右侧、左侧或 PPT 下方停靠 · 双击专注放大"
+          title="按住可拖拽至右侧、左侧或 PPT 下方停靠"
           @mousedown="beginPanelDrag('notes', $event)"
-          @dblclick="onPanelHeaderDblClick('notes', $event)"
         >
-          <span class="ws-grip" aria-hidden="true"><AppIcon name="grip" :size="13" /></span>
+          <span class="ws-grip" aria-hidden="true"><AppIcon name="grip" :size="14" /><span class="ws-grip-txt">拖动</span></span>
           <div class="ed-tabs" role="tablist" aria-label="本页内容">
-            <button type="button" role="tab" :aria-selected="tab === 'notes'" class="ed-tab" :class="{ on: tab === 'notes' }" @click="tab = 'notes'">讲义</button>
-            <button type="button" role="tab" :aria-selected="tab === 'speech'" class="ed-tab" :class="{ on: tab === 'speech' }" @click="tab = 'speech'">讲稿</button>
-            <button type="button" role="tab" :aria-selected="tab === 'subtitle'" class="ed-tab" :class="{ on: tab === 'subtitle' }" @click="tab = 'subtitle'">字幕</button>
-            <button type="button" role="tab" :aria-selected="tab === 'raw'" class="ed-tab" :class="{ on: tab === 'raw' }" @click="tab = 'raw'"><span class="ed-raw-prefix">课件</span>原文</button>
+            <span class="ed-tab on">讲稿</span>
           </div>
           <span class="spacer" />
           <button
-            v-if="(tab === 'notes' && !notesPreview) || (tab === 'speech' && (page?.speechFile || page?.script))"
+            v-if="page?.speechFile || page?.script"
             type="button"
             class="ed-ai-btn"
-            title="在 AI 助手中整页改写当前页（预览对比后一键写回）"
+            title="在 AI 助手中整页改写本页口播讲稿（预览对比后一键写回）"
             @click="askCurrentPageWithAi('rewrite')"
           >
             <AppIcon name="wand" :size="12" />
             <span class="ed-ai-full">AI 改写本页</span>
             <span class="ed-ai-short">AI 改写</span>
           </button>
-          <div v-if="tab === 'notes'" class="ed-mode" role="group" aria-label="讲义视图">
-            <button type="button" :class="{ on: !notesPreview }" :aria-pressed="!notesPreview" @click="notesPreview = false">编辑</button>
-            <button type="button" :class="{ on: notesPreview }" :aria-pressed="notesPreview" @click="notesPreview = true">预览</button>
-          </div>
           <button
             type="button"
             class="ed-head-ico"
-            :title="maximizedPanel === 'notes' ? '还原工作区（Esc）' : '放大文稿编辑区（双击顶栏）'"
-            :aria-label="maximizedPanel === 'notes' ? '还原工作区' : '放大文稿编辑区'"
-            @click="toggleMaximize('notes')"
+            title="收起讲稿面板"
+            aria-label="收起讲稿面板"
+            @click="setPanelOpen('notes', false)"
           >
-            <AppIcon :name="maximizedPanel === 'notes' ? 'minimize' : 'maximize'" :size="13" />
+            <AppIcon name="x" :size="14" />
           </button>
         </div>
 
-        <template v-if="tab === 'notes'">
-          <ul v-if="reviewItems.length" class="ed-review">
+        <ul v-if="reviewItems.length" class="ed-review">
             <li v-for="(r, i) in reviewItems" :key="r.id ?? i">
               <span class="chip chip--warn">{{ r.kind }}</span>
               <span class="ed-review-text">{{ r.detail }}</span>
               <el-button v-if="r.id" size="small" text :loading="markingReview === r.id" @click="resolveReview(r.id)">标记已复核</el-button>
             </li>
           </ul>
-          <!-- 划词局部 AI 精修条（讲义） -->
-          <div v-if="!notesPreview && inlineSel?.target === 'notes'" class="inline-ai-bar">
-            <div class="iab-head">
-              <span class="iab-title">
-                <AppIcon name="sparkles" :size="12" />
-                局部 AI 精修 · 已选 {{ inlineSel.text.trim().length }} 字
-              </span>
-              <div class="iab-chips">
-                <button
-                  v-for="act in INLINE_QUICK_ACTIONS"
-                  :key="act.label"
-                  type="button"
-                  class="iab-chip"
-                  :disabled="inlineBusy"
-                  @click="runInlineEdit(act.prompt)"
-                >
-                  {{ act.label }}
-                </button>
-              </div>
-              <button type="button" class="iab-close" title="收起" @click="clearInlineEdit">
-                <AppIcon name="x" :size="13" />
-              </button>
-            </div>
-            <div class="iab-input-row">
-              <input
-                v-model="inlineInstruction"
-                type="text"
-                class="iab-input"
-                placeholder="输入自定义指令，如「改成引导式过渡」「补公式含义」…"
-                :disabled="inlineBusy"
-                @keydown.enter.prevent="runInlineEdit()"
-              />
-              <el-button size="small" type="primary" :loading="inlineBusy" @click="runInlineEdit()">精修</el-button>
-            </div>
-            <div v-if="inlinePreview" class="iab-preview">
-              <div class="iab-prev-lbl">
-                <span>AI 替换预览（可直接微调）</span>
-                <span v-if="inlineCostCny > 0" class="muted num">¥{{ inlineCostCny.toFixed(4) }}</span>
-              </div>
-              <textarea v-model="inlinePreview" class="iab-prev-area" rows="4" />
-              <div class="iab-prev-ops">
-                <el-button size="small" @click="inlinePreview = ''">取消</el-button>
-                <el-button size="small" :loading="inlineBusy" @click="runInlineEdit()">重新生成</el-button>
-                <el-button size="small" type="primary" @click="acceptInlineReplacement">采纳替换</el-button>
-              </div>
-            </div>
-          </div>
-          <textarea
-            v-if="!notesPreview"
-            v-model="live.notesDraft"
-            class="editor-area"
-            spellcheck="false"
-            placeholder="# 小节标题&#10;- 要点&#10;> AI 补充：…（划选任意文字可呼出局部 AI 精修）"
-            @input="live.notesDirty = true"
-            @mouseup="captureInlineSelection('notes', $event)"
-            @keyup="captureInlineSelection('notes', $event)"
-            @select="captureInlineSelection('notes', $event)"
-          />
-          <div v-else class="preview">
-            <template v-for="(b, i) in blocks" :key="i">
-              <h3 v-if="b.kind === 'heading'">{{ b.text }}</h3>
-              <p v-else-if="b.kind === 'paragraph'" class="p">{{ b.text }}</p>
-              <p v-else-if="b.kind === 'bullet'" class="bullet"><i /><span>{{ b.text }}</span></p>
-              <blockquote v-else-if="b.kind === 'extra'" class="extra">
-                <span class="extra-tag">不计入视频</span>
-                <span>{{ b.text }}</span>
-              </blockquote>
-              <blockquote v-else class="ai">
-                <span class="ai-tag">AI 补充</span>
-                <span>{{ b.text }}</span>
-              </blockquote>
-            </template>
-          </div>
-          <!-- 历史版本：备份一直在磁盘上（.work/notes-backup），支持先预览内容再还原 -->
-          <details v-if="live.history?.revisions?.length" class="history">
-            <summary>
-              <AppIcon name="history" :size="13" />
-              <span>历史版本 · {{ live.history.revisions.length }}</span>
-              <AppIcon name="chevron-down" :size="13" class="hist-chev" />
-            </summary>
-            <ul class="rev-list">
-              <li v-for="rev in live.history.revisions" :key="rev.name">
-                <div class="rev-row">
-                  <span class="mono num">{{ rev.at }}</span>
-                  <span class="muted">{{ rev.chars }} 字 · {{ rev.kb }} KB</span>
-                  <span class="spacer" />
-                  <el-button
-                    v-if="rev.text !== undefined"
-                    size="small"
-                    text
-                    @click="previewNoteRev = previewNoteRev === rev.name ? '' : rev.name"
-                  >
-                    {{ previewNoteRev === rev.name ? '收起' : '预览' }}
-                  </el-button>
-                  <el-button size="small" text type="primary" :loading="live.saving" @click="restore(rev.name)">
-                    还原
-                  </el-button>
-                </div>
-                <pre v-if="previewNoteRev === rev.name" class="rev-preview">{{ rev.text || '（空）' }}</pre>
-              </li>
-            </ul>
-          </details>
-          <div class="ed-foot">
-            <el-checkbox v-if="page?.script" v-model="syncScript" size="small">同步更新讲稿</el-checkbox>
-            <span class="spacer" />
-            <span v-if="live.notesDirty" class="chip chip--warn">未保存</span>
-            <span v-else-if="live.lastSaved && !live.lastSaved.unchanged" class="chip chip--ok">已保存</span>
-            <!-- 只预检过的章没有整章讲义，单做一页会让别的页只剩课件原文：这时不给这个按钮 -->
-            <el-button
-              v-if="total && !preflightOnly"
-              size="small"
-              :loading="starting === 'page-notes'"
-              :disabled="!!running || live.notesDirty || live.scriptDirty"
-              @click="regenPage"
-            >
-              重新生成本页<em class="paid">计费</em>
-            </el-button>
-            <el-button size="small" type="primary" :loading="live.saving" :disabled="!live.notesDirty" @click="saveNotes">
-              保存讲义
-            </el-button>
-          </div>
-        </template>
-
-        <template v-else-if="tab === 'speech'">
           <pre v-if="!page?.speechFile && !page?.script" class="readonly">本页暂无讲稿</pre>
           <template v-else>
             <!-- 划词局部 AI 精修条（口播讲稿） -->
@@ -2518,7 +2187,6 @@ async function stop() {
               <div v-if="inlinePreview" class="iab-preview">
                 <div class="iab-prev-lbl">
                   <span>口播讲稿替换预览（可直接微调）</span>
-                  <span v-if="inlineCostCny > 0" class="muted num">¥{{ inlineCostCny.toFixed(4) }}</span>
                 </div>
                 <textarea v-model="inlinePreview" class="iab-prev-area" rows="4" />
                 <div class="iab-prev-ops">
@@ -2538,14 +2206,6 @@ async function stop() {
               @keyup="captureInlineSelection('script', $event)"
               @select="captureInlineSelection('script', $event)"
             />
-            <details v-if="page?.speechText" class="history">
-              <summary>
-                <AppIcon name="volume" :size="13" />
-                <span>朗读稿</span>
-                <AppIcon name="chevron-down" :size="13" class="hist-chev" />
-              </summary>
-              <p class="speech-text">{{ page.speechText }}</p>
-            </details>
             <details v-if="live.scriptHistory?.revisions?.length" class="history">
               <summary>
                 <AppIcon name="history" :size="13" />
@@ -2575,61 +2235,36 @@ async function stop() {
               </ul>
             </details>
             <div class="ed-foot">
-              <span class="num">{{ page?.chars ?? 0 }}<template v-if="page?.budget"> / {{ page.budget }}</template> 字</span>
-              <el-button v-if="pageAudioUrl" size="small" text type="primary" @click="togglePageAudio">
-                <AppIcon :name="pageAudioPlaying ? 'pause' : 'volume'" :size="13" />
-                {{ pageAudioPlaying ? '暂停' : '试听本页' }}
+              <el-button
+                v-if="total && !preflightOnly"
+                size="small"
+                text
+                title="重新生成本页讲稿（计费）"
+                :loading="starting === 'page-notes'"
+                :disabled="!!running || live.scriptDirty"
+                @click="regenPage"
+              >
+                重新生成本页
               </el-button>
+              <span v-if="maximizedPanel === 'notes'" class="ed-count num">{{ page?.chars ?? 0 }}<template v-if="page?.budget">/{{ page.budget }}</template> 字</span>
               <span class="spacer" />
               <span v-if="live.scriptDirty" class="chip chip--warn">未保存</span>
-              <span v-else-if="live.scriptSaved && !live.scriptSaved.unchanged && (live.scriptSaved.audioStale ?? live.scriptSaved.hasAudio)" class="chip chip--warn">音频需重新合成</span>
+              <span v-else-if="live.scriptSaved && !live.scriptSaved.unchanged && (live.scriptSaved.audioStale ?? live.scriptSaved.hasAudio)" class="chip chip--warn">需重合成</span>
               <span v-else-if="live.scriptSaved && !live.scriptSaved.unchanged" class="chip chip--ok">已保存</span>
-              <el-button size="small" :loading="starting === 'page'" :disabled="!!running || live.notesDirty || live.scriptDirty" @click="resynthPage">
-                重新合成本页<em class="paid">计费</em>
+              <el-button
+                size="small"
+                title="按当前讲稿重新合成本页音频与画面（计费）"
+                :loading="starting === 'page'"
+                :disabled="!!running || live.scriptDirty"
+                @click="resynthPage"
+              >
+                重新合成本页
               </el-button>
               <el-button size="small" type="primary" :loading="live.saving" :disabled="!live.scriptDirty" @click="saveScript">
                 保存讲稿
               </el-button>
             </div>
           </template>
-        </template>
-
-        <template v-else-if="tab === 'subtitle'">
-          <ul v-if="page?.cues?.length" class="subs">
-            <li v-for="(cue, i) in page.cues" :key="i">
-              <span class="mono at">{{ formatDuration(cue.start) }}</span>
-              <span>{{ cue.text }}</span>
-            </li>
-          </ul>
-          <p v-else class="pad muted">本页暂无字幕</p>
-        </template>
-
-        <template v-else>
-          <pre class="readonly">{{ page?.rawText?.trim() ? page.rawText : '本页暂无提取文字' }}</pre>
-          <div class="ed-foot">
-            <span class="num">课件原文 {{ rawCharCount }} 字</span>
-            <span v-if="page?.rawSource === 'vision'" class="chip chip--outline">读图识别</span>
-            <span class="spacer" />
-            <span v-if="preflightOnly && page?.rawSource !== 'vision'" class="muted">课件文字层提取</span>
-            <el-dropdown
-              v-if="total"
-              trigger="click"
-              placement="top-end"
-              :disabled="!!running || !!recognizing"
-              @command="refreshRawText"
-            >
-              <el-button size="small" :loading="!!recognizing" :disabled="!!running">
-                重新识别本页 <AppIcon name="chevron-down" :size="12" />
-              </el-button>
-              <template #dropdown>
-                <el-dropdown-menu>
-                  <el-dropdown-item command="extract">从课件文件提取</el-dropdown-item>
-                  <el-dropdown-item command="vision" :disabled="!page?.imageUrl">读图模型识别</el-dropdown-item>
-                </el-dropdown-menu>
-              </template>
-            </el-dropdown>
-          </div>
-        </template>
       </template>
     </aside>
 
@@ -2695,9 +2330,9 @@ async function stop() {
   display: flex;
   align-items: center;
   gap: var(--sp-3);
-  padding: 8px var(--sp-5);
+  padding: 0 var(--sp-5);
   border-bottom: 1px solid var(--border);
-  background: var(--bg-surface);
+  background: var(--bg-topbar);
 }
 
 .ws-head-left {
@@ -2715,6 +2350,13 @@ async function stop() {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.ws-sep {
+  flex: 0 0 auto;
+  color: var(--border-strong);
+  font-size: var(--fs-sm);
+  user-select: none;
 }
 
 .ws-sub {
@@ -2836,7 +2478,7 @@ async function stop() {
   flex: 1;
   display: grid;
   gap: 0;
-  padding: var(--sp-3) var(--sp-3) var(--sp-3) 0;
+  padding: 0;
   min-height: 0;
   min-width: 0;
   overflow: hidden;
@@ -2866,12 +2508,50 @@ async function stop() {
 /* ---------------------------------------------------------------- 左侧贴边模块切换轨（与课件页完全等大等位） */
 
 .guide-dock-col {
+  position: absolute;
+  top: 50%;
+  left: 0;
+  transform: translateY(-50%);
+  width: 22px;
   display: flex;
   flex-direction: column;
-  align-items: center;
+  align-items: flex-start;
   justify-content: center;
-  padding: 0 4px 0 8px;
-  z-index: 35;
+  padding: 14px 0 14px 6px;
+  z-index: 45;
+  transition: width 180ms cubic-bezier(0.32, 0.72, 0, 1);
+}
+
+.guide-dock-col.open,
+.guide-dock-col:has(:focus-visible) {
+  width: 72px;
+}
+
+.guide-dock-handle {
+  position: absolute;
+  left: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 18px;
+  height: 46px;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--btn-border);
+  border-left: 0;
+  border-radius: 0 8px 8px 0;
+  background: var(--bg-surface);
+  color: var(--text-3);
+  cursor: pointer;
+  opacity: 0.9;
+  transition: opacity 150ms ease, background-color 150ms ease, color 150ms ease;
+}
+
+.guide-dock-col:hover .guide-dock-handle,
+.guide-dock-col.open .guide-dock-handle,
+.guide-dock-col:has(:focus-visible) .guide-dock-handle {
+  opacity: 0;
+  pointer-events: none;
 }
 
 .guide-dock {
@@ -2883,8 +2563,19 @@ async function stop() {
   border: 1px solid var(--dock-border);
   border-radius: 15px;
   background: var(--bg-dock);
-  backdrop-filter: blur(10px);
-  box-shadow: var(--shadow-1);
+  backdrop-filter: blur(12px);
+  box-shadow: var(--shadow-2);
+  opacity: 0;
+  transform: translateX(-16px);
+  pointer-events: none;
+  transition: transform 200ms cubic-bezier(0.32, 0.72, 0, 1), opacity 150ms ease;
+}
+
+.guide-dock-col.open .guide-dock,
+.guide-dock-col:has(:focus-visible) .guide-dock {
+  opacity: 1;
+  transform: translateX(0);
+  pointer-events: auto;
 }
 
 :global([data-theme='dark']) .guide-dock {
@@ -2969,31 +2660,32 @@ async function stop() {
   flex-direction: column;
   min-width: 0;
   min-height: 0;
-  border: 1px solid var(--border);
-  border-radius: var(--r-card);
-  background: var(--bg-surface);
-  box-shadow: var(--shadow-1);
+  border: 0;
+  border-left: 1px solid var(--border);
+  border-right: 1px solid var(--border);
+  border-radius: 0;
+  background: var(--bg-app);
+  box-shadow: none;
   overflow: hidden;
-  transition: opacity var(--dur-fast), box-shadow var(--dur-fast);
+  transition: opacity var(--dur-fast);
 }
 
 .ws-panel.is-being-dragged {
   opacity: 0.52;
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 45%, transparent);
+  box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--accent) 45%, transparent);
 }
 
 .ws-panel.is-narrow-overlay {
   position: absolute;
-  top: 12px;
-  bottom: 12px;
-  left: 66px;
-  width: min(340px, calc(100cqw - 78px));
+  top: 10px;
+  bottom: 10px;
+  left: 62px;
+  width: min(340px, calc(100cqw - 74px));
   z-index: 35;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-panel);
+  background: var(--bg-surface);
   box-shadow: var(--shadow-pop);
-}
-
-:global([data-theme='dark']) .ws-panel {
-  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.42), 0 0 0 1px rgba(255, 255, 255, 0.05);
 }
 
 /* 可拖拽面板顶栏与拖柄 */
@@ -3010,15 +2702,37 @@ async function stop() {
   flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
-  color: var(--text-3);
-  opacity: 0.55;
-  margin-left: -2px;
-  transition: opacity var(--dur-fast), color var(--dur-fast);
+  justify-content: center;
+  gap: 3px;
+  height: 22px;
+  padding: 0 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--bg-subtle);
+  color: var(--text-2);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  transition: background-color var(--dur-fast), border-color var(--dur-fast), color var(--dur-fast);
+}
+
+.ws-grip-txt {
+  white-space: nowrap;
+}
+
+.notes-compact .ws-grip {
+  width: 22px;
+  padding: 0;
+}
+
+.notes-compact .ws-grip-txt {
+  display: none;
 }
 
 .ws-drag-head:hover .ws-grip {
-  opacity: 1;
-  color: var(--text-2);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+  background: var(--accent-soft);
+  color: var(--accent);
 }
 
 .sf-max-btn,
@@ -3263,11 +2977,11 @@ async function stop() {
   flex-wrap: wrap;
   align-items: center;
   gap: 8px 10px;
-  padding: 6px 10px;
-  border: 1px solid var(--border);
-  border-radius: var(--r-panel);
-  background: var(--bg-surface);
-  box-shadow: var(--shadow-1);
+  padding: 8px 16px;
+  border: 0;
+  border-top: 1px solid var(--border);
+  border-radius: 0;
+  background: var(--bg-app);
 }
 
 .pager-pill {
@@ -3277,9 +2991,8 @@ async function stop() {
   gap: 1px;
   padding: 2px;
   border: 1px solid var(--btn-border);
-  border-radius: var(--r-pill);
+  border-radius: var(--r-btn);
   background: var(--btn-bg);
-  box-shadow: var(--shadow-btn);
 }
 
 .pg-btn {
@@ -3289,7 +3002,7 @@ async function stop() {
   place-items: center;
   padding: 0;
   border: 0;
-  border-radius: var(--r-pill);
+  border-radius: 4px;
   background: transparent;
   color: var(--text-2);
   cursor: pointer;
@@ -3313,7 +3026,7 @@ async function stop() {
   height: 22px;
   padding: 0 8px;
   border: 0;
-  border-radius: var(--r-pill);
+  border-radius: 4px;
   background: transparent;
   color: var(--text-1);
   font-size: 12px;
@@ -3721,24 +3434,21 @@ async function stop() {
 .stage-col {
   display: flex;
   flex-direction: column;
-  gap: var(--sp-2);
+  gap: 0;
   min-width: 0;
   min-height: 0;
 }
 
-/* 影院画廊舞台：**整页可见**——深沉画廊底色衬出白底 PPT，等比缩放不裁不滚，与「课件」页舞台同构 */
 .stage {
   flex: 1;
   min-height: 0;
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 12px 14px;
-  border: 1px solid color-mix(in srgb, var(--border-strong) 45%, #000);
-  border-radius: var(--r-card);
+  padding: 18px 22px;
+  border: 0;
+  border-radius: 0;
   background-color: var(--bg-stage);
-  background-image: radial-gradient(ellipse at 50% 42%, rgba(255, 255, 255, 0.04), transparent 72%);
-  box-shadow: inset 0 1px 0 rgb(255 255 255 / 6%), var(--shadow-2);
   overflow: hidden;
 }
 
@@ -3748,10 +3458,15 @@ async function stop() {
   width: auto;
   height: auto;
   object-fit: contain;
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  border-radius: var(--r-panel);
-  box-shadow: 0 22px 54px rgba(0, 0, 0, 0.48), 0 4px 14px rgba(0, 0, 0, 0.28);
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  box-shadow: 0 12px 32px -8px rgba(24, 26, 24, 0.16), 0 2px 6px rgba(24, 26, 24, 0.06);
   background: #fff;
+}
+
+:global([data-theme='dark']) .slide-img {
+  border-color: rgba(255, 255, 255, 0.10);
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55);
 }
 
 .hidden-audio {
@@ -4258,10 +3973,11 @@ async function stop() {
   flex-direction: column;
   min-width: 0;
   min-height: 0;
-  border: 1px solid var(--border);
-  border-radius: var(--r-card);
-  background: var(--bg-surface);
-  box-shadow: var(--shadow-1);
+  border: 0;
+  border-left: 1px solid var(--border);
+  border-radius: 0;
+  background: var(--bg-app);
+  box-shadow: none;
   overflow: hidden;
 }
 
@@ -4299,48 +4015,36 @@ async function stop() {
   flex: 0 0 auto;
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-  padding: 8px 10px;
+  flex-wrap: nowrap;
+  gap: 8px;
+  min-height: 44px;
+  padding: 6px 14px;
   border-bottom: 1px solid var(--border);
-  background: var(--bg-elevated);
+  background: var(--bg-app);
 }
 
 .ed-tabs {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
-  padding: 2px;
-  border: 1px solid var(--border);
-  border-radius: var(--r-pill);
-  background: var(--bg-app);
+  gap: 4px;
 }
 
 .ed-tab {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 3px 9px;
+  padding: 0;
   border: 0;
-  border-radius: var(--r-pill);
   background: transparent;
-  color: var(--text-2);
-  font-size: var(--fs-sm);
-  font-weight: 500;
-  white-space: nowrap;
-  cursor: pointer;
-  transition: background-color var(--dur-fast), color var(--dur-fast), box-shadow var(--dur-fast);
-}
-
-.ed-tab:hover {
   color: var(--text-1);
+  font-size: var(--fs-md);
+  font-weight: 600;
+  white-space: nowrap;
 }
 
 .ed-tab.on {
-  background: var(--bg-surface);
-  color: var(--accent);
+  color: var(--text-1);
   font-weight: 600;
-  box-shadow: var(--shadow-1);
 }
 
 .ed-mode {
@@ -4381,12 +4085,12 @@ async function stop() {
 .editor-area {
   flex: 1;
   min-height: 0;
-  padding: 18px 20px;
+  padding: 20px 22px;
   border: 0;
-  background: var(--bg-surface);
+  background: var(--bg-app);
   color: var(--text-1);
   font-family: inherit;
-  font-size: var(--fs-md);
+  font-size: 14.5px;
   line-height: 1.88;
   letter-spacing: 0.01em;
   caret-color: var(--accent);
@@ -4462,8 +4166,8 @@ async function stop() {
   gap: 10px;
   margin: 12px 0;
   padding: 11px 14px;
-  border-left: 3px solid var(--accent-fill);
-  border-radius: 0 var(--r-btn) var(--r-btn) 0;
+  border: 1px solid color-mix(in srgb, var(--accent) 26%, var(--border));
+  border-radius: var(--r-btn);
   background: var(--accent-weak);
   color: var(--text-1);
   font-size: var(--fs-md);
@@ -4471,7 +4175,7 @@ async function stop() {
 }
 
 .preview blockquote.extra {
-  border-left-color: var(--border-strong);
+  border-color: var(--border);
   background: var(--bg-elevated);
   color: var(--text-2);
 }
@@ -4674,17 +4378,28 @@ async function stop() {
   flex: 0 0 auto;
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 8px;
-  padding: 9px 14px;
+  min-height: 46px;
+  padding: 8px 16px;
   border-top: 1px solid var(--border);
-  background: var(--bg-elevated);
-  color: var(--text-2);
-  font-size: var(--fs-sm);
+  background: var(--bg-app);
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+  overflow-x: auto;
+}
+
+.ed-count {
+  flex: 0 0 auto;
+  white-space: nowrap;
 }
 
 .ed-foot :deep(.el-button + .el-button) {
   margin-left: 0;
+}
+
+.ed-foot :deep(.el-button--small) {
+  padding: 0 10px;
 }
 
 .pad {
@@ -4800,21 +4515,24 @@ async function stop() {
 .ed-ai-btn {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 3px 9px;
-  border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--border));
-  border-radius: var(--r-pill);
-  background: var(--accent-soft);
-  color: var(--accent);
-  font-size: 11.5px;
+  gap: 5px;
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid var(--btn-border);
+  border-radius: var(--r-btn);
+  background: var(--btn-bg);
+  color: var(--text-1);
+  font-size: var(--fs-xs);
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
+  transition: background-color var(--dur-fast), border-color var(--dur-fast), color var(--dur-fast);
 }
 
 .ed-ai-btn:hover {
-  background: var(--accent);
-  color: #fff;
+  background: var(--btn-hover-bg);
+  border-color: var(--btn-hover-border);
+  color: var(--accent);
 }
 
 .inline-ai-bar {

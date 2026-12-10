@@ -86,9 +86,18 @@ html.dark {
 /* ------------------------------------------------------------ 组件精修 */
 
 .el-button {
-  font-weight: 600;
+  font-weight: 500;
   border-radius: var(--r-btn);
-  transition: background-color var(--dur-fast), border-color var(--dur-fast), color var(--dur-fast), box-shadow var(--dur-fast);
+  user-select: none;
+  transition: background-color var(--dur-fast), border-color var(--dur-fast), color var(--dur-fast), transform 90ms ease;
+}
+
+.el-button.is-round {
+  border-radius: var(--r-btn);
+}
+
+.el-button:not(.is-disabled):active {
+  transform: scale(0.98);
 }
 
 .el-button > span {
@@ -97,31 +106,41 @@ html.dark {
   gap: 5px;
 }
 
-.el-button--default:not(.is-text):not(.is-link) {
+.el-button:not(.el-button--primary):not(.el-button--danger):not(.el-button--warning):not(.el-button--success):not(.is-text):not(.is-link) {
+  --el-button-bg-color: var(--btn-bg);
+  --el-button-border-color: var(--btn-border);
+  --el-button-text-color: var(--text-1);
+  --el-button-hover-bg-color: var(--btn-hover-bg);
+  --el-button-hover-border-color: var(--btn-hover-border);
+  --el-button-hover-text-color: var(--text-1);
+  --el-button-active-bg-color: var(--bg-subtle);
+  --el-button-active-border-color: var(--btn-hover-border);
   background: var(--btn-bg);
   border-color: var(--btn-border);
   color: var(--text-1);
   box-shadow: var(--shadow-btn);
 }
 
-.el-button--default:not(.is-text):not(.is-link):hover {
+.el-button:not(.el-button--primary):not(.el-button--danger):not(.el-button--warning):not(.el-button--success):not(.is-text):not(.is-link):hover,
+.el-button:not(.el-button--primary):not(.el-button--danger):not(.el-button--warning):not(.el-button--success):not(.is-text):not(.is-link):focus-visible {
   background: var(--btn-hover-bg);
   border-color: var(--btn-hover-border);
   color: var(--text-1);
   box-shadow: var(--shadow-btn-hover);
 }
 
-.el-button--default:not(.is-text):not(.is-link):active {
+.el-button:not(.el-button--primary):not(.el-button--danger):not(.el-button--warning):not(.el-button--success):not(.is-text):not(.is-link):active {
   box-shadow: var(--shadow-inset);
 }
 
 .el-button--primary {
+  font-weight: 600;
   --el-button-bg-color: var(--accent-btn-bg);
   --el-button-border-color: var(--accent-btn-border);
   --el-button-hover-bg-color: var(--accent-btn-hover);
-  --el-button-hover-border-color: var(--accent-btn-border);
+  --el-button-hover-border-color: var(--accent-btn-hover);
   --el-button-active-bg-color: var(--accent-btn-hover);
-  --el-button-active-border-color: var(--accent);
+  --el-button-active-border-color: var(--accent-btn-hover);
   --el-button-text-color: var(--accent-btn-text);
   --el-button-hover-text-color: var(--accent-btn-text);
   --el-button-active-text-color: var(--accent-btn-text);
@@ -131,27 +150,54 @@ html.dark {
   box-shadow: var(--shadow-btn-primary);
 }
 
+.el-button.is-disabled:not(.is-text):not(.is-link),
+.el-button.is-disabled:not(.is-text):not(.is-link):hover,
+.el-button.is-disabled:not(.is-text):not(.is-link):focus {
+  --el-button-disabled-bg-color: #f6f4ee;
+  --el-button-disabled-border-color: rgba(24, 26, 24, 0.20);
+  --el-button-disabled-text-color: #6b706b;
+  background: #f6f4ee !important;
+  border: 1px solid rgba(24, 26, 24, 0.20) !important;
+  color: #6b706b !important;
+  opacity: 1 !important;
+  box-shadow: none !important;
+}
+
+html.dark .el-button.is-disabled:not(.is-text):not(.is-link),
+html.dark .el-button.is-disabled:not(.is-text):not(.is-link):hover,
+html.dark .el-button.is-disabled:not(.is-text):not(.is-link):focus {
+  --el-button-disabled-bg-color: #181d23;
+  --el-button-disabled-border-color: rgba(255, 255, 255, 0.16);
+  --el-button-disabled-text-color: #a3aebc;
+  background: #181d23 !important;
+  border: 1px solid rgba(255, 255, 255, 0.16) !important;
+  color: #a3aebc !important;
+}
+
 .el-button--primary.is-text,
-.el-button--primary.is-link,
-.el-button--primary.is-plain {
+.el-button--primary.is-link {
+  font-weight: 500;
   --el-button-text-color: var(--accent);
   --el-button-hover-text-color: var(--accent-hover);
   --el-button-active-text-color: var(--accent-hover);
 }
 
 .el-button--primary.is-plain {
-  --el-button-bg-color: var(--bg-surface);
+  font-weight: 500;
+  --el-button-bg-color: var(--btn-bg);
   --el-button-border-color: var(--btn-border);
   --el-button-text-color: var(--text-1);
-  --el-button-hover-bg-color: var(--bg-subtle);
+  --el-button-hover-bg-color: var(--btn-hover-bg);
   --el-button-hover-border-color: var(--btn-hover-border);
   --el-button-hover-text-color: var(--text-1);
   background: var(--btn-bg);
+  border-color: var(--btn-border);
   box-shadow: var(--shadow-btn);
 }
 
 .el-button--primary.is-plain:hover {
   background: var(--btn-hover-bg);
+  border-color: var(--btn-hover-border);
   box-shadow: var(--shadow-btn-hover);
 }
 
@@ -162,10 +208,51 @@ html.dark {
   --el-button-hover-border-color: color-mix(in srgb, var(--danger-fill) 88%, #000);
 }
 
+.el-radio-group:has(.el-radio-button) {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  gap: 2px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-btn);
+  background: var(--bg-elevated);
+}
+
 .el-radio-button {
-  --el-radio-button-checked-bg-color: var(--accent-btn-bg);
-  --el-radio-button-checked-border-color: var(--accent-btn-border);
-  --el-radio-button-checked-text-color: var(--accent-btn-text);
+  --el-radio-button-checked-bg-color: var(--bg-surface);
+  --el-radio-button-checked-border-color: var(--border-strong);
+  --el-radio-button-checked-text-color: var(--text-1);
+}
+
+.el-radio-button__inner {
+  border: 0 !important;
+  border-radius: var(--r-chip) !important;
+  background: transparent;
+  color: var(--text-2);
+  font-weight: 500;
+  box-shadow: none !important;
+}
+
+.el-radio-button__inner:hover {
+  color: var(--text-1);
+}
+
+.el-radio-button.is-active .el-radio-button__inner {
+  background: var(--bg-surface) !important;
+  color: var(--text-1) !important;
+  font-weight: 600;
+  box-shadow: inset 0 0 0 1px var(--border-strong), 0 1px 2px rgba(24, 26, 24, 0.06) !important;
+}
+
+html.dark .el-radio-button.is-active .el-radio-button__inner {
+  background: #28303a !important;
+  color: #f4f6f8 !important;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.16) !important;
+}
+
+.el-radio__inner {
+  border-color: var(--border-strong);
+  background: var(--bg-surface);
 }
 
 .el-button.is-text {
@@ -176,14 +263,14 @@ html.dark {
 .el-textarea__inner,
 .el-select__wrapper {
   border-radius: var(--r-input);
-  box-shadow: 0 0 0 1px var(--border) inset;
+  box-shadow: 0 0 0 1px var(--border-strong) inset;
   background: var(--bg-surface);
   transition: box-shadow var(--dur-fast), background-color var(--dur-fast);
 }
 
 .el-input__wrapper:hover,
 .el-select__wrapper:hover {
-  box-shadow: 0 0 0 1px var(--border-strong) inset;
+  box-shadow: 0 0 0 1px var(--btn-hover-border) inset;
 }
 
 .el-input__wrapper.is-focus,
@@ -194,6 +281,19 @@ html.dark {
 .el-input-number--small .el-input__wrapper {
   padding-left: 8px;
   padding-right: 28px;
+}
+
+.el-input-number.is-controls-right .el-input-number__increase,
+.el-input-number.is-controls-right .el-input-number__decrease {
+  background: transparent;
+  border-color: var(--border);
+  color: var(--text-3);
+}
+
+.el-input-number.is-controls-right .el-input-number__increase:hover,
+.el-input-number.is-controls-right .el-input-number__decrease:hover {
+  background: var(--bg-subtle);
+  color: var(--text-1);
 }
 
 .el-table {
@@ -242,8 +342,8 @@ html.dark {
 }
 
 .el-dialog {
-  border: 1px solid var(--border);
-  border-radius: var(--r-card);
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
   background: var(--bg-surface);
   box-shadow: var(--shadow-pop);
 }
@@ -285,10 +385,15 @@ html.dark {
 }
 
 .el-checkbox {
-  --el-checkbox-checked-bg-color: var(--accent-btn-bg);
-  --el-checkbox-checked-input-border-color: var(--accent-btn-border);
-  --el-checkbox-checked-icon-color: var(--accent-btn-text);
+  --el-checkbox-checked-bg-color: var(--accent);
+  --el-checkbox-checked-input-border-color: var(--accent);
+  --el-checkbox-checked-icon-color: #ffffff;
   --el-checkbox-checked-text-color: var(--text-1);
+}
+
+.el-checkbox__inner {
+  border-radius: 3px;
+  border-color: var(--border-strong);
 }
 
 .el-message-box {

@@ -159,20 +159,11 @@ function askNodeWithAi(node: GNode, mode: 'ask' | 'rewrite' | 'exercise') {
       brief: node.brief,
       pages: [...node.pages],
     }
-    assistant.openWithMention(mention, {
-      mode,
-      ...(mode === 'exercise'
-        ? {
-            preset: 'graduate',
-            prompt: '帮我生成一些跟这个知识点相关的更难的题目，主要是面向研究生的。',
-          }
-        : mode === 'rewrite'
-          ? {
-              target: 'script',
-              prompt: '把这部分对应页面的口播讲稿改写得更详细直观一些，补充一个直观类比。',
-            }
-          : {}),
-    })
+    assistant.openWithMention(mention, { mode, replaceMentions: true })
+    if (mode === 'ask') {
+      if (node.chapterId && live.currentId !== node.chapterId) void live.selectCourse(node.chapterId)
+      void router.push('/ask')
+    }
     return
   }
   if (node.kind === 'chapter' && node.chapterId) {
@@ -185,8 +176,12 @@ function askNodeWithAi(node: GNode, mode: 'ask' | 'rewrite' | 'exercise') {
         chapterId: node.chapterId,
         chapterTitle: chLabel,
       },
-      { mode },
+      { mode, replaceMentions: true },
     )
+    if (mode === 'ask') {
+      if (live.currentId !== node.chapterId) void live.selectCourse(node.chapterId)
+      void router.push('/ask')
+    }
   }
 }
 
@@ -1515,31 +1510,43 @@ function buildExpandAllCourseScene(top: GNode, pal: readonly string[]): RadialSc
   let maxDepth = 1
   let leafPointCount = 0
 
-  const assignSlots = (node: GNode) => {
+  const assignSlotsFor = (node: GNode, start: number): number => {
+    let cur = start
     if (node.depth > maxDepth) maxDepth = node.depth
     if (!node.children.length) {
-      leafSlotMap.set(node.id, cursor)
-      cursor += 1
+      leafSlotMap.set(node.id, cur)
       if (node.kind === 'point') leafPointCount += 1
-      return
+      return cur + 1
     }
     node.children.forEach((child, idx) => {
-      assignSlots(child)
-      if (node.depth === 1 && idx < node.children.length - 1) cursor += SECTION_GAP
-      if (node.depth === 0) cursor += CHAPTER_GAP
+      cur = assignSlotsFor(child, cur)
+      if (node.depth === 1 && idx < node.children.length - 1) cur += SECTION_GAP
     })
+    return cur
   }
-  assignSlots(top)
+
+  const chapterSpans: { ch: GNode; start: number; count: number }[] = []
+  top.children.forEach((ch) => {
+    const start = cursor
+    const end = assignSlotsFor(ch, start)
+    chapterSpans.push({ ch, start, count: Math.max(1, end - start) })
+    cursor = end + CHAPTER_GAP
+  })
 
   // If course has no extracted points yet, fall back to clean 2-ring hemisphere view
   if (leafPointCount === 0 || maxDepth <= 2) {
     return buildExpandAllTwoRingScene(top, pal, 'course')
   }
 
+  const isTwoChapters = top.children.length === 2
+  const maxHalfSlots = isTwoChapters ? Math.max(chapterSpans[0].count, chapterSpans[1].count) : 0
+  const MAX_HEMI_ARC = (158 * Math.PI) / 180
+  const MIN_HEMI_ARC = (106 * Math.PI) / 180
   const totalSlots = Math.max(8, cursor)
   const startAngle = -Math.PI / 2 + 0.08
-  const slotToTheta = (s: number) => startAngle + (s / totalSlots) * Math.PI * 2
-  const rOuter = Math.max(304, Math.ceil((totalSlots * 15.6) / (2 * Math.PI)))
+  const rOuter = isTwoChapters
+    ? Math.max(312, Math.ceil((maxHalfSlots * 18.5) / MAX_HEMI_ARC))
+    : Math.max(304, Math.ceil((totalSlots * 15.6) / (2 * Math.PI)))
 
   const radiiByDepth: Record<number, number> = { 0: R0 }
   if (maxDepth <= 3) {
@@ -1556,9 +1563,9 @@ function buildExpandAllCourseScene(top: GNode, pal: readonly string[]): RadialSc
 
   const thetaMap = new Map<string, number>()
   const spanMap = new Map<string, [number, number]>()
-  const computeThetas = (node: GNode): [number, number] => {
+  const computeThetas = (node: GNode, toTheta: (s: number) => number): [number, number] => {
     if (!node.children.length) {
-      const t = slotToTheta(leafSlotMap.get(node.id) ?? 0)
+      const t = toTheta(leafSlotMap.get(node.id) ?? 0)
       thetaMap.set(node.id, t)
       spanMap.set(node.id, [t, t])
       return [t, t]
@@ -1566,7 +1573,7 @@ function buildExpandAllCourseScene(top: GNode, pal: readonly string[]): RadialSc
     let lo = Infinity
     let hi = -Infinity
     node.children.forEach((child) => {
-      const [cLo, cHi] = computeThetas(child)
+      const [cLo, cHi] = computeThetas(child, toTheta)
       if (cLo < lo) lo = cLo
       if (cHi > hi) hi = cHi
     })
@@ -1575,7 +1582,22 @@ function buildExpandAllCourseScene(top: GNode, pal: readonly string[]): RadialSc
     spanMap.set(node.id, [lo, hi])
     return [lo, hi]
   }
-  top.children.forEach((ch) => computeThetas(ch))
+
+  if (isTwoChapters) {
+    // 两章时严格分居左右两侧（右 0° / 左 180°），避免单章跨过半圆产生绕中心长弧线
+    chapterSpans.forEach(({ ch, start, count }, idx) => {
+      const center = idx === 0 ? 0 : Math.PI
+      const arc = Math.min(MAX_HEMI_ARC, Math.max(MIN_HEMI_ARC, (count / maxHalfSlots) * MAX_HEMI_ARC))
+      const a0 = center - arc / 2
+      const denom = Math.max(1, count - 1)
+      const toTheta = (s: number) => (count <= 1 ? center : a0 + ((s - start) / denom) * arc)
+      computeThetas(ch, toTheta)
+      thetaMap.set(ch.id, center)
+    })
+  } else {
+    const slotToTheta = (s: number) => startAngle + (s / totalSlots) * Math.PI * 2
+    top.children.forEach((ch) => computeThetas(ch, slotToTheta))
+  }
 
   const ringsMap = new Map<number, RadialRingNode[]>()
   for (let d = 1; d <= maxDepth; d++) ringsMap.set(d, [])
@@ -3161,20 +3183,9 @@ onBeforeUnmount(() => {
           </div>
           <div class="p-ai-bar">
             <el-button size="small" plain @click="askNodeWithAi(selected, 'ask')">
-              <AppIcon name="sparkles" :size="12" /> @ 问 AI
+              <AppIcon name="messages" :size="12" /> 去自由提问
             </el-button>
-            <el-button
-              v-if="selected.pages.length"
-              size="small"
-              plain
-              @click="askNodeWithAi(selected, 'rewrite')"
-            >
-              <AppIcon name="pencil" :size="12" /> @ 改写讲稿
-            </el-button>
-            <el-button size="small" type="primary" plain @click="askNodeWithAi(selected, 'exercise')">
-              <AppIcon name="wand" :size="12" /> AI 出难题
-            </el-button>
-            <el-button size="small" plain @click="openAiEditNode(selected)">
+            <el-button size="small" type="primary" plain @click="openAiEditNode(selected)">
               <AppIcon name="network" :size="12" /> AI 修改 / 拓展节点
             </el-button>
           </div>
@@ -3437,7 +3448,6 @@ onBeforeUnmount(() => {
           <div class="and-prev-head">
             <span class="chip chip--ok">{{ ACTION_BADGE[aiEditPreview.action] ?? '修改预览' }}</span>
             <span class="and-summary">{{ aiEditPreview.summary }}</span>
-            <span v-if="aiEditPreview.costCny > 0" class="muted num">约 ¥{{ aiEditPreview.costCny.toFixed(4) }}</span>
           </div>
 
           <div class="and-diff-grid">
@@ -4571,11 +4581,10 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   gap: 5px;
-  padding: 8px 10px;
+  padding: 9px 11px;
   border: 1px solid var(--border);
-  border-left: 3px solid color-mix(in srgb, var(--accent) 52%, var(--border));
   border-radius: var(--r-btn);
-  background: var(--bg-app);
+  background: var(--bg-elevated);
 }
 
 .qd-meta {

@@ -868,6 +868,8 @@ export interface ImportedFile {
 
 export type QuestionType = 'single' | 'multiple' | 'judge' | 'blank' | 'short'
 
+export type ExerciseDifficulty = '易' | '中' | '难'
+
 export interface Question {
   id: string
   type: QuestionType
@@ -876,6 +878,8 @@ export interface Question {
   /** 单选、判断是一个字母，多选是字母数组，填空是答案数组，简答是参考答案文本 */
   answer: string | string[]
   explanation: string
+  /** 题目难易度（对应学习通导出「难易度」/「难易程度」） */
+  difficulty?: ExerciseDifficulty | ''
   knowledge_points: string[]
   /** `knowledge_points` 对到知识图谱上的知识点（后端 `exercises.resolve_points`）；这一章还没生成知识点时没有这个字段 */
   graph_points?: GraphPoint[]
@@ -1075,7 +1079,6 @@ export interface AssistantDraftQuestion extends Question {
   draftId: string
   chapterId: string
   chapterTitle?: string
-  difficulty?: string
   imported?: boolean
 }
 
@@ -1108,6 +1111,15 @@ export interface AssistantMessage {
   drafts: Array<AssistantDraftQuestion | AssistantScriptDraft>
   costCny: number
   createdAt: number
+}
+
+export interface AssistantSession {
+  scope: string
+  chapterId: string
+  title: string
+  mode: AssistantMode
+  messageCount: number
+  updatedAt: number
 }
 
 export interface AssistantRewriteResult {
@@ -1389,10 +1401,32 @@ export const api = {
       pointQuotas?: PointExerciseQuota[]
       stylePreset?: ExerciseStylePreset
       customPrompt?: string
+      difficulty?: ExerciseDifficulty | ''
+      mentions?: MentionItem[]
     },
   ) => post<ExerciseGenerateResult>(`/api/courses/${encodeURIComponent(id)}/exercises/generate`, payload, 300000),
   updateQuestion: (id: string, qid: string, patch: Record<string, unknown>) =>
     post<ExerciseSet>(`/api/courses/${encodeURIComponent(id)}/exercises/${qid}`, patch),
+  aiEditQuestion: (
+    id: string,
+    qid: string,
+    payload: {
+      instruction: string
+      current?: {
+        question: string
+        options?: Record<string, string>
+        answer?: string | string[]
+        explanation?: string
+        difficulty?: ExerciseDifficulty | ''
+        page?: number
+      }
+    },
+  ) =>
+    post<{ ok: boolean; question: Question }>(
+      `/api/courses/${encodeURIComponent(id)}/exercises/${encodeURIComponent(qid)}/ai-edit`,
+      payload,
+      90000,
+    ),
   reviewAllQuestions: (id: string, reviewed: boolean, ids?: string[]) =>
     post<ExerciseSet>(
       `/api/courses/${encodeURIComponent(id)}/exercises/review-all`,
@@ -1549,6 +1583,19 @@ export const api = {
     const suffix = qs.toString() ? `?${qs.toString()}` : ''
     return get<MentionCatalog>(`/api/assistant/mentions${suffix}`)
   },
+  assistantSessions: (chapterId?: string, mode?: AssistantMode | '') => {
+    const qs = new URLSearchParams()
+    if (chapterId) qs.set('chapter', chapterId)
+    if (mode) qs.set('mode', mode)
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return get<{ sessions: AssistantSession[] }>(`/api/assistant/sessions${suffix}`)
+  },
+  assistantDeleteSessions: (scopes: string[]) =>
+    post<{ ok: boolean; deleted: number }>('/api/assistant/sessions/delete', { scopes }),
+  assistantDeleteMessages: (ids: string[]) =>
+    post<{ ok: boolean; deleted: number }>('/api/assistant/messages/delete', { ids }),
+  exercisesBatchDelete: (items: Array<{ chapterId: string; id: string }>) =>
+    post<{ ok: boolean; deleted: number }>('/api/exercises/batch-delete', { items }),
   assistantHistory: (scope: string) =>
     get<{ scope: string; messages: AssistantMessage[] }>(`/api/assistant/history?scope=${encodeURIComponent(scope)}`),
   assistantClearHistory: (scope: string) =>

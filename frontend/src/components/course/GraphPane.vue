@@ -571,6 +571,14 @@ function measureTextWidth(text: string, size: number, weight: number | string = 
   return Math.ceil([...text].reduce((w, ch) => w + (isWideChar(ch) ? size : size * 0.68), 0))
 }
 
+const R = { course: 11, chapter: 8, section: 6, point: 4 } as const
+
+/** 节点文字实际宽度（用于树形布局左侧留白） */
+const FONT = { course: 18, chapter: 16, section: 14, point: 14 } as const
+function labelWidth(n: GNode): number {
+  return measureTextWidth(n.label, FONT[n.kind], 700)
+}
+
 interface RadialBox {
   x: number
   y: number
@@ -950,8 +958,8 @@ function resolveExpandAllRing1Labels(
   const obstacles: RadialBox[] = []
   ring1Nodes.forEach((n) => obstacles.push({ x: n.x - 16, y: n.y - 16, w: 32, h: 32 }))
   ring2Nodes.forEach((n) => {
+    obstacles.push({ x: n.x - 10, y: n.y - 10, w: 20, h: 20 })
     if (n.labelMode === 'radial-in') {
-      obstacles.push({ x: n.x - 10, y: n.y - 10, w: 20, h: 20 })
       const lblW = measureTextWidth(n.label, 11.5, 600)
       const rNode = Math.hypot(n.x, n.y)
       for (let step = 0; step <= 9; step++) {
@@ -962,7 +970,9 @@ function resolveExpandAllRing1Labels(
       }
       return
     }
-    obstacles.push(n.labelPos.box)
+    if (n.labelMode === 'horizontal') {
+      obstacles.push(n.labelPos.box)
+    }
   })
 
   const curvePts: { x: number; y: number }[] = []
@@ -970,7 +980,11 @@ function resolveExpandAllRing1Labels(
     sampleCubic(e.x1, e.y1, e.c1x, e.c1y, e.c2x, e.c2y, e.x2, e.y2, [0.2, 0.45, 0.7]).forEach((pt) => curvePts.push(pt))
   })
 
-  const hasRadialR2 = ring2Nodes.some((n) => n.labelMode === 'radial-in')
+  const hasRadialR2 = ring2Nodes.some((n) => n.labelMode === 'radial-in' || n.labelMode === 'radial-out')
+  const r2HasInByParent = new Set<string>()
+  ring2Nodes.forEach((n) => {
+    if (n.labelMode === 'radial-in') r2HasInByParent.add(n.parentId)
+  })
   const placed: RadialLabelPos[] = []
   ring1Nodes.forEach((n) => {
     const w = measureTextWidth(n.label, 13, 680) + 8
@@ -979,30 +993,45 @@ function resolveExpandAllRing1Labels(
     const sin = Math.sin(n.theta)
     const nearVert = Math.abs(cos) < 0.35
     const inAnchor: 'start' | 'middle' | 'end' = nearVert ? 'middle' : cos > 0 ? 'end' : 'start'
+    const outAnchor: 'start' | 'end' = n.side > 0 ? 'start' : 'end'
+    const childHasRadialIn = r2HasInByParent.has(n.id)
 
     const cands: { dx: number; dy: number; anchor: 'start' | 'middle' | 'end' }[] = hasRadialR2
-      ? [
-          { dx: nearVert ? 0 : -cos * 14, dy: -sin * 16, anchor: inAnchor },
-          { dx: 0, dy: sin >= 0 ? -18 : 18, anchor: 'middle' },
-          { dx: -n.side * 15, dy: sin >= 0 ? -14 : 14, anchor: n.side > 0 ? 'end' : 'start' },
-          { dx: -n.side * 15, dy: sin >= 0 ? 14 : -14, anchor: n.side > 0 ? 'end' : 'start' },
-          { dx: -n.side * 16, dy: 0, anchor: n.side > 0 ? 'end' : 'start' },
-          { dx: -sin * 16, dy: cos * 16, anchor: inAnchor },
-          { dx: sin * 16, dy: -cos * 16, anchor: inAnchor },
-          { dx: -cos * 28, dy: -sin * 30, anchor: inAnchor },
-          { dx: -cos * 28, dy: -sin * 30, anchor: 'middle' },
-          { dx: -cos * 36, dy: -sin * 38, anchor: inAnchor },
-          { dx: -cos * 36, dy: -sin * 38, anchor: 'middle' },
-          { dx: 0, dy: sin >= 0 ? -32 : 32, anchor: 'middle' },
-          { dx: n.side * 12, dy: -sin * 15, anchor: n.side > 0 ? 'start' : 'end' },
-          { dx: n.side * 12, dy: sin >= 0 ? -15 : 15, anchor: n.side > 0 ? 'start' : 'end' },
-          { dx: 0, dy: sin >= 0 ? 18 : -18, anchor: 'middle' },
-        ]
+      ? childHasRadialIn
+        ? [
+            { dx: nearVert ? 0 : -cos * 14, dy: -sin * 16, anchor: inAnchor },
+            { dx: 0, dy: sin >= 0 ? -18 : 18, anchor: 'middle' },
+            { dx: -n.side * 15, dy: sin >= 0 ? -14 : 14, anchor: n.side > 0 ? 'end' : 'start' },
+            { dx: -n.side * 15, dy: sin >= 0 ? 14 : -14, anchor: n.side > 0 ? 'end' : 'start' },
+            { dx: -n.side * 16, dy: 0, anchor: n.side > 0 ? 'end' : 'start' },
+            { dx: -sin * 16, dy: cos * 16, anchor: inAnchor },
+            { dx: sin * 16, dy: -cos * 16, anchor: inAnchor },
+            { dx: -cos * 28, dy: -sin * 30, anchor: inAnchor },
+            { dx: -cos * 28, dy: -sin * 30, anchor: 'middle' },
+            { dx: -cos * 36, dy: -sin * 38, anchor: inAnchor },
+            { dx: -cos * 36, dy: -sin * 38, anchor: 'middle' },
+            { dx: 0, dy: sin >= 0 ? -32 : 32, anchor: 'middle' },
+            { dx: n.side * 12, dy: 0, anchor: outAnchor },
+            { dx: n.side * 12, dy: -sin * 15, anchor: outAnchor },
+            { dx: n.side * 12, dy: sin >= 0 ? -15 : 15, anchor: outAnchor },
+            { dx: 0, dy: sin >= 0 ? 18 : -18, anchor: 'middle' },
+          ]
+        : [
+            { dx: n.side * 13, dy: 0, anchor: outAnchor },
+            { dx: 0, dy: sin >= 0 ? -18 : 18, anchor: 'middle' },
+            { dx: n.side * 12, dy: sin >= 0 ? -14 : 14, anchor: outAnchor },
+            { dx: n.side * 12, dy: sin >= 0 ? 14 : -14, anchor: outAnchor },
+            { dx: 0, dy: sin >= 0 ? 18 : -18, anchor: 'middle' },
+            { dx: nearVert ? 0 : -cos * 14, dy: -sin * 16, anchor: inAnchor },
+            { dx: -n.side * 15, dy: 0, anchor: n.side > 0 ? 'end' : 'start' },
+            { dx: -n.side * 15, dy: sin >= 0 ? -14 : 14, anchor: n.side > 0 ? 'end' : 'start' },
+            { dx: -n.side * 15, dy: sin >= 0 ? 14 : -14, anchor: n.side > 0 ? 'end' : 'start' },
+          ]
       : [
-          { dx: n.side * 6, dy: -20, anchor: n.side > 0 ? 'start' : 'end' },
+          { dx: n.side * 6, dy: -20, anchor: outAnchor },
           { dx: 0, dy: -21, anchor: 'middle' },
           { dx: -n.side * 6, dy: -20, anchor: n.side > 0 ? 'end' : 'start' },
-          { dx: n.side * 6, dy: 21, anchor: n.side > 0 ? 'start' : 'end' },
+          { dx: n.side * 6, dy: 21, anchor: outAnchor },
           { dx: 0, dy: 22, anchor: 'middle' },
           { dx: -n.side * 12, dy: -20, anchor: n.side > 0 ? 'end' : 'start' },
           { dx: -n.side * 16, dy: 0, anchor: n.side > 0 ? 'end' : 'start' },
@@ -1549,16 +1578,20 @@ function buildExpandAllCourseScene(top: GNode, pal: readonly string[]): RadialSc
     : Math.max(304, Math.ceil((totalSlots * 15.6) / (2 * Math.PI)))
 
   const radiiByDepth: Record<number, number> = { 0: R0 }
+  const r1Target = Math.max(138, Math.min(168, 118 + top.children.length * 4))
   if (maxDepth <= 3) {
-    radiiByDepth[3] = rOuter
-    radiiByDepth[2] = Math.max(242, rOuter - 114)
-    radiiByDepth[1] = Math.max(124, Math.min(152, radiiByDepth[2] - 134))
+    const r2 = Math.max(r1Target + 144, rOuter - 114)
+    radiiByDepth[1] = r1Target
+    radiiByDepth[2] = r2
+    radiiByDepth[3] = Math.max(rOuter, r2 + 114)
   } else {
     radiiByDepth[maxDepth] = rOuter
     for (let d = maxDepth - 1; d >= 1; d--) {
-      radiiByDepth[d] = Math.max(114 + (d - 1) * 95, radiiByDepth[d + 1] - 114)
+      radiiByDepth[d] = Math.max(r1Target + (d - 1) * 112, radiiByDepth[d + 1] - 114)
     }
+    radiiByDepth[maxDepth] = Math.max(rOuter, (radiiByDepth[maxDepth - 1] ?? rOuter) + 114)
   }
+  const effectiveOuter = radiiByDepth[maxDepth] ?? rOuter
   const maxSecW = Math.max(82, (radiiByDepth[2] ?? 242) - (radiiByDepth[1] ?? 144) - 24)
 
   const thetaMap = new Map<string, number>()
@@ -1618,9 +1651,8 @@ function buildExpandAllCourseScene(top: GNode, pal: readonly string[]): RadialSc
       const isLeaf = !node.children.length
 
       let labelMode: 'horizontal' | 'radial-in' | 'radial-out' = 'horizontal'
-      if (d === 2) labelMode = 'radial-in'
-      else if (d >= 3 && isLeaf) labelMode = 'radial-out'
-      else if (d >= 3) labelMode = 'radial-in'
+      if (d >= 2 && isLeaf) labelMode = 'radial-out'
+      else if (d >= 2) labelMode = 'radial-in'
 
       const dispLabel = labelMode === 'radial-in' ? trimToWidth(node.label, maxSecW, 11.5, 600) : node.label
 
@@ -1707,7 +1739,7 @@ function buildExpandAllCourseScene(top: GNode, pal: readonly string[]): RadialSc
 
   const rings: RadialRing[] = []
   for (let d = 1; d <= maxDepth; d++) {
-    rings.push({ depth: d, r: radiiByDepth[d] ?? rOuter, nodes: ringsMap.get(d) ?? [], isOuterFresh: false })
+    rings.push({ depth: d, r: radiiByDepth[d] ?? effectiveOuter, nodes: ringsMap.get(d) ?? [], isOuterFresh: false })
   }
 
   const sectors: RadialSector[] = []
@@ -1720,18 +1752,18 @@ function buildExpandAllCourseScene(top: GNode, pal: readonly string[]): RadialSc
       key: `asec-${ch.id}`,
       groupId: ch.id,
       color: chColor,
-      nebulaD: buildAnnularSector(R0 + 10, rOuter - 8, aMin - 0.014, aMax + 0.014),
+      nebulaD: buildAnnularSector(R0 + 10, effectiveOuter - 8, aMin - 0.014, aMax + 0.014),
       arcD:
         aMax - aMin > 0.01
-          ? `M ${(Math.cos(aMin) * rOuter).toFixed(2)} ${(Math.sin(aMin) * rOuter).toFixed(2)} A ${rOuter} ${rOuter} 0 ${aMax - aMin > Math.PI ? 1 : 0} 1 ${(Math.cos(aMax) * rOuter).toFixed(2)} ${(Math.sin(aMax) * rOuter).toFixed(2)}`
+          ? `M ${(Math.cos(aMin) * effectiveOuter).toFixed(2)} ${(Math.sin(aMin) * effectiveOuter).toFixed(2)} A ${effectiveOuter} ${effectiveOuter} 0 ${aMax - aMin > Math.PI ? 1 : 0} 1 ${(Math.cos(aMax) * effectiveOuter).toFixed(2)} ${(Math.sin(aMax) * effectiveOuter).toFixed(2)}`
           : '',
     })
   })
 
-  let rawMinX = -(rOuter + 24)
-  let rawMaxX = rOuter + 24
-  let rawMinY = -(rOuter + 24)
-  let rawMaxY = rOuter + 24
+  let rawMinX = -(effectiveOuter + 24)
+  let rawMaxX = effectiveOuter + 24
+  let rawMinY = -(effectiveOuter + 24)
+  let rawMaxY = effectiveOuter + 24
 
   allNodes.forEach((n) => {
     if (n.labelMode === 'radial-out') {
@@ -1752,14 +1784,14 @@ function buildExpandAllCourseScene(top: GNode, pal: readonly string[]): RadialSc
     isExpandAll: true,
     R0,
     maxVisibleRing: maxDepth,
-    outerR: rOuter,
+    outerR: effectiveOuter,
     coreTitleLines,
     coreSub: `${top.children.length} 章 · ${leafPointCount} 点`,
     sectors,
     rings,
     allNodes,
     edges,
-    stars: makeStarDust(rOuter),
+    stars: makeStarDust(effectiveOuter),
     minX: -halfX,
     maxX: halfX,
     minY: rawMinY - 18,
@@ -2153,14 +2185,6 @@ function onPointerUp() {
 }
 
 /* ------------------------------------------------------------ 画 */
-
-const R = { course: 11, chapter: 8, section: 6, point: 4 } as const
-
-/** 节点文字实际宽度（用于树形布局左侧留白） */
-const FONT = { course: 18, chapter: 16, section: 14, point: 14 } as const
-function labelWidth(n: GNode): number {
-  return measureTextWidth(n.label, FONT[n.kind], 700)
-}
 
 function edgePath(n: GNode): string {
   const p = n.parent

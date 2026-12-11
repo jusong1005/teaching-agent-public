@@ -1401,8 +1401,8 @@ async function run(kind: string, opts: { withTime?: boolean } = {}) {
  */
 const mediaLabel = computed(() => {
   const a = live.currentCourse?.artifacts
-  if ((a?.knowledgeVideos ?? 0) > 0 || a?.video) return '重新生成音视频'
-  if (a?.clips) return '继续生成音视频'
+  if ((a?.knowledgeVideos ?? 0) > 0 || a?.video) return '重做音视频'
+  if (a?.clips) return '继续音视频'
   return '生成音视频'
 })
 
@@ -2823,13 +2823,14 @@ async function stop() {
 }
 
 .gen-sub-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  display: flex;
+  flex-wrap: wrap;
   gap: 8px;
 }
 
 .gen-sub-grid :deep(.el-button) {
-  width: 100%;
+  flex: 1 1 120px;
+  min-width: fit-content;
   margin-left: 0;
 }
 

@@ -336,7 +336,7 @@ function onExamCreated(exam: ExamItem, list: ExamItem[], inventory: ExamInventor
   examInventory.value = inventory
   selectedExamId.value = exam.id
   examCreating.value = false
-  if (autoCollapsedExamEmpty.value && list.length > 0) {
+  if ((autoCollapsedExamEmpty.value || list.length === 1) && list.length > 0) {
     autoCollapsedExamEmpty.value = false
     sideOpen.value = true
   }
@@ -415,12 +415,13 @@ const pageSub = computed(() => {
       <button
         type="button"
         class="side-toggle"
-        :class="{ on: sideOpen }"
+        :class="{ on: sideOpen, 'side-toggle--labeled': tab === 'exams' }"
         :aria-expanded="sideOpen"
         :title="tab === 'exams' ? (sideOpen ? '收起试卷清单' : '展开试卷清单') : (sideOpen ? '收起章节目录' : '展开章节目录')"
         @click="toggleSide"
       >
         <AppIcon name="panel" :size="15" />
+        <span v-if="tab === 'exams'">试卷清单<template v-if="exams.length"> · {{ exams.length }}</template></span>
       </button>
     </template>
 
@@ -583,6 +584,17 @@ const pageSub = computed(() => {
   color: var(--text-2);
   cursor: pointer;
   transition: background-color var(--dur-fast), border-color var(--dur-fast), color var(--dur-fast), box-shadow var(--dur-fast);
+}
+
+.side-toggle--labeled {
+  width: auto;
+  padding: 0 10px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  white-space: nowrap;
 }
 
 .side-toggle:hover {

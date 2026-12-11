@@ -919,6 +919,9 @@ async function saveMeta() {
         </span>
       </div>
       <div class="paper-bar-ops">
+        <el-button size="small" @click="emit('openCreate')">
+          <AppIcon name="plus" :size="13" /> 新建试卷
+        </el-button>
         <el-button size="small" @click="openMetaEdit">
           <AppIcon name="pencil" :size="13" /> 编辑卷头
         </el-button>

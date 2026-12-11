@@ -146,6 +146,29 @@ class TestSessionsAndBatchDeleteApi(ServerTestCase):
         r_ch2 = self.client.get("/api/assistant/sessions?chapter=第2章")
         self.assertEqual(len(r_ch2.get_json()["sessions"]), 1)
 
+    def test_assistant_session_rename_pin_and_export(self):
+        store_mod.add_assistant_message("ch:第1章::a", "user", "旧问题", mode="ask")
+        store_mod.add_assistant_message("ch:第1章::a", "assistant", "旧回答", mode="ask")
+        store_mod.add_assistant_message("ch:第1章::b", "user", "新问题", mode="ask")
+
+        r_meta = self.client.post(
+            "/api/assistant/sessions/meta",
+            json={"scope": "ch:第1章::a", "title": "重点延伸笔记", "pinned": True},
+        )
+        self.assertEqual(r_meta.status_code, 200)
+
+        sessions = self.client.get("/api/assistant/sessions?chapter=第1章&mode=ask").get_json()["sessions"]
+        self.assertEqual(sessions[0]["scope"], "ch:第1章::a")
+        self.assertEqual(sessions[0]["title"], "重点延伸笔记")
+        self.assertTrue(sessions[0]["pinned"])
+
+        r_exp = self.client.get("/api/assistant/sessions/export?scope=ch:第1章::a")
+        self.assertEqual(r_exp.status_code, 200)
+        body = r_exp.get_data(as_text=True)
+        self.assertIn("# 重点延伸笔记", body)
+        self.assertIn("旧问题", body)
+        self.assertIn("旧回答", body)
+
     def test_exercises_batch_delete_across_chapters(self):
         c1 = self.out_root / "第1章"
         c2 = self.out_root / "第2章"

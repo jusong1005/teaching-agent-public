@@ -1,10 +1,14 @@
 <script setup lang="ts">
 /** 独立「自由提问」一级页面：左侧按 PPT 隔离 AI 历史记录目录（支持新建与多选删除），右侧大空间问答。 */
-import { computed, onMounted, ref, watch } from 'vue'
-import { ElMessageBox } from 'element-plus'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
 
+import { api, type AssistantSession } from '@/api/client'
 import AppIcon from '@/components/AppIcon.vue'
+import ContextMenu from '@/components/ContextMenu.vue'
 import AiAssistantDrawer from '@/components/assistant/AiAssistantDrawer.vue'
+import { copyText } from '@/lib/desktop'
+import { divider, type MenuEntry } from '@/lib/menu'
 import { makeChapterSessionScope, useAssistantStore } from '@/stores/assistant'
 import { useLiveStore } from '@/stores/live'
 
@@ -112,6 +116,117 @@ async function deleteSelected() {
   }
 }
 
+const menu = reactive({
+  open: false,
+  x: 0,
+  y: 0,
+  session: null as AssistantSession | null,
+})
+
+const menuItems = computed<MenuEntry[]>(() => {
+  const s = menu.session
+  if (!s) return []
+  return [
+    { key: 'rename', label: '重命名', icon: 'pencil' },
+    { key: 'pin', label: s.pinned ? '取消置顶' : '置顶当前会话', icon: s.pinned ? 'pin-off' : 'pin' },
+    divider(),
+    { key: 'copy', label: '复制对话全文', icon: 'copy' },
+    { key: 'export', label: '导出 Markdown', icon: 'download' },
+    divider(),
+    { key: 'delete', label: '删除', icon: 'trash', danger: true },
+  ]
+})
+
+function openSessionMenu(session: AssistantSession, event: MouseEvent) {
+  menu.session = session
+  menu.x = event.clientX
+  menu.y = event.clientY
+  menu.open = true
+}
+
+async function runSessionAction(key: string) {
+  const s = menu.session
+  if (!s) return
+  if (key === 'rename') {
+    try {
+      const { value } = await ElMessageBox.prompt('留空可恢复默认标题', '重命名对话', {
+        inputValue: s.title,
+        inputPlaceholder: '输入新对话标题',
+        confirmButtonText: '确定',
+        cancelButtonText: '取消',
+      })
+      const ok = await assistant.updateSessionMeta(
+        { scope: s.scope, title: (value ?? '').trim() },
+        selectedChapterId.value,
+        'ask',
+      )
+      if (ok) ElMessage.success('已重命名')
+    } catch {
+      /* 取消 */
+    }
+    return
+  }
+  if (key === 'pin') {
+    const nextPinned = !s.pinned
+    const ok = await assistant.updateSessionMeta(
+      { scope: s.scope, pinned: nextPinned },
+      selectedChapterId.value,
+      'ask',
+    )
+    if (ok) ElMessage.success(nextPinned ? '已置顶对话' : '已取消置顶')
+    return
+  }
+  if (key === 'copy') {
+    try {
+      const res = await api.assistantHistory(s.scope)
+      const msgs = res.messages ?? []
+      if (!msgs.length) {
+        ElMessage.info('该对话暂无可复制内容')
+        return
+      }
+      const md = [
+        `# ${s.title}`,
+        '',
+        ...msgs.flatMap((m) => {
+          const text = (m.content || '').trim()
+          if (!text) return []
+          return [m.role === 'user' ? '## 提问' : '## AI 回答', '', text, '']
+        }),
+      ].join('\n').trim()
+      if (await copyText(md)) ElMessage.success('已复制对话全文')
+      else ElMessage.error('复制失败')
+    } catch {
+      ElMessage.error('读取对话失败')
+    }
+    return
+  }
+  if (key === 'export') {
+    const link = document.createElement('a')
+    link.href = api.assistantExportUrl(s.scope)
+    link.download = `${s.title.replace(/[\\/:*?"<>|]+/g, '_') || 'chat'}.md`
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+    return
+  }
+  if (key === 'delete') {
+    try {
+      await ElMessageBox.confirm(`将删除「${s.title}」，删除后不可恢复。`, '删除历史对话', {
+        confirmButtonText: '删除',
+        cancelButtonText: '取消',
+        type: 'warning',
+        confirmButtonClass: 'el-button--danger',
+      })
+    } catch {
+      return
+    }
+    await assistant.deleteSessions([s.scope], selectedChapterId.value, 'ask')
+    if (activeScope.value === s.scope) {
+      activeScope.value = assistant.sessions[0]?.scope || makeChapterSessionScope(selectedChapterId.value)
+    }
+  }
+}
+
 function formatTime(ts: number): string {
   if (!ts) return ''
   const d = new Date(ts * 1000)
@@ -186,8 +301,9 @@ function formatTime(ts: number): string {
           :key="s.scope"
           type="button"
           class="hist-item"
-          :class="{ on: s.scope === activeScope }"
+          :class="{ on: s.scope === activeScope, pinned: Boolean(s.pinned) }"
           @click="selectSession(s.scope)"
+          @contextmenu.prevent="openSessionMenu(s, $event)"
         >
           <input
             v-if="manageMode"
@@ -197,11 +313,21 @@ function formatTime(ts: number): string {
             @click.stop="togglePick(s.scope)"
           />
           <div class="hist-main">
-            <span class="hist-title" :title="s.title">{{ s.title }}</span>
+            <span class="hist-title-row">
+              <AppIcon v-if="s.pinned" name="pin" :size="12" class="hist-pin" />
+              <span class="hist-title" :title="s.title">{{ s.title }}</span>
+            </span>
             <span class="hist-meta num">{{ s.messageCount }} 条 · {{ formatTime(s.updatedAt) }}</span>
           </div>
         </button>
       </div>
+      <ContextMenu
+        v-model:open="menu.open"
+        :x="menu.x"
+        :y="menu.y"
+        :items="menuItems"
+        @select="runSessionAction"
+      />
     </aside>
 
     <main class="ask-main">
@@ -366,7 +492,20 @@ function formatTime(ts: number): string {
   gap: 2px;
 }
 
+.hist-title-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.hist-pin {
+  flex: 0 0 auto;
+  color: var(--accent);
+}
+
 .hist-title {
+  min-width: 0;
   font-size: 13px;
   color: var(--text-1);
   overflow: hidden;

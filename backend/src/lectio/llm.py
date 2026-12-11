@@ -327,6 +327,18 @@ class LLMClient:
         和 `chat` 的差别：不重试（已经吐出去的字收不回来），思考过程不吐。
         用量在最后一个数据块里，收完记账；服务商不给用量时按 0 记。
         """
+        for kind, piece in self.chat_stream_parts(model, messages, temperature=temperature, max_tokens=max_tokens):
+            if kind == "content":
+                yield piece
+
+    def chat_stream_parts(
+        self,
+        model: str,
+        messages: list[dict[str, Any]],
+        temperature: float = 0.3,
+        max_tokens: int = 4096,
+    ) -> Iterator[tuple[str, str]]:
+        """流式对话：依次吐出 `("reasoning" | "content", 片段)`，支持前端展示思考过程。"""
         self.check_budget()
         payload = self._payload(model, messages, temperature, self._budget(max_tokens))
         payload["stream"] = True
@@ -355,10 +367,14 @@ class LLMClient:
                     if chunk.get("usage"):
                         usage = chunk["usage"]
                     for choice in chunk.get("choices") or []:
-                        piece = (choice.get("delta") or {}).get("content") or ""
+                        delta = choice.get("delta") or {}
+                        reasoning = delta.get("reasoning_content") or delta.get("reasoning") or ""
+                        if reasoning:
+                            yield ("reasoning", reasoning)
+                        piece = delta.get("content") or ""
                         if piece:
                             got_text = True
-                            yield piece
+                            yield ("content", piece)
         except urllib.error.HTTPError as e:
             detail = net.redact_secrets(net.read_error_body(e).decode("utf-8", "ignore"))[:400]
             err = ApiError(f"HTTP {e.code}: {detail}")
@@ -374,7 +390,7 @@ class LLMClient:
             raise ApiError("模型返回了空正文")
 
     def _open_stream(self, payload: dict[str, Any]):
-        """发流式请求。个别服务商不认 `stream_options`（HTTP 400），去掉再发一次。"""
+        """发流式请求。个别服务商不认 `stream_options` 或思考开关（HTTP 400）时自动降级重试。"""
         def send(body: dict[str, Any]):
             req = urllib.request.Request(
                 f"{self.base_url}/chat/completions",
@@ -384,12 +400,20 @@ class LLMClient:
                 method="POST")
             return net.safe_urlopen(req, timeout=self.timeout)
 
-        try:
-            return send(payload)
-        except urllib.error.HTTPError as e:
-            if e.code != 400 or "stream_options" not in payload:
-                raise
-            return send({k: v for k, v in payload.items() if k != "stream_options"})
+        current = payload
+        for drop_keys in ((), ("stream_options",), ("thinking", "enable_thinking", "reasoning_effort")):
+            if drop_keys:
+                stripped = {k: v for k, v in current.items() if k not in drop_keys}
+                if len(stripped) == len(current):
+                    continue
+                current = stripped
+            try:
+                return send(current)
+            except urllib.error.HTTPError as e:
+                if e.code != 400:
+                    raise
+                last_err = e
+        raise last_err
 
     # ------------------------------------------------------------ 便捷方法
 

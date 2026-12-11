@@ -372,9 +372,44 @@ const activeModelLabel = computed(() => {
   if (!val) return defaultTextModelLabel.value
   for (const g of modelGroups.value) {
     const hit = g.options.find((o) => o.value === val)
-    if (hit) return `${g.providerName} · ${hit.label}`
+    if (hit) return hit.label
   }
   return defaultTextModelLabel.value
+})
+
+const modelMenuOpen = ref(false)
+const modelQuery = ref('')
+const modelSearchEl = ref<HTMLInputElement | null>(null)
+
+const filteredModelGroups = computed<ModelGroup[]>(() => {
+  const q = modelQuery.value.trim().toLowerCase()
+  if (!q) return modelGroups.value
+  return modelGroups.value
+    .map((g) => {
+      const groupHit = g.providerName.toLowerCase().includes(q)
+      const opts = groupHit ? g.options : g.options.filter((o) => o.label.toLowerCase().includes(q))
+      return { ...g, options: opts }
+    })
+    .filter((g) => g.options.length > 0)
+})
+
+const showDefaultModelOption = computed(() => {
+  const q = modelQuery.value.trim().toLowerCase()
+  return !q || defaultTextModelLabel.value.toLowerCase().includes(q)
+})
+
+function pickModelOption(val: string) {
+  modelSelectValue.value = val
+  modelMenuOpen.value = false
+}
+
+watch(modelMenuOpen, async (open) => {
+  if (!open) {
+    modelQuery.value = ''
+    return
+  }
+  await nextTick()
+  modelSearchEl.value?.focus()
 })
 
 // 若保存的模型所属服务商已删掉或清掉 Key，自动回退默认
@@ -1316,9 +1351,17 @@ function renderMarkdown(raw: string): string {
           <span>已引用：{{ assistant.streamingSources.map((s) => s.label).join('、') }}</span>
         </div>
         <div class="msg-bubble msg-bubble--ai">
+          <details v-if="assistant.streamingReasoning" class="ai-reasoning" :open="!assistant.streamingText">
+            <summary class="ai-reasoning-head">
+              <AppIcon :name="assistant.streamingText ? 'sparkles' : 'loader'" :size="12" :class="{ spin: !assistant.streamingText }" />
+              <span>{{ assistant.streamingText ? '已深度思考' : '正在深度思考…' }}</span>
+            </summary>
+            <div class="ai-reasoning-body">{{ assistant.streamingReasoning }}</div>
+          </details>
           <div v-if="assistant.streamingText" class="md-body" v-html="renderMarkdown(assistant.streamingText)" />
-          <div v-else class="ai-typing muted">
-            <AppIcon name="loader" :size="13" class="spin" /> 正在结合引用上下文思考…
+          <div v-else-if="!assistant.streamingReasoning" class="ai-typing muted">
+            <AppIcon name="loader" :size="13" class="spin" />
+            {{ assistant.deepThinking ? '正在深度思考…' : '正在结合引用上下文思考…' }}
           </div>
         </div>
       </div>
@@ -1449,19 +1492,87 @@ function renderMarkdown(raw: string): string {
         @stop="assistant.stopStreaming()"
       >
         <template #foot-left>
-          <label class="model-pick" title="临时切换本次使用的服务商与模型">
-            <AppIcon name="cpu" :size="13" />
-            <span class="model-label">{{ activeModelLabel }}</span>
-            <AppIcon name="chevron-down" :size="12" class="model-caret" />
-            <select v-model="modelSelectValue" class="model-select-native" aria-label="切换模型">
-              <option value="">{{ defaultTextModelLabel }}</option>
-              <optgroup v-for="g in modelGroups" :key="g.providerId" :label="g.providerName">
-                <option v-for="opt in g.options" :key="opt.value" :value="opt.value">
-                  {{ g.providerName }} · {{ opt.label }}
-                </option>
-              </optgroup>
-            </select>
-          </label>
+          <el-popover
+            v-model:visible="modelMenuOpen"
+            placement="top-start"
+            trigger="click"
+            :width="272"
+            :show-arrow="false"
+            :offset="8"
+            popper-class="ai-model-popover"
+          >
+            <template #reference>
+              <button
+                type="button"
+                class="model-pick"
+                :class="{ open: modelMenuOpen }"
+                title="临时切换本次使用的服务商与模型"
+              >
+                <AppIcon name="cpu" :size="13" />
+                <span class="model-label">{{ activeModelLabel }}</span>
+                <AppIcon name="chevron-down" :size="12" class="model-caret" />
+              </button>
+            </template>
+
+            <div class="mp-wrap">
+              <div class="mp-search">
+                <input
+                  ref="modelSearchEl"
+                  v-model="modelQuery"
+                  type="text"
+                  class="mp-input"
+                  placeholder="搜索模型..."
+                  aria-label="搜索模型"
+                />
+              </div>
+              <div class="mp-list" role="listbox" aria-label="选择模型">
+                <button
+                  v-if="showDefaultModelOption"
+                  type="button"
+                  class="mp-opt"
+                  :class="{ on: !modelSelectValue }"
+                  role="option"
+                  :aria-selected="!modelSelectValue"
+                  @click="pickModelOption('')"
+                >
+                  <span class="mp-opt-name">{{ defaultTextModelLabel }}</span>
+                  <AppIcon v-if="!modelSelectValue" name="check" :size="14" class="mp-check" />
+                </button>
+
+                <template v-for="g in filteredModelGroups" :key="g.providerId">
+                  <div class="mp-group-head">{{ g.providerName }}</div>
+                  <button
+                    v-for="opt in g.options"
+                    :key="opt.value"
+                    type="button"
+                    class="mp-opt"
+                    :class="{ on: opt.value === modelSelectValue }"
+                    role="option"
+                    :aria-selected="opt.value === modelSelectValue"
+                    @click="pickModelOption(opt.value)"
+                  >
+                    <span class="mp-opt-name" :title="opt.label">{{ opt.label }}</span>
+                    <AppIcon v-if="opt.value === modelSelectValue" name="check" :size="14" class="mp-check" />
+                  </button>
+                </template>
+
+                <p v-if="!showDefaultModelOption && !filteredModelGroups.length" class="mp-empty">
+                  未找到匹配的模型
+                </p>
+              </div>
+            </div>
+          </el-popover>
+          <button
+            type="button"
+            class="think-toggle"
+            :class="{ on: assistant.deepThinking }"
+            :aria-pressed="assistant.deepThinking"
+            title="仅为 AI 助手开启深度思考（回答更深入，首字略慢，不影响讲稿生成速度）"
+            @click="assistant.toggleDeepThinking()"
+          >
+            <AppIcon name="sparkles" :size="12" />
+            <span>深度思考</span>
+          </button>
         </template>
       </MentionComposer>
     </footer>
@@ -2429,7 +2540,8 @@ function renderMarkdown(raw: string): string {
   transition: background-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
 
-.model-pick:hover {
+.model-pick:hover,
+.model-pick.open {
   background: var(--bg-subtle);
   color: var(--text-1);
 }
@@ -2442,20 +2554,171 @@ function renderMarkdown(raw: string): string {
   white-space: nowrap;
 }
 
-.model-select-native {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  opacity: 0;
-  cursor: pointer;
-  font-size: 12px;
-}
-
 .model-caret {
   flex: 0 0 auto;
   color: var(--text-3);
   pointer-events: none;
+  transition: transform var(--dur-fast);
+}
+
+.model-pick.open .model-caret {
+  transform: rotate(180deg);
+}
+
+:global(.el-popover.el-popper.ai-model-popover) {
+  padding: 0;
+  border-radius: 14px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-pop);
+  overflow: hidden;
+}
+
+:global(.ai-model-popover .mp-wrap) {
+  display: flex;
+  flex-direction: column;
+}
+
+:global(.ai-model-popover .mp-search) {
+  padding: 10px 14px 8px;
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 75%, transparent);
+}
+
+:global(.ai-model-popover .mp-input) {
+  width: 100%;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--text-1);
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+:global(.ai-model-popover .mp-input::placeholder) {
+  color: var(--text-3);
+}
+
+:global(.ai-model-popover .mp-list) {
+  max-height: 292px;
+  overflow-y: auto;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+:global(.ai-model-popover .mp-group-head) {
+  padding: 9px 10px 4px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-3);
+  user-select: none;
+}
+
+:global(.ai-model-popover .mp-opt) {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--text-1);
+  font-size: 13px;
+  font-weight: 450;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--dur-fast), color var(--dur-fast);
+}
+
+:global(.ai-model-popover .mp-opt:hover) {
+  background: var(--bg-subtle);
+}
+
+:global(.ai-model-popover .mp-opt.on) {
+  background: color-mix(in srgb, var(--bg-subtle) 85%, transparent);
+  font-weight: 500;
+}
+
+:global(.ai-model-popover .mp-opt-name) {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+:global(.ai-model-popover .mp-check) {
+  flex: 0 0 auto;
+  color: var(--text-1);
+}
+
+:global(.ai-model-popover .mp-empty) {
+  margin: 14px 0;
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-3);
+}
+
+.think-toggle {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: var(--r-btn);
+  background: transparent;
+  color: var(--text-3);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color var(--dur-fast), color var(--dur-fast), border-color var(--dur-fast);
+}
+
+.think-toggle:hover {
+  background: var(--bg-subtle);
+  color: var(--text-1);
+}
+
+.think-toggle.on {
+  background: var(--accent-weak);
+  border-color: color-mix(in srgb, var(--accent) 30%, transparent);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.ai-reasoning {
+  margin-bottom: 10px;
+  padding: 6px 10px;
+  border-left: 2px solid color-mix(in srgb, var(--accent) 45%, var(--border));
+  border-radius: 0 var(--r-xs) var(--r-xs) 0;
+  background: var(--bg-subtle);
+}
+
+.ai-reasoning-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-2);
+  cursor: pointer;
+  user-select: none;
+  list-style: none;
+}
+
+.ai-reasoning-body {
+  margin-top: 6px;
+  font-size: 12px;
+  line-height: 1.65;
+  color: var(--text-3);
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 .tool-mini-btn {

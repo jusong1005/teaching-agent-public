@@ -4013,15 +4013,18 @@ def _task_client(course: str, budget: float, prefix: str, provider_id: str = "",
 
 
 def _resolve_assistant_client(course: str, budget: float, prefix: str, body: dict[str, Any]):
-    """从请求体解析可选的 `providerId` / `model`，返回 `(client, resolved)`，异常时统一转 HTTP 400/409。"""
+    """从请求体解析可选的 `providerId` / `model` / `thinking`，返回 `(client, resolved)`，异常时统一转 HTTP 400/409。"""
     pid = str(body.get("providerId") or "").strip() if isinstance(body, dict) else ""
     mdl = str(body.get("model") or "").strip() if isinstance(body, dict) else ""
+    thinking = str(body.get("thinking") or "").strip().lower() if isinstance(body, dict) else ""
     try:
         client, resolved = _task_client(course, budget, prefix, provider_id=pid, model=mdl)
     except ValueError as exc:
         abort(400, description=str(exc))
     if client is None or resolved is None:
         abort(409, description="尚未配置模型服务商或 API Key")
+    if thinking in ("on", "off"):
+        client.thinking = thinking
     return client, resolved
 
 
@@ -5067,6 +5070,60 @@ def assistant_sessions_delete():
     return jsonify({"ok": True, "deleted": deleted})
 
 
+@app.post("/api/assistant/sessions/meta")
+def assistant_sessions_meta():
+    """更新单条 AI 会话的重命名标题或置顶状态。"""
+    body = request.get_json(silent=True) or {}
+    scope = str(body.get("scope") or "").strip() if isinstance(body, dict) else ""
+    if not scope:
+        abort(400, description="缺少会话标识")
+    title = body.get("title") if "title" in body else None
+    pinned = body.get("pinned") if "pinned" in body else None
+    meta = store.update_assistant_session_meta(
+        scope,
+        title=str(title) if title is not None else None,
+        pinned=bool(pinned) if pinned is not None else None,
+    )
+    return jsonify({"ok": True, "meta": meta})
+
+
+@app.get("/api/assistant/sessions/export")
+def assistant_sessions_export():
+    """导出指定 AI 会话为 Markdown 文件。"""
+    from urllib.parse import quote
+
+    scope = str(request.args.get("scope") or "").strip()
+    if not scope:
+        abort(400, description="缺少会话标识")
+    messages = store.list_assistant_messages(scope)
+    if not messages:
+        abort(404, description="该对话暂无可导出的消息")
+    meta = store.get_assistant_session_meta(scope)
+    title = meta.get("title") or ""
+    if not title:
+        for m in messages:
+            if m.get("role") == "user" and str(m.get("content") or "").strip():
+                title = " ".join(str(m["content"]).split())[:28]
+                break
+    title = title or "AI对话记录"
+    lines = [f"# {title}", ""]
+    for m in messages:
+        role_label = "提问" if m.get("role") == "user" else "AI 回答"
+        content = str(m.get("content") or "").strip()
+        if not content:
+            continue
+        lines.append(f"## {role_label}")
+        lines.append("")
+        lines.append(content)
+        lines.append("")
+    md = "\n".join(lines).rstrip() + "\n"
+    safe_name = re.sub(r'[\\/:*?"<>|\r\n]+', "_", title).strip(" .") or "chat"
+    filename = f"{safe_name}.md"
+    resp = Response(md, mimetype="text/markdown; charset=utf-8")
+    resp.headers["Content-Disposition"] = f"attachment; filename=\"chat.md\"; filename*=UTF-8''{quote(filename)}"
+    return resp
+
+
 @app.post("/api/assistant/messages/delete")
 def assistant_messages_delete():
     """按消息 ID 批量删除当前会话中选定的单条/多条对话。"""
@@ -5150,9 +5207,20 @@ def assistant_chat():
         })
         chunks: list[str] = []
         try:
-            for piece in client.chat_stream(resolved.text_model, messages, temperature=0.4, max_tokens=4096):
-                chunks.append(piece)
-                yield _sse("delta", {"text": piece})
+            max_out = 8192 if getattr(client, "thinking", "") == "on" else 4096
+            if hasattr(client, "chat_stream_parts"):
+                stream_iter = client.chat_stream_parts(resolved.text_model, messages, temperature=0.4, max_tokens=max_out)
+            else:
+                stream_iter = (
+                    ("content", p)
+                    for p in client.chat_stream(resolved.text_model, messages, temperature=0.4, max_tokens=max_out)
+                )
+            for kind, piece in stream_iter:
+                if kind == "reasoning":
+                    yield _sse("reasoning", {"text": piece})
+                else:
+                    chunks.append(piece)
+                    yield _sse("delta", {"text": piece})
             full_text = "".join(chunks).strip()
             assistant_msg = store.add_assistant_message(
                 scope,

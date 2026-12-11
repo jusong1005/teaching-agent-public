@@ -20,7 +20,24 @@ const providers = useProviderStore()
 const updater = useUpdaterStore()
 
 const TAB_KEY = 'ta.courseTab'
+const PIN_KEY = 'ta.courseDrawerPinned'
 type ModuleId = 'overview' | 'slides' | 'editor' | 'exercises' | 'exams' | 'graph'
+
+function loadPinned(): boolean {
+  try {
+    return localStorage.getItem(PIN_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
+function savePinned(v: boolean) {
+  try {
+    localStorage.setItem(PIN_KEY, v ? '1' : '0')
+  } catch {
+    /* ignore */
+  }
+}
 
 const COURSE_MODULES: { id: ModuleId; label: string; icon: string }[] = [
   { id: 'overview', label: '概览', icon: 'gauge' },
@@ -33,18 +50,36 @@ const COURSE_MODULES: { id: ModuleId; label: string; icon: string }[] = [
 
 const VALID_TABS = new Set(['overview', 'slides', 'exercises', 'exams', 'graph'])
 
-const drawerOpen = ref(false)
+const drawerPinned = ref(loadPinned())
+const drawerOpen = ref(drawerPinned.value)
 
 function toggleDrawer(force?: boolean) {
-  drawerOpen.value = typeof force === 'boolean' ? force : !drawerOpen.value
+  const next = typeof force === 'boolean' ? force : !drawerOpen.value
+  drawerOpen.value = next
+  if (!next && drawerPinned.value) {
+    drawerPinned.value = false
+    savePinned(false)
+  }
 }
 
-function closeDrawer() {
+function togglePin() {
+  const next = !drawerPinned.value
+  drawerPinned.value = next
+  savePinned(next)
+  if (next) drawerOpen.value = true
+}
+
+function closeDrawer(force = false) {
+  if (!force && drawerPinned.value) return
   drawerOpen.value = false
+  if (force && drawerPinned.value) {
+    drawerPinned.value = false
+    savePinned(false)
+  }
 }
 
 function onGlobalKeyDown(e: KeyboardEvent) {
-  if (e.key === 'Escape' && drawerOpen.value && !menu.open && !chapterMenu.open) {
+  if (e.key === 'Escape' && drawerOpen.value && !drawerPinned.value && !menu.open && !chapterMenu.open) {
     drawerOpen.value = false
   }
 }
@@ -60,7 +95,7 @@ const showModules = computed(() => live.online && live.groups.length > 0)
 watch(
   () => route.fullPath,
   () => {
-    if (!drag.active) drawerOpen.value = false
+    if (!drag.active && !drawerPinned.value) drawerOpen.value = false
   },
 )
 
@@ -474,7 +509,7 @@ const running = computed(() => live.runningJobs.length)
 </script>
 
 <template>
-  <nav class="rail" aria-label="主导航">
+  <nav class="rail" :class="{ pinned: drawerPinned && drawerOpen }" aria-label="主导航">
     <!-- 左侧 68px 图标 + 文字导航轨 -->
     <div class="rail-strip">
       <div class="rail-top">
@@ -556,11 +591,15 @@ const running = computed(() => live.runningJobs.length)
       </div>
     </div>
 
-    <!-- 点击抽屉外部区域关闭 -->
-    <div v-if="drawerOpen" class="rail-backdrop" aria-hidden="true" @click="closeDrawer" />
+    <!-- 点击抽屉外部区域关闭（固定模式下无遮罩，可直接操作右侧内容区） -->
+    <div v-if="drawerOpen && !drawerPinned" class="rail-backdrop" aria-hidden="true" @click="closeDrawer()" />
 
-    <!-- 可呼出磨砂课程目录抽屉（常驻 DOM 以兼容右键检查与平滑动效） -->
-    <aside class="rail-drawer" :class="{ open: drawerOpen }" :aria-hidden="!drawerOpen || undefined">
+    <!-- 可呼出/可固定课程目录抽屉（常驻 DOM 以兼容右键检查与平滑动效） -->
+    <aside
+      class="rail-drawer"
+      :class="{ open: drawerOpen, pinned: drawerPinned && drawerOpen }"
+      :aria-hidden="!drawerOpen || undefined"
+    >
       <div class="drawer-head">
         <span class="drawer-title">课程目录</span>
         <div class="drawer-head-ops">
@@ -574,7 +613,18 @@ const running = computed(() => live.runningJobs.length)
             <AppIcon name="list-checks" :size="13" />
             <span>多选管理</span>
           </button>
-          <button type="button" class="drawer-close" title="收起课程目录" aria-label="收起课程目录" @click="closeDrawer">
+          <button
+            type="button"
+            class="drawer-pin"
+            :class="{ on: drawerPinned }"
+            :aria-pressed="drawerPinned"
+            :title="drawerPinned ? '取消固定（改为浮层弹出）' : '固定课程目录栏'"
+            :aria-label="drawerPinned ? '取消固定课程目录栏' : '固定课程目录栏'"
+            @click="togglePin"
+          >
+            <AppIcon :name="drawerPinned ? 'pin-off' : 'pin'" :size="14" />
+          </button>
+          <button type="button" class="drawer-close" title="收起课程目录" aria-label="收起课程目录" @click="closeDrawer(true)">
             <AppIcon name="x" :size="15" />
           </button>
         </div>
@@ -746,6 +796,10 @@ const running = computed(() => live.runningJobs.length)
   z-index: 60;
 }
 
+.rail.pinned {
+  width: calc(var(--w-rail) + var(--w-drawer));
+}
+
 .rail-strip {
   width: var(--w-rail);
   flex: 0 0 auto;
@@ -882,6 +936,7 @@ const running = computed(() => live.runningJobs.length)
   bottom: 0;
   left: var(--w-rail);
   width: var(--w-drawer);
+  min-height: 0;
   z-index: 60;
   display: flex;
   flex-direction: column;
@@ -899,6 +954,16 @@ const running = computed(() => live.runningJobs.length)
   transform: translateX(0);
   opacity: 1;
   pointer-events: auto;
+}
+
+.rail-drawer.pinned {
+  position: static;
+  flex: 0 0 auto;
+  background: var(--bg-elevated);
+  backdrop-filter: none;
+  box-shadow: none;
+  transform: none;
+  transition: none;
 }
 
 .drawer-head {
@@ -919,6 +984,7 @@ const running = computed(() => live.runningJobs.length)
   white-space: nowrap;
 }
 
+.drawer-pin,
 .drawer-close {
   width: 26px;
   height: 26px;
@@ -933,9 +999,15 @@ const running = computed(() => live.runningJobs.length)
   transition: background-color var(--dur-fast), color var(--dur-fast);
 }
 
+.drawer-pin:hover,
 .drawer-close:hover {
   background: var(--bg-subtle);
   color: var(--text-1);
+}
+
+.drawer-pin.on {
+  background: var(--accent-weak);
+  color: var(--accent);
 }
 
 .drawer-body {

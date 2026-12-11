@@ -514,16 +514,21 @@ const pageSub = computed(() => {
         </div>
         <div v-else-if="pendingRenderQueued" class="pending-job">
           <span class="chip chip--accent">正在自动渲染画面</span>
-          <span class="mono">排队渲染中，完成后将自动打开课件…</span>
+          <span class="mono">排队渲染中，现在也可以直接生成讲稿或视频</span>
         </div>
-        <div v-else class="pending-ops">
+        <div v-if="!pendingJob || pendingJob.kind === 'render'" class="pending-ops">
           <el-button size="small" type="primary" :disabled="!pending.imported" @click="runPending(pending, 'full')">
             <AppIcon name="film" :size="13" /> 一键生成到视频<em class="paid">计费</em>
           </el-button>
           <el-button size="small" type="primary" plain :disabled="!pending.imported" @click="runPending(pending, 'notes')">
-            <AppIcon name="wand" :size="13" /> 生成讲义与讲稿<em class="paid">计费</em>
+            <AppIcon name="wand" :size="13" /> 生成讲稿<em class="paid">计费</em>
           </el-button>
-          <el-button size="small" :disabled="!pending.imported" @click="runPending(pending, 'render')">
+          <el-button
+            v-if="!pendingJob && !pendingRenderQueued"
+            size="small"
+            :disabled="!pending.imported"
+            @click="runPending(pending, 'render')"
+          >
             <AppIcon name="presentation" :size="13" /> 解析并渲染画面
           </el-button>
           <el-button size="small" text type="danger" :disabled="!pending.imported" @click="removePending(pending)">移除</el-button>

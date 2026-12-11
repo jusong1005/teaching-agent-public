@@ -382,13 +382,6 @@ function isVisible(panel: WorkspacePanelId): boolean {
   return isPanelVisible(ws.value, panel)
 }
 
-const dockVisible = ref(false)
-function onDockClick(panel: AuxPanelId, event: MouseEvent) {
-  setPanelOpen(panel)
-  dockVisible.value = false
-  ;(event.currentTarget as HTMLElement | null)?.blur()
-}
-
 function setPanelOpen(panel: AuxPanelId, forceOpen?: boolean) {
   if (maximizedPanel.value && maximizedPanel.value !== panel && forceOpen !== false) {
     maximizedPanel.value = null
@@ -465,6 +458,8 @@ watch(
 const isNarrowViewport = computed(() => containerWidth.value <= 880)
 
 /** 计算各工作区槽位在 CSS Grid 中的精确列/行坐标与受保护后的宽度 */
+const pagesPanelW = ref(224)
+
 const wsGrid = computed(() => {
   const state = ws.value
   const maxP = maximizedPanel.value
@@ -524,8 +519,8 @@ const wsGrid = computed(() => {
   const hasBottom = state.bottom === 'notes'
   const sideCount = Number(hasLeft) + Number(hasRight) + Number(hasRight2)
 
-  let leftW = hasLeft ? state.widths.left : 0
-  let rightW = hasRight ? state.widths.right : 0
+  let leftW = hasLeft ? (state.left === 'pages' ? pagesPanelW.value : state.widths.left) : 0
+  let rightW = hasRight ? (state.right === 'pages' ? pagesPanelW.value : state.widths.right) : 0
   let right2W = hasRight2 ? state.widths.right2 : 0
 
   const splitGap = sideCount * 10
@@ -534,8 +529,8 @@ const wsGrid = computed(() => {
   const sum = leftW + rightW + right2W
   if (sum > budget && sum > 0) {
     const ratio = budget / sum
-    if (hasLeft) leftW = Math.max(248, Math.round(leftW * ratio))
-    if (hasRight) rightW = Math.max(260, Math.round(rightW * ratio))
+    if (hasLeft) leftW = Math.max(state.left === 'pages' ? 184 : 248, Math.round(leftW * ratio))
+    if (hasRight) rightW = Math.max(state.right === 'pages' ? 184 : 260, Math.round(rightW * ratio))
     if (hasRight2) right2W = Math.max(256, Math.round(right2W * ratio))
   }
 
@@ -654,11 +649,19 @@ function startSplitterDrag(zone: DockZone, event: MouseEvent) {
       const upper = Math.max(220, Math.min(560, Math.round(rect.height * 0.6)))
       nextWidths.bottomHeight = Math.max(180, Math.min(upper, Math.round(rect.bottom - e.clientY - 12)))
     } else if (zone === 'left') {
+      if (ws.value.left === 'pages') {
+        pagesPanelW.value = Math.max(184, Math.min(360, Math.round(startW + (e.clientX - startX))))
+        return
+      }
       const maxLeft = Math.max(360, Math.round(rect.width - 340))
       nextWidths.left = Math.max(250, Math.min(maxLeft, Math.round(startW + (e.clientX - startX))))
     } else if (zone === 'right') {
       // 拖动 center 与 right 之间的缝隙：向左拖扩大 right，向右拖缩小 right
       const delta = startX - e.clientX
+      if (ws.value.right === 'pages') {
+        pagesPanelW.value = Math.max(184, Math.min(360, Math.round(startW + delta)))
+        return
+      }
       const maxRight = Math.max(360, Math.round(rect.width - 340))
       nextWidths.right = Math.max(260, Math.min(maxRight, Math.round(startW + delta)))
     } else if (zone === 'right2') {
@@ -1500,6 +1503,55 @@ async function stop() {
         <span class="chip chip--accent">编辑讲稿</span>
       </div>
       <div class="ws-head-actions">
+        <div class="panel-seg" role="group" aria-label="编辑讲稿工作区切换">
+          <button
+            type="button"
+            class="panel-seg-btn"
+            :class="{ on: isVisible('pages') }"
+            :aria-pressed="isVisible('pages')"
+            :title="`页面导航工作区（共 ${total} 页 · Ctrl+B）`"
+            @click="setPanelOpen('pages')"
+          >
+            <AppIcon name="layout-grid" :size="13" />
+            <span>页面</span>
+            <span v-if="reviewPageCount" class="panel-dot" :title="`${reviewPageCount} 页待复核`" />
+          </button>
+          <button
+            type="button"
+            class="panel-seg-btn"
+            :class="{ on: isVisible('gen') }"
+            :aria-pressed="isVisible('gen')"
+            :title="genDockTitle"
+            @click="setPanelOpen('gen')"
+          >
+            <AppIcon name="sliders" :size="13" />
+            <span>生成</span>
+            <span v-if="running || hasPendingParams" class="panel-dot" :class="{ live: Boolean(running) }" />
+          </button>
+          <button
+            type="button"
+            class="panel-seg-btn"
+            :class="{ on: isVisible('notes') }"
+            :aria-pressed="isVisible('notes')"
+            title="显示或收起讲稿编辑工作区"
+            @click="setPanelOpen('notes')"
+          >
+            <AppIcon name="file" :size="13" />
+            <span>讲稿</span>
+            <span v-if="live.scriptDirty" class="panel-dot" title="有未保存修改" />
+          </button>
+          <button
+            type="button"
+            class="panel-seg-btn panel-seg-btn--ai"
+            :class="{ on: isVisible('ai') }"
+            :aria-pressed="isVisible('ai')"
+            title="AI 改写讲稿（Ctrl+J）"
+            @click="setPanelOpen('ai')"
+          >
+            <AppIcon name="sparkles" :size="13" />
+            <span>AI</span>
+          </button>
+        </div>
         <WorkspaceLayoutMenu
           :state="ws"
           :custom-presets="customPresets"
@@ -1528,75 +1580,6 @@ async function stop() {
       }"
       :style="wsGrid.style"
     >
-      <!-- 左侧悬浮模块切换轨：默认贴边隐藏，鼠标移到左侧边缘时悬浮显示，点击或移出后立即收起 -->
-      <aside
-        class="guide-dock-col"
-        :class="{ open: dockVisible }"
-        aria-label="编辑讲稿工作区切换"
-        @mouseenter="dockVisible = true"
-        @mouseleave="dockVisible = false"
-      >
-        <button
-          type="button"
-          class="guide-dock-handle"
-          title="展开工作区切换（页面 / 讲稿 / AI）"
-          aria-label="展开工作区切换"
-          @click="dockVisible = true"
-        >
-          <AppIcon name="chevron-right" :size="13" />
-        </button>
-        <div class="guide-dock">
-          <button
-            type="button"
-            class="dock-item"
-            :class="{ on: isVisible('pages') }"
-            :aria-pressed="isVisible('pages')"
-            :title="`页面导航工作区（共 ${total} 页 · Ctrl+B）`"
-            @click="onDockClick('pages', $event)"
-          >
-            <AppIcon name="layout-grid" :size="17" />
-            <span>页面</span>
-            <span v-if="reviewPageCount" class="dock-dot" :title="`${reviewPageCount} 页待复核`" />
-          </button>
-          <button
-            type="button"
-            class="dock-item"
-            :class="{ on: isVisible('gen') }"
-            :aria-pressed="isVisible('gen')"
-            :title="genDockTitle"
-            @click="onDockClick('gen', $event)"
-          >
-            <AppIcon name="sliders" :size="17" />
-            <span>生成</span>
-            <span v-if="running || hasPendingParams" class="dock-dot" :class="{ live: Boolean(running) }" />
-          </button>
-          <button
-            type="button"
-            class="dock-item"
-            :class="{ on: isVisible('notes') }"
-            :aria-pressed="isVisible('notes')"
-            title="显示或收起讲稿编辑工作区"
-            @click="onDockClick('notes', $event)"
-          >
-            <AppIcon name="file" :size="17" />
-            <span>讲稿</span>
-            <span v-if="live.scriptDirty" class="dock-dot" title="有未保存修改" />
-          </button>
-          <span class="dock-div" aria-hidden="true" />
-          <button
-            type="button"
-            class="dock-item dock-item--ai"
-            :class="{ on: isVisible('ai') }"
-            :aria-pressed="isVisible('ai')"
-            title="AI 改写讲稿（Ctrl+J）"
-            @click="onDockClick('ai', $event)"
-          >
-            <AppIcon name="sparkles" :size="17" />
-            <span>AI</span>
-          </button>
-        </div>
-      </aside>
-
       <!-- 独立工作区 1：页面缩略图导航（可拖拽停靠左/右、双击放大） -->
       <section
         v-if="isVisible('pages')"
@@ -2376,7 +2359,7 @@ async function stop() {
 }
 
 .ws-head-actions {
-  flex: 1 1 0;
+  flex: 0 0 auto;
   min-width: 0;
   display: flex;
   align-items: center;
@@ -2505,149 +2488,75 @@ async function stop() {
   cursor: grabbing;
 }
 
-/* ---------------------------------------------------------------- 左侧贴边模块切换轨（与课件页完全等大等位） */
+/* ---------------------------------------------------------------- 顶栏右侧统一面板切换组（与课件页等高同风格） */
 
-.guide-dock-col {
-  position: absolute;
-  top: 50%;
-  left: 0;
-  transform: translateY(-50%);
-  width: 22px;
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  justify-content: center;
-  padding: 14px 0 14px 6px;
-  z-index: 45;
-  transition: width 180ms cubic-bezier(0.32, 0.72, 0, 1);
-}
-
-.guide-dock-col.open,
-.guide-dock-col:has(:focus-visible) {
-  width: 72px;
-}
-
-.guide-dock-handle {
-  position: absolute;
-  left: 0;
-  top: 50%;
-  transform: translateY(-50%);
-  width: 18px;
-  height: 46px;
-  padding: 0;
-  display: grid;
-  place-items: center;
-  border: 1px solid var(--btn-border);
-  border-left: 0;
-  border-radius: 0 8px 8px 0;
-  background: var(--bg-surface);
-  color: var(--text-3);
-  cursor: pointer;
-  opacity: 0.9;
-  transition: opacity 150ms ease, background-color 150ms ease, color 150ms ease;
-}
-
-.guide-dock-col:hover .guide-dock-handle,
-.guide-dock-col.open .guide-dock-handle,
-.guide-dock-col:has(:focus-visible) .guide-dock-handle {
-  opacity: 0;
-  pointer-events: none;
-}
-
-.guide-dock {
-  display: flex;
-  flex-direction: column;
+.panel-seg {
+  flex: 0 0 auto;
+  display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 7px 5px;
-  border: 1px solid var(--dock-border);
-  border-radius: 15px;
-  background: var(--bg-dock);
-  backdrop-filter: blur(12px);
-  box-shadow: var(--shadow-2);
-  opacity: 0;
-  transform: translateX(-16px);
-  pointer-events: none;
-  transition: transform 200ms cubic-bezier(0.32, 0.72, 0, 1), opacity 150ms ease;
+  gap: 4px;
+  padding: 2px 3px;
+  height: 30px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-btn);
+  background: var(--bg-elevated);
 }
 
-.guide-dock-col.open .guide-dock,
-.guide-dock-col:has(:focus-visible) .guide-dock {
-  opacity: 1;
-  transform: translateX(0);
-  pointer-events: auto;
-}
-
-:global([data-theme='dark']) .guide-dock {
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(255, 255, 255, 0.05);
-}
-
-.dock-item {
-  position: relative;
-  width: 44px;
-  height: 46px;
-  padding: 0;
+.panel-seg-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-width: 62px;
+  height: 24px;
+  padding: 0 12px;
   border: 0;
-  border-radius: 11px;
+  border-radius: 5px;
   background: transparent;
   color: var(--text-2);
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 3px;
-  font-size: 11px;
+  font-size: var(--fs-xs);
   font-weight: 500;
+  white-space: nowrap;
   cursor: pointer;
   transition: background-color var(--dur-fast), color var(--dur-fast), box-shadow var(--dur-fast);
 }
 
-.dock-item:hover {
-  background: var(--bg-subtle);
+.panel-seg-btn:hover {
+  background: color-mix(in srgb, var(--bg-surface) 60%, transparent);
   color: var(--text-1);
 }
 
-.dock-item.on {
+.panel-seg-btn.on {
+  background: var(--bg-surface);
+  color: var(--accent);
+  font-weight: 600;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 30%, var(--border)), 0 1px 2px rgba(17, 24, 21, 0.06);
+}
+
+.panel-seg-btn--ai {
+  color: var(--accent);
+}
+
+.panel-seg-btn--ai:hover {
   background: var(--accent-weak);
   color: var(--accent);
-  font-weight: 700;
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 24%, transparent);
 }
 
-.dock-item--ai {
-  color: var(--accent);
-}
-
-.dock-item--ai:hover {
-  background: var(--accent-weak);
-  color: var(--accent);
-}
-
-.dock-item--ai.on {
+.panel-seg-btn--ai.on {
   background: var(--accent-btn-bg);
   color: var(--accent-btn-text);
   box-shadow: none;
 }
 
-.dock-div {
-  width: 26px;
-  height: 1px;
-  background: var(--border);
-  margin: 2px 0;
-}
-
-.dock-dot {
-  position: absolute;
-  top: 6px;
-  right: 7px;
-  width: 7px;
-  height: 7px;
+.panel-dot {
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
   background: var(--warn-fill);
-  box-shadow: 0 0 0 1.5px var(--bg-surface);
+  flex: 0 0 auto;
 }
 
-.dock-dot.live {
+.panel-dot.live {
   background: var(--accent-fill);
 }
 
@@ -2679,8 +2588,8 @@ async function stop() {
   position: absolute;
   top: 10px;
   bottom: 10px;
-  left: 62px;
-  width: min(340px, calc(100cqw - 74px));
+  left: 12px;
+  width: min(340px, calc(100cqw - 24px));
   z-index: 35;
   border: 1px solid var(--border-strong);
   border-radius: var(--r-panel);
@@ -3258,7 +3167,7 @@ async function stop() {
 
 .thumb-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: minmax(0, 1fr);
   gap: 8px;
 }
 

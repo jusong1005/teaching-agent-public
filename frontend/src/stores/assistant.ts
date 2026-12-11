@@ -24,6 +24,15 @@ export type AssistantDockMode = 'auto' | 'overlay' | 'docked'
 const WIDTH_KEY = 'ta.assistantWidth'
 const MODEL_KEY = 'ta.assistantModel'
 const DOCK_KEY = 'ta.assistantDockMode'
+const THINKING_KEY = 'ta.assistantDeepThinking'
+
+function loadDeepThinking(): boolean {
+  try {
+    return localStorage.getItem(THINKING_KEY) === '1'
+  } catch {
+    return false
+  }
+}
 const MIN_WIDTH = 300
 const DEFAULT_WIDTH = 380
 /** 全局抽屉取消固定宽度上限，仅留主区域基本安全余量 */
@@ -110,6 +119,8 @@ export const useAssistantStore = defineStore('assistant', {
     /** 助手内临时切换的服务商与模型（空串表示使用默认文本模型） */
     selectedProviderId: loadModelOverride().providerId,
     selectedModel: loadModelOverride().model,
+    /** AI 助手独立深度思考开关（不影响讲稿生成等主流水线） */
+    deepThinking: loadDeepThinking(),
     /** 个人提示词模板库（自定义 + 系统内置） */
     templates: [] as PromptTemplate[],
     templatesLoaded: false,
@@ -130,6 +141,7 @@ export const useAssistantStore = defineStore('assistant', {
     lastCatalogChapterId: '',
     /** 流式问答状态 */
     streaming: false,
+    streamingReasoning: '',
     streamingText: '',
     streamingSources: [] as AssistantSource[],
     /** 生成结构化草稿题状态 */
@@ -166,10 +178,11 @@ export const useAssistantStore = defineStore('assistant', {
       if (overlay) return 0
       return effectiveAssistantWidth(state.width, state.viewportWidth)
     },
-    modelOverrideParams(state): { providerId?: string; model?: string } {
-      const out: { providerId?: string; model?: string } = {}
+    modelOverrideParams(state): { providerId?: string; model?: string; thinking?: 'on' | 'off' } {
+      const out: { providerId?: string; model?: string; thinking?: 'on' | 'off' } = {}
       if (state.selectedProviderId) out.providerId = state.selectedProviderId
       if (state.selectedModel) out.model = state.selectedModel
+      if (state.deepThinking) out.thinking = 'on'
       return out
     },
     allMentions(state): MentionItem[] {
@@ -193,6 +206,15 @@ export const useAssistantStore = defineStore('assistant', {
       this.dockMode = mode
       try {
         localStorage.setItem(DOCK_KEY, mode)
+      } catch {
+        /* ignore */
+      }
+    },
+
+    toggleDeepThinking() {
+      this.deepThinking = !this.deepThinking
+      try {
+        localStorage.setItem(THINKING_KEY, this.deepThinking ? '1' : '0')
       } catch {
         /* ignore */
       }
@@ -415,6 +437,21 @@ export const useAssistantStore = defineStore('assistant', {
       }
     },
 
+    async updateSessionMeta(
+      payload: { scope: string; title?: string; pinned?: boolean },
+      chapterId = '',
+      mode: AssistantMode | '' = '',
+    ): Promise<boolean> {
+      try {
+        await api.assistantUpdateSessionMeta(payload)
+        await this.loadSessions(chapterId, mode)
+        return true
+      } catch (error) {
+        ElMessage.error(`操作失败：${errMsg(error)}`)
+        return false
+      }
+    },
+
     async deleteSessions(scopes: string[], chapterId = '', mode: AssistantMode | '' = ''): Promise<number> {
       const cleaned = scopes.map((s) => s.trim()).filter(Boolean)
       if (!cleaned.length) return 0
@@ -530,6 +567,7 @@ export const useAssistantStore = defineStore('assistant', {
       mentions: MentionItem[]
     }) {
       this.streaming = true
+      this.streamingReasoning = ''
       this.streamingText = ''
       this.streamingSources = []
       const tempUserId = `tmp-${Date.now()}`
@@ -566,11 +604,15 @@ export const useAssistantStore = defineStore('assistant', {
               this.streamingSources = meta.sources ?? []
               this.messages = this.messages.map((m) => (m.id === tempUserId ? meta.userMessage : m))
             },
+            onReasoning: (piece) => {
+              this.streamingReasoning += piece
+            },
             onDelta: (piece) => {
               this.streamingText += piece
             },
             onDone: (done) => {
               this.messages = [...this.messages, done.message]
+              this.streamingReasoning = ''
               this.streamingText = ''
               this.streamingSources = []
             },
@@ -608,6 +650,7 @@ export const useAssistantStore = defineStore('assistant', {
       } finally {
         abortCtrl = null
         this.streaming = false
+        this.streamingReasoning = ''
         this.streamingText = ''
         this.streamingSources = []
       }

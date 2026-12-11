@@ -37,6 +37,7 @@ import { ensureRenderer } from '@/lib/renderer'
 import { createWheelPager, stopScrollableCardWheel as onCardWheel } from '@/lib/wheel'
 import { useAssistantStore } from '@/stores/assistant'
 import { useLiveStore } from '@/stores/live'
+import { useProviderStore } from '@/stores/providers'
 
 const props = defineProps<{
   /** 左栏点了某一节/知识点：跳到这一页或切换对应微课。每次点都是新对象，同一项连点两次也会响应 */
@@ -49,6 +50,7 @@ const emit = defineEmits<{ page: [page: number]; autoplayed: [] }>()
 
 const live = useLiveStore()
 const assistant = useAssistantStore()
+const providers = useProviderStore()
 const router = useRouter()
 
 const chapterId = computed(() => live.currentId)
@@ -505,32 +507,43 @@ watch(page, () => {
 /* ------------------------------------------------------------ 左侧悬浮引导条与唯一单抽屉（默认全收起） */
 
 type DrawerTab = 'tree' | 'pages' | 'notes' | 'ai'
+type DrawerGroup = 'nav' | 'content'
 
-const DRAWER_W_KEY = 'ta.slidesDrawerWidth'
-const DRAWER_MIN = 300
+const DRAWER_W_KEY = 'ta.slidesDrawerWidths.v3'
+const DRAWER_GROUP_SPEC: Record<DrawerGroup, { def: number; min: number }> = {
+  nav: { def: 264, min: 220 },
+  content: { def: 360, min: 280 },
+}
 
-function loadDrawerWidth(): number {
+function drawerGroupOf(tab: DrawerTab): DrawerGroup {
+  return tab === 'tree' || tab === 'pages' ? 'nav' : 'content'
+}
+
+function loadDrawerWidths(): Record<DrawerGroup, number> {
+  const base: Record<DrawerGroup, number> = {
+    nav: DRAWER_GROUP_SPEC.nav.def,
+    content: DRAWER_GROUP_SPEC.content.def,
+  }
   try {
-    const v = Number(localStorage.getItem(DRAWER_W_KEY))
-    if (Number.isFinite(v) && v >= DRAWER_MIN) return Math.round(v)
+    const raw = JSON.parse(localStorage.getItem(DRAWER_W_KEY) || '{}') as Partial<Record<DrawerGroup, number>>
+    for (const k of Object.keys(base) as DrawerGroup[]) {
+      const v = Number(raw?.[k])
+      if (Number.isFinite(v) && v >= DRAWER_GROUP_SPEC[k].min) base[k] = Math.round(v)
+    }
   } catch {
     /* ignore */
   }
-  return 368
+  return base
 }
 
 /** 当前展开的左侧抽屉：默认 null（全部收起，把 85%+ 空间留给 PPT / 微课主舞台） */
 const activeDrawer = ref<DrawerTab | null>(assistant.open ? 'ai' : null)
-const drawerWidth = ref(loadDrawerWidth())
+const drawerWidths = ref<Record<DrawerGroup, number>>(loadDrawerWidths())
+const drawerWidth = computed(() =>
+  activeDrawer.value ? drawerWidths.value[drawerGroupOf(activeDrawer.value)] : DRAWER_GROUP_SPEC.nav.def,
+)
 const drawerDragging = ref(false)
 const pagesBodyEl = ref<HTMLElement | null>(null)
-
-const dockVisible = ref(false)
-function onDockClick(tab: DrawerTab, event: MouseEvent) {
-  openDrawer(tab)
-  dockVisible.value = false
-  ;(event.currentTarget as HTMLElement | null)?.blur()
-}
 
 function openDrawer(tab: DrawerTab) {
   if (activeDrawer.value === tab) {
@@ -563,21 +576,24 @@ watch(
 )
 
 function startDrawerResize(event: MouseEvent) {
+  const tab = activeDrawer.value
+  if (!tab) return
+  const group = drawerGroupOf(tab)
   event.preventDefault()
   drawerDragging.value = true
   const startX = event.clientX
-  const startW = drawerWidth.value
+  const startW = drawerWidths.value[group]
+  const minW = DRAWER_GROUP_SPEC[group].min
   const move = (e: MouseEvent) => {
-    const maxW = Math.max(DRAWER_MIN, window.innerWidth - 220)
-    const next = Math.max(DRAWER_MIN, Math.min(maxW, Math.round(startW + (e.clientX - startX))))
-    drawerWidth.value = next
+    const maxW = Math.max(minW, window.innerWidth - 220)
+    drawerWidths.value[group] = Math.max(minW, Math.min(maxW, Math.round(startW + (e.clientX - startX))))
   }
   const up = () => {
     drawerDragging.value = false
     document.removeEventListener('mousemove', move)
     document.removeEventListener('mouseup', up)
     try {
-      localStorage.setItem(DRAWER_W_KEY, String(drawerWidth.value))
+      localStorage.setItem(DRAWER_W_KEY, JSON.stringify(drawerWidths.value))
     } catch {
       /* ignore */
     }
@@ -620,6 +636,54 @@ const rendering = computed(() => chapterJob.value?.kind === 'render')
 /** 正在自动渲染或排队渲染画面中（导入完自动触发，无需手动点按钮） */
 const autoRendering = computed(() => rendering.value || live.isRenderPending(chapterId.value))
 const startingRender = ref(false)
+const startingGen = ref<'' | 'notes' | 'full'>('')
+
+/** 尚未生成讲稿与视频的课件：在课件页顶栏直接提供生成入口，不必绕去概览页 */
+const needsGeneration = computed(() => {
+  const a = course.value?.artifacts
+  if (!a) return false
+  return !a.speech && !a.notes && !a.speechDir && !hasVideo.value
+})
+
+async function startChapterGen(kind: 'notes' | 'full') {
+  const id = chapterId.value
+  if (!id || startingGen.value || (chapterJob.value && chapterJob.value.kind !== 'render')) return
+  if (kind === 'full' && providers.ttsProblem) {
+    ElMessage.warning(`${providers.ttsProblem}，请先在「设置 → 模型服务」中配置语音合成`)
+    return
+  }
+  startingGen.value = kind
+  try {
+    await live.loadJobKinds()
+    const ppt =
+      live.jobSources[id] ||
+      live.source?.zip ||
+      live.imported.find((f) => f.name.replace(/\.(pptx?|pdf)$/i, '') === id)?.path ||
+      ''
+    if (!ppt) {
+      ElMessage.error('未找到本章的课件文件，请重新导入')
+      return
+    }
+    const rendered = rows.value.some((r) => r.hasImage)
+    if (!rendered && !(await ensureRenderer(kind, ppt))) return
+    const job = await live.startJob({
+      kind,
+      courseId: id,
+      ppt,
+      chapter: ppt.toLowerCase().endsWith('.zip') ? chapterNumberOf(id) : undefined,
+      sectionLevel: 4,
+      sectionMinutes: 3,
+      minKpMinutes: kind === 'full' ? 1 : undefined,
+      qualityCheck: false,
+      voice: kind === 'full' ? providers.defaultVoice : undefined,
+      noChapterVideo: kind === 'full' ? true : undefined,
+    })
+    if (job) ElMessage.success(`已开始：${job.title}`)
+    else ElMessage.error(`启动失败：${live.error || '未知错误'}`)
+  } finally {
+    startingGen.value = ''
+  }
+}
 
 /** 还没有幻灯片画面的章：解析文字并把每页渲染成图片（不调模型、不花钱） */
 async function renderImages() {
@@ -948,74 +1012,7 @@ onBeforeUnmount(() => {
 
   <div v-else class="slides-host">
     <div class="slides-studio" :class="{ 'drawer-open': Boolean(activeDrawer), 'drawer-dragging': drawerDragging }">
-      <!-- 左侧悬浮引导条：默认贴边隐藏，鼠标移到左侧边缘时悬浮显示，点击或移出后立即收起 -->
-      <aside
-        class="guide-dock-col"
-        :class="{ open: dockVisible }"
-        aria-label="课件工具引导"
-        @mouseenter="dockVisible = true"
-        @mouseleave="dockVisible = false"
-      >
-        <button
-          type="button"
-          class="guide-dock-handle"
-          title="展开课件工具（目录 / 页面 / 讲稿 / AI）"
-          aria-label="展开课件工具"
-          @click="dockVisible = true"
-        >
-          <AppIcon name="chevron-right" :size="13" />
-        </button>
-        <div class="guide-dock">
-          <button
-            type="button"
-            class="dock-item"
-            :class="{ on: activeDrawer === 'tree' }"
-            :aria-pressed="activeDrawer === 'tree'"
-            title="章节与知识点目录"
-            @click="onDockClick('tree', $event)"
-          >
-            <AppIcon name="list-tree" :size="17" />
-            <span>目录</span>
-          </button>
-          <button
-            type="button"
-            class="dock-item"
-            :class="{ on: activeDrawer === 'pages' }"
-            :aria-pressed="activeDrawer === 'pages'"
-            :title="`页面缩略图总览（共 ${total} 页）`"
-            @click="onDockClick('pages', $event)"
-          >
-            <AppIcon name="layout-grid" :size="17" />
-            <span>页面</span>
-          </button>
-          <button
-            type="button"
-            class="dock-item"
-            :class="{ on: activeDrawer === 'notes' }"
-            :aria-pressed="activeDrawer === 'notes'"
-            title="当前页口播讲稿"
-            @click="onDockClick('notes', $event)"
-          >
-            <AppIcon name="file" :size="17" />
-            <span>讲稿</span>
-            <span v-if="notesHasAlert" class="dock-dot" :class="{ danger: Boolean(pageError) }" />
-          </button>
-          <span class="dock-div" aria-hidden="true" />
-          <button
-            type="button"
-            class="dock-item dock-item--ai"
-            :class="{ on: activeDrawer === 'ai' }"
-            :aria-pressed="activeDrawer === 'ai'"
-            title="AI 改写讲稿（快捷键 Ctrl+J）"
-            @click="onDockClick('ai', $event)"
-          >
-            <AppIcon name="sparkles" :size="17" />
-            <span>AI</span>
-          </button>
-        </div>
-      </aside>
-
-      <!-- 唯一左侧功能抽屉（互斥展开） -->
+      <!-- 唯一左侧功能抽屉（互斥展开，由顶栏右侧按钮组切换） -->
       <aside
         v-if="activeDrawer"
         class="left-drawer"
@@ -1107,7 +1104,18 @@ onBeforeUnmount(() => {
           </ul>
           <div class="side-body" :class="{ dim: loading && !ready }">
             <template v-if="ready">
-              <p class="pre">{{ scriptText || '暂无讲稿' }}</p>
+              <p v-if="scriptText" class="pre">{{ scriptText }}</p>
+              <div v-else class="side-empty-gen">
+                <p class="none">暂无讲稿</p>
+                <div v-if="needsGeneration && (!chapterJob || chapterJob.kind === 'render')" class="side-empty-acts">
+                  <el-button size="small" :loading="startingGen === 'notes'" :disabled="Boolean(startingGen)" @click="startChapterGen('notes')">
+                    <AppIcon name="wand" :size="13" /> 生成讲稿
+                  </el-button>
+                  <el-button size="small" type="primary" :loading="startingGen === 'full'" :disabled="Boolean(startingGen)" @click="startChapterGen('full')">
+                    <AppIcon name="film" :size="13" /> 一键生成到视频
+                  </el-button>
+                </div>
+              </div>
             </template>
             <div v-else-if="!loading" class="side-error">
               <span class="none">读取失败</span>
@@ -1133,74 +1141,209 @@ onBeforeUnmount(() => {
       <!-- 主舞台区：沉浸居中大屏 PPT / 微课视频 -->
       <div class="main">
         <div class="stage-inner">
-          <!-- 按知识点微课视频切换条（单行精简，统一用下载下拉菜单） -->
-          <div v-if="knowledgeVideos.length" class="kp-video-bar">
-            <div class="mode-seg" role="tablist" aria-label="播放模式">
+          <!-- 顶栏：左侧播放/分段切换，右侧统一面板入口（目录 / 页面 / 讲稿 / AI）与下载 -->
+          <div class="kp-video-bar">
+            <template v-if="knowledgeVideos.length">
+              <div class="mode-seg" role="tablist" aria-label="播放模式">
+                <button
+                  type="button"
+                  role="tab"
+                  :aria-selected="videoOn"
+                  :class="{ on: videoOn }"
+                  title="播放知识点微课视频"
+                  @click="switchMode('video')"
+                >
+                  <AppIcon name="film" :size="12" /> 微课视频
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  :aria-selected="!videoOn"
+                  :class="{ on: !videoOn }"
+                  title="查看高清静态 PPT 课件页图"
+                  @click="switchMode('slides')"
+                >
+                  <AppIcon name="presentation" :size="12" /> 课件页图
+                </button>
+              </div>
+
+              <el-select
+                :model-value="activeKpIndex"
+                size="small"
+                class="kvb-select"
+                placeholder="选择微课分段"
+                @change="onSelectKpVideo"
+              >
+                <template #label="{ label }">
+                  <span class="kvb-selected" :title="String(label ?? '')">{{ label }}</span>
+                </template>
+                <el-option v-if="hasFullVideo" value="" :label="`整章完整视频（${course?.time ?? ''}）`" />
+                <el-option
+                  v-for="kv in knowledgeVideos"
+                  :key="kv.index"
+                  :value="kv.index"
+                  :label="`${stripSectionPrefix(kv.section) ? stripSectionPrefix(kv.section) + ' · ' : ''}${kv.title}（${formatDuration(kv.seconds)}）`"
+                />
+              </el-select>
+
+              <div class="kvb-nav">
+                <el-button
+                  size="small"
+                  :disabled="!prevKpVideo"
+                  :title="prevKpVideo ? `上一段：${prevKpVideo.title}` : '已是第一段'"
+                  aria-label="上一段"
+                  @click="playPrevSegment"
+                >
+                  <AppIcon name="skip-back" :size="13" />
+                </el-button>
+                <el-button
+                  size="small"
+                  :disabled="!nextKpVideo"
+                  :title="nextKpVideo ? `下一段：${nextKpVideo.title}` : '已是最后一段'"
+                  aria-label="下一段"
+                  @click="playNextSegment"
+                >
+                  <AppIcon name="skip-forward" :size="13" />
+                </el-button>
+              </div>
+            </template>
+
+            <template v-else-if="kpNavItems.length">
+              <div v-if="hasFullVideo" class="mode-seg" role="tablist" aria-label="播放模式">
+                <button
+                  type="button"
+                  role="tab"
+                  :aria-selected="videoOn"
+                  :class="{ on: videoOn }"
+                  @click="switchMode('video')"
+                >
+                  <AppIcon name="film" :size="12" /> 整章视频
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  :aria-selected="!videoOn"
+                  :class="{ on: !videoOn }"
+                  @click="switchMode('slides')"
+                >
+                  <AppIcon name="presentation" :size="12" /> 课件页图
+                </button>
+              </div>
+              <span class="kvb-label"><AppIcon name="book-marked" :size="14" /> 知识点分段</span>
+              <div class="kvb-chips">
+                <button
+                  v-for="kp in kpNavItems"
+                  :key="kp.key"
+                  type="button"
+                  class="kvb-chip"
+                  :class="{ on: kp.pages.includes(index) }"
+                  :title="`${kp.label} · 第 ${pageRanges(kp.pages)} 页`"
+                  @click="go(kp.startPage)"
+                >
+                  <span class="kvb-t" :title="kp.label">{{ kp.label }}</span>
+                  <em class="num">第{{ pageRanges(kp.pages) }}页</em>
+                </button>
+              </div>
+            </template>
+
+            <div v-else-if="hasFullVideo" class="mode-seg" role="tablist" aria-label="播放模式">
               <button
                 type="button"
                 role="tab"
                 :aria-selected="videoOn"
                 :class="{ on: videoOn }"
-                title="播放知识点微课视频"
                 @click="switchMode('video')"
               >
-                <AppIcon name="film" :size="12" /> 微课视频
+                <AppIcon name="film" :size="12" /> 整章视频
               </button>
               <button
                 type="button"
                 role="tab"
                 :aria-selected="!videoOn"
                 :class="{ on: !videoOn }"
-                title="查看高清静态 PPT 课件页图"
                 @click="switchMode('slides')"
               >
                 <AppIcon name="presentation" :size="12" /> 课件页图
               </button>
             </div>
 
-            <el-select
-              :model-value="activeKpIndex"
-              size="small"
-              class="kvb-select"
-              placeholder="选择微课分段"
-              @change="onSelectKpVideo"
-            >
-              <template #label="{ label }">
-                <span class="kvb-selected" :title="String(label ?? '')">{{ label }}</span>
-              </template>
-              <el-option v-if="hasFullVideo" value="" :label="`整章完整视频（${course?.time ?? ''}）`" />
-              <el-option
-                v-for="kv in knowledgeVideos"
-                :key="kv.index"
-                :value="kv.index"
-                :label="`${stripSectionPrefix(kv.section) ? stripSectionPrefix(kv.section) + ' · ' : ''}${kv.title}（${formatDuration(kv.seconds)}）`"
-              />
-            </el-select>
+            <div v-else-if="chapterJob && chapterJob.kind !== 'render'" class="kvb-gen-strip">
+              <span class="chip chip--accent">{{ chapterJob.title }}</span>
+              <span class="kvb-gen-stage num">{{ chapterJob.progress.stage || '进行中' }} · {{ Math.round(chapterJob.progress.percent ?? 0) }}%</span>
+            </div>
 
-            <div class="kvb-nav">
+            <div v-else-if="needsGeneration" class="kvb-gen-strip">
+              <span class="kvb-unready">尚未生成讲稿</span>
               <el-button
                 size="small"
-                :disabled="!prevKpVideo"
-                :title="prevKpVideo ? `上一段：${prevKpVideo.title}` : '已是第一段'"
-                aria-label="上一段"
-                @click="playPrevSegment"
+                :loading="startingGen === 'notes'"
+                :disabled="Boolean(startingGen)"
+                @click="startChapterGen('notes')"
               >
-                <AppIcon name="skip-back" :size="13" />
+                <AppIcon name="wand" :size="13" /> 生成讲稿<em class="paid">计费</em>
               </el-button>
               <el-button
                 size="small"
-                :disabled="!nextKpVideo"
-                :title="nextKpVideo ? `下一段：${nextKpVideo.title}` : '已是最后一段'"
-                aria-label="下一段"
-                @click="playNextSegment"
+                type="primary"
+                :loading="startingGen === 'full'"
+                :disabled="Boolean(startingGen)"
+                @click="startChapterGen('full')"
               >
-                <AppIcon name="skip-forward" :size="13" />
+                <AppIcon name="film" :size="13" /> 一键生成到视频<em class="paid">计费</em>
               </el-button>
             </div>
 
-            <span class="kvb-spacer" />
+            <span v-if="knowledgeVideos.length || !kpNavItems.length" class="kvb-spacer" />
 
-            <el-dropdown trigger="click" class="kvb-dl-menu">
+            <div class="panel-seg" role="group" aria-label="课件面板切换">
+              <button
+                type="button"
+                class="panel-seg-btn"
+                :class="{ on: activeDrawer === 'tree' }"
+                :aria-pressed="activeDrawer === 'tree'"
+                title="章节与知识点目录"
+                @click="openDrawer('tree')"
+              >
+                <AppIcon name="list-tree" :size="13" />
+                <span>目录</span>
+              </button>
+              <button
+                type="button"
+                class="panel-seg-btn"
+                :class="{ on: activeDrawer === 'pages' }"
+                :aria-pressed="activeDrawer === 'pages'"
+                :title="`页面缩略图总览（共 ${total} 页）`"
+                @click="openDrawer('pages')"
+              >
+                <AppIcon name="layout-grid" :size="13" />
+                <span>页面</span>
+              </button>
+              <button
+                type="button"
+                class="panel-seg-btn"
+                :class="{ on: activeDrawer === 'notes' }"
+                :aria-pressed="activeDrawer === 'notes'"
+                title="当前页口播讲稿"
+                @click="openDrawer('notes')"
+              >
+                <AppIcon name="file" :size="13" />
+                <span>讲稿</span>
+                <span v-if="notesHasAlert" class="panel-dot" :class="{ danger: Boolean(pageError) }" />
+              </button>
+              <button
+                type="button"
+                class="panel-seg-btn panel-seg-btn--ai"
+                :class="{ on: activeDrawer === 'ai' }"
+                :aria-pressed="activeDrawer === 'ai'"
+                title="AI 改写讲稿（快捷键 Ctrl+J）"
+                @click="openDrawer('ai')"
+              >
+                <AppIcon name="sparkles" :size="13" />
+                <span>AI</span>
+              </button>
+            </div>
+
+            <el-dropdown v-if="knowledgeVideos.length" trigger="click" class="kvb-dl-menu">
               <button type="button" class="kvb-dl" title="下载当前微课或打包下载全部微课">
                 <AppIcon name="download" :size="13" /> 下载 <AppIcon name="chevron-down" :size="12" />
               </button>
@@ -1228,43 +1371,6 @@ onBeforeUnmount(() => {
                 </el-dropdown-menu>
               </template>
             </el-dropdown>
-          </div>
-          <div v-else-if="kpNavItems.length" class="kp-video-bar">
-            <div v-if="hasFullVideo" class="mode-seg" role="tablist" aria-label="播放模式">
-              <button
-                type="button"
-                role="tab"
-                :aria-selected="videoOn"
-                :class="{ on: videoOn }"
-                @click="switchMode('video')"
-              >
-                <AppIcon name="film" :size="12" /> 整章视频
-              </button>
-              <button
-                type="button"
-                role="tab"
-                :aria-selected="!videoOn"
-                :class="{ on: !videoOn }"
-                @click="switchMode('slides')"
-              >
-                <AppIcon name="presentation" :size="12" /> 课件页图
-              </button>
-            </div>
-            <span class="kvb-label"><AppIcon name="book-marked" :size="14" /> 知识点分段</span>
-            <div class="kvb-chips">
-              <button
-                v-for="kp in kpNavItems"
-                :key="kp.key"
-                type="button"
-                class="kvb-chip"
-                :class="{ on: kp.pages.includes(index) }"
-                :title="`${kp.label} · 第 ${pageRanges(kp.pages)} 页`"
-                @click="go(kp.startPage)"
-              >
-                <span class="kvb-t" :title="kp.label">{{ kp.label }}</span>
-                <em class="num">第{{ pageRanges(kp.pages) }}页</em>
-              </button>
-            </div>
           </div>
 
           <div class="stage" @wheel="onWheel">
@@ -1419,149 +1525,75 @@ onBeforeUnmount(() => {
   user-select: none;
 }
 
-/* ------------------------------------------------------------ 左侧贴边悬浮引导胶囊（悬停显示，平时零占位） */
+/* ------------------------------------------------------------ 顶栏右侧统一面板切换组 */
 
-.guide-dock-col {
-  position: absolute;
-  top: 50%;
-  left: 0;
-  transform: translateY(-50%);
-  width: 22px;
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  justify-content: center;
-  padding: 14px 0 14px 6px;
-  z-index: 45;
-  transition: width 180ms cubic-bezier(0.32, 0.72, 0, 1);
-}
-
-.guide-dock-col.open,
-.guide-dock-col:has(:focus-visible) {
-  width: 72px;
-}
-
-.guide-dock-handle {
-  position: absolute;
-  left: 0;
-  top: 50%;
-  transform: translateY(-50%);
-  width: 18px;
-  height: 46px;
-  padding: 0;
-  display: grid;
-  place-items: center;
-  border: 1px solid var(--btn-border);
-  border-left: 0;
-  border-radius: 0 8px 8px 0;
-  background: var(--bg-surface);
-  color: var(--text-3);
-  cursor: pointer;
-  opacity: 0.9;
-  transition: opacity 150ms ease, background-color 150ms ease, color 150ms ease;
-}
-
-.guide-dock-col:hover .guide-dock-handle,
-.guide-dock-col.open .guide-dock-handle,
-.guide-dock-col:has(:focus-visible) .guide-dock-handle {
-  opacity: 0;
-  pointer-events: none;
-}
-
-.guide-dock {
-  display: flex;
-  flex-direction: column;
+.panel-seg {
+  flex: 0 0 auto;
+  display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 7px 5px;
-  border: 1px solid var(--dock-border);
-  border-radius: 15px;
-  background: var(--bg-dock);
-  backdrop-filter: blur(12px);
-  box-shadow: var(--shadow-2);
-  opacity: 0;
-  transform: translateX(-16px);
-  pointer-events: none;
-  transition: transform 200ms cubic-bezier(0.32, 0.72, 0, 1), opacity 150ms ease;
+  gap: 4px;
+  padding: 2px 3px;
+  height: 30px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-btn);
+  background: var(--bg-elevated);
 }
 
-.guide-dock-col.open .guide-dock,
-.guide-dock-col:has(:focus-visible) .guide-dock {
-  opacity: 1;
-  transform: translateX(0);
-  pointer-events: auto;
-}
-
-:global([data-theme='dark']) .guide-dock {
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(255, 255, 255, 0.05);
-}
-
-.dock-item {
-  position: relative;
-  width: 44px;
-  height: 46px;
-  padding: 0;
+.panel-seg-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-width: 62px;
+  height: 24px;
+  padding: 0 12px;
   border: 0;
-  border-radius: 11px;
+  border-radius: 5px;
   background: transparent;
   color: var(--text-2);
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 3px;
-  font-size: 11px;
+  font-size: var(--fs-xs);
   font-weight: 500;
+  white-space: nowrap;
   cursor: pointer;
   transition: background-color var(--dur-fast), color var(--dur-fast), box-shadow var(--dur-fast);
 }
 
-.dock-item:hover {
-  background: var(--bg-subtle);
+.panel-seg-btn:hover {
+  background: color-mix(in srgb, var(--bg-surface) 60%, transparent);
   color: var(--text-1);
 }
 
-.dock-item.on {
+.panel-seg-btn.on {
+  background: var(--bg-surface);
+  color: var(--accent);
+  font-weight: 600;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 30%, var(--border)), 0 1px 2px rgba(17, 24, 21, 0.06);
+}
+
+.panel-seg-btn--ai {
+  color: var(--accent);
+}
+
+.panel-seg-btn--ai:hover {
   background: var(--accent-weak);
   color: var(--accent);
-  font-weight: 700;
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 24%, transparent);
 }
 
-.dock-item--ai {
-  color: var(--accent);
-}
-
-.dock-item--ai:hover {
-  background: var(--accent-weak);
-  color: var(--accent);
-}
-
-.dock-item--ai.on {
+.panel-seg-btn--ai.on {
   background: var(--accent-btn-bg);
   color: var(--accent-btn-text);
   box-shadow: none;
 }
 
-.dock-div {
-  width: 26px;
-  height: 1px;
-  background: var(--border);
-  margin: 2px 0;
-}
-
-.dock-dot {
-  position: absolute;
-  top: 6px;
-  right: 7px;
-  width: 7px;
-  height: 7px;
+.panel-dot {
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
   background: var(--warn-fill);
-  box-shadow: 0 0 0 1.5px var(--bg-surface);
+  flex: 0 0 auto;
 }
 
-.dock-dot.danger {
+.panel-dot.danger {
   background: var(--danger);
 }
 
@@ -1698,13 +1730,13 @@ onBeforeUnmount(() => {
   margin-left: 0;
 }
 
-/* ------------------------------------------------------------ 页面双列缩略图面板 */
+/* ------------------------------------------------------------ 页面单列缩略图面板（PPT 左侧栏风格） */
 
 .pages-body {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 12px 14px 16px;
+  padding: 10px 12px 16px;
   display: flex;
   flex-direction: column;
   gap: 14px;
@@ -1747,7 +1779,7 @@ onBeforeUnmount(() => {
 
 .thumb-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: minmax(0, 1fr);
   gap: 10px;
 }
 
@@ -1851,7 +1883,7 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   align-items: center;
-  padding: 12px 26px 14px 16px;
+  padding: 12px 24px 14px;
   background: var(--bg-app);
 }
 
@@ -2032,9 +2064,9 @@ video.screen {
 }
 
 .kvb-select {
-  flex: 1 1 200px;
-  min-width: 170px;
-  max-width: 300px;
+  flex: 1 1 160px;
+  min-width: 130px;
+  max-width: 260px;
 }
 
 .kvb-selected {
@@ -2145,8 +2177,8 @@ video.screen {
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  padding: 2px;
-  height: var(--h-ctl-sm);
+  padding: 2px 3px;
+  height: 30px;
   border: 1px solid var(--border);
   border-radius: var(--r-btn);
   background: var(--bg-elevated);
@@ -2156,10 +2188,10 @@ video.screen {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  height: 22px;
+  height: 24px;
   padding: 0 10px;
   border: 0;
-  border-radius: 4px;
+  border-radius: 5px;
   background: transparent;
   color: var(--text-2);
   font-size: var(--fs-xs);
@@ -2210,6 +2242,52 @@ video.screen {
 
 .kvb-spacer {
   flex: 1 1 8px;
+}
+
+.kvb-gen-strip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.kvb-gen-strip :deep(.el-button + .el-button) {
+  margin-left: 0;
+}
+
+.kvb-gen-strip :deep(.el-button > span) {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.kvb-unready,
+.kvb-gen-stage {
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+  white-space: nowrap;
+}
+
+.side-empty-gen {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.side-empty-acts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.side-empty-acts :deep(.el-button + .el-button) {
+  margin-left: 0;
+}
+
+.side-empty-acts :deep(.el-button > span) {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
 }
 
 .kvb-dl-menu {
@@ -2636,21 +2714,21 @@ video.screen {
   }
 }
 
-/* 极窄视口下，左侧单抽屉自动切为紧贴引导条的悬浮卡片，始终不挤压主舞台 */
+/* 极窄视口下，左侧单抽屉自动切为悬浮卡片，始终不挤压主舞台 */
 @container slides-pane (max-width: 900px) {
   .left-drawer {
     position: absolute;
     top: 12px;
     bottom: 12px;
-    left: 74px;
+    left: 12px;
     margin: 0;
-    max-width: calc(100cqw - 90px);
+    max-width: calc(100cqw - 24px);
     border-color: var(--border-strong);
     box-shadow: 0 18px 46px rgba(17, 24, 21, 0.16), 0 2px 8px rgba(17, 24, 21, 0.06);
   }
 
   .main {
-    padding: 10px 14px 12px 10px;
+    padding: 10px 14px 12px;
   }
 }
 </style>

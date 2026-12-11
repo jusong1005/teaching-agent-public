@@ -1120,6 +1120,7 @@ export interface AssistantSession {
   mode: AssistantMode
   messageCount: number
   updatedAt: number
+  pinned?: boolean
 }
 
 export interface AssistantRewriteResult {
@@ -1592,6 +1593,10 @@ export const api = {
   },
   assistantDeleteSessions: (scopes: string[]) =>
     post<{ ok: boolean; deleted: number }>('/api/assistant/sessions/delete', { scopes }),
+  assistantUpdateSessionMeta: (payload: { scope: string; title?: string; pinned?: boolean }) =>
+    post<{ ok: boolean; meta: { scope: string; title: string; pinned: boolean } }>('/api/assistant/sessions/meta', payload),
+  assistantExportUrl: (scope: string) =>
+    withToken(`${API_BASE}/api/assistant/sessions/export?scope=${encodeURIComponent(scope)}`),
   assistantDeleteMessages: (ids: string[]) =>
     post<{ ok: boolean; deleted: number }>('/api/assistant/messages/delete', { ids }),
   exercisesBatchDelete: (items: Array<{ chapterId: string; id: string }>) =>
@@ -1611,6 +1616,7 @@ export const api = {
     counts?: Partial<Record<QuestionType, number>>
     providerId?: string
     model?: string
+    thinking?: 'on' | 'off'
   }) => post<AssistantExerciseResult>('/api/assistant/exercises', payload, 300000),
   importDraftExercises: (chapterId: string, questions: AssistantDraftQuestion[], messageId?: string) =>
     post<ImportDraftResult>(
@@ -1628,6 +1634,7 @@ export const api = {
     mentions?: MentionItem[]
     providerId?: string
     model?: string
+    thinking?: 'on' | 'off'
   }) => post<AssistantRewriteResult>('/api/assistant/rewrite', payload, 240000),
   assistantApplyRewrite: (payload: {
     items: Array<{ draftId: string; chapterId: string; page: number; target: RewriteTarget; text: string }>
@@ -1643,6 +1650,7 @@ export const api = {
     instruction: string
     providerId?: string
     model?: string
+    thinking?: 'on' | 'off'
   }) => post<AssistantInlineEditResult>('/api/assistant/inline-edit', payload, 120000),
   assistantTemplates: () => get<{ templates: PromptTemplate[] }>('/api/assistant/templates'),
   saveAssistantTemplate: (payload: Partial<PromptTemplate> & { name: string; prompt: string }) =>
@@ -1666,9 +1674,11 @@ export const api = {
       mentions?: MentionItem[]
       providerId?: string
       model?: string
+      thinking?: 'on' | 'off'
     },
     handlers: {
       onMeta?: (data: { userMessage: AssistantMessage; sources: AssistantSource[]; model: string }) => void
+      onReasoning?: (text: string) => void
       onDelta?: (text: string) => void
       onDone?: (data: { message: AssistantMessage; costCny: number }) => void
       onError?: (message: string) => void
@@ -1701,6 +1711,7 @@ export const api = {
       try {
         const parsed = JSON.parse(rawData)
         if (evt === 'meta') handlers.onMeta?.(parsed)
+        else if (evt === 'reasoning') handlers.onReasoning?.(String(parsed.text ?? ''))
         else if (evt === 'delta') handlers.onDelta?.(String(parsed.text ?? ''))
         else if (evt === 'done') handlers.onDone?.(parsed)
         else if (evt === 'error') handlers.onError?.(String(parsed.error ?? '生成失败'))

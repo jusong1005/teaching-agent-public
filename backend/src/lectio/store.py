@@ -83,6 +83,13 @@ CREATE TABLE IF NOT EXISTS assistant_messages (
 );
 CREATE INDEX IF NOT EXISTS assistant_messages_scope ON assistant_messages(scope, created_at);
 
+CREATE TABLE IF NOT EXISTS assistant_session_meta (
+    scope      TEXT PRIMARY KEY,
+    title      TEXT NOT NULL DEFAULT '',
+    pinned     INTEGER NOT NULL DEFAULT 0,
+    pinned_at  REAL NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS embedding_cache (
     key        TEXT NOT NULL,
     model      TEXT NOT NULL,
@@ -485,8 +492,10 @@ def clear_assistant_messages(scope: str) -> int:
     conn = connect(create=False)
     if conn is None:
         return 0
+    sc = str(scope or "")
     with closing(conn), conn:
-        cur = conn.execute("DELETE FROM assistant_messages WHERE scope = ?", (str(scope or ""),))
+        cur = conn.execute("DELETE FROM assistant_messages WHERE scope = ?", (sc,))
+        conn.execute("DELETE FROM assistant_session_meta WHERE scope = ?", (sc,))
         return int(cur.rowcount or 0)
 
 
@@ -504,7 +513,81 @@ def delete_assistant_scopes(scopes: list[str]) -> int:
             f"DELETE FROM assistant_messages WHERE scope IN ({placeholders})",
             tuple(cleaned),
         )
+        conn.execute(
+            f"DELETE FROM assistant_session_meta WHERE scope IN ({placeholders})",
+            tuple(cleaned),
+        )
         return int(cur.rowcount or 0)
+
+
+def get_assistant_session_meta(scope: str) -> dict[str, Any]:
+    """读取单个 AI 会话的自定义标题与置顶状态。"""
+    sc = str(scope or "").strip()
+    if not sc:
+        return {"scope": "", "title": "", "pinned": False, "pinnedAt": 0.0}
+    conn = connect(create=False)
+    if conn is None:
+        return {"scope": sc, "title": "", "pinned": False, "pinnedAt": 0.0}
+    with closing(conn):
+        row = conn.execute(
+            "SELECT title, pinned, pinned_at FROM assistant_session_meta WHERE scope = ?",
+            (sc,),
+        ).fetchone()
+    if not row:
+        return {"scope": sc, "title": "", "pinned": False, "pinnedAt": 0.0}
+    return {
+        "scope": sc,
+        "title": str(row["title"] or ""),
+        "pinned": bool(row["pinned"]),
+        "pinnedAt": float(row["pinned_at"] or 0.0),
+    }
+
+
+def update_assistant_session_meta(
+    scope: str,
+    *,
+    title: str | None = None,
+    pinned: bool | None = None,
+) -> dict[str, Any]:
+    """更新 AI 会话的自定义标题或置顶状态。"""
+    sc = str(scope or "").strip()
+    if not sc:
+        return {"scope": "", "title": "", "pinned": False, "pinnedAt": 0.0}
+    conn = connect(create=True)
+    assert conn is not None
+    with closing(conn), conn:
+        row = conn.execute(
+            "SELECT title, pinned, pinned_at FROM assistant_session_meta WHERE scope = ?",
+            (sc,),
+        ).fetchone()
+        next_title = str(row["title"] or "") if row else ""
+        next_pinned = bool(row["pinned"]) if row else False
+        next_pinned_at = float(row["pinned_at"] or 0.0) if row else 0.0
+        if title is not None:
+            next_title = " ".join(str(title).split())[:60]
+        if pinned is not None:
+            next_pinned = bool(pinned)
+            next_pinned_at = time.time() if next_pinned else 0.0
+        if not next_title and not next_pinned:
+            conn.execute("DELETE FROM assistant_session_meta WHERE scope = ?", (sc,))
+        else:
+            conn.execute(
+                """
+                INSERT INTO assistant_session_meta (scope, title, pinned, pinned_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(scope) DO UPDATE SET
+                    title = excluded.title,
+                    pinned = excluded.pinned,
+                    pinned_at = excluded.pinned_at
+                """,
+                (sc, next_title, 1 if next_pinned else 0, next_pinned_at),
+            )
+    return {
+        "scope": sc,
+        "title": next_title,
+        "pinned": next_pinned,
+        "pinnedAt": next_pinned_at,
+    }
 
 
 def delete_assistant_messages(ids: list[str]) -> int:
@@ -536,6 +619,17 @@ def list_assistant_sessions(chapter_id: str = "", mode: str = "") -> list[dict[s
             "SELECT scope, role, mode, content, created_at FROM assistant_messages "
             "ORDER BY created_at ASC"
         ).fetchall()
+        meta_rows = conn.execute(
+            "SELECT scope, title, pinned, pinned_at FROM assistant_session_meta"
+        ).fetchall()
+    meta_map = {
+        str(m["scope"] or "").strip(): {
+            "title": str(m["title"] or "").strip(),
+            "pinned": bool(m["pinned"]),
+            "pinnedAt": float(m["pinned_at"] or 0.0),
+        }
+        for m in meta_rows
+    }
     buckets: dict[str, dict[str, Any]] = {}
     for r in rows:
         sc = str(r["scope"] or "").strip()
@@ -558,6 +652,8 @@ def list_assistant_sessions(chapter_id: str = "", mode: str = "") -> list[dict[s
                 "mode": str(r["mode"] or "ask"),
                 "messageCount": 0,
                 "updatedAt": 0.0,
+                "pinned": False,
+                "_pinnedAt": 0.0,
             }
             buckets[sc] = cur
         cur["messageCount"] += 1
@@ -574,9 +670,20 @@ def list_assistant_sessions(chapter_id: str = "", mode: str = "") -> list[dict[s
         if (not want_mode or item["mode"] == want_mode)
     ]
     for item in out:
+        meta = meta_map.get(item["scope"])
+        if meta:
+            if meta["title"]:
+                item["title"] = meta["title"]
+            item["pinned"] = meta["pinned"]
+            item["_pinnedAt"] = meta["pinnedAt"]
         if not item["title"]:
             item["title"] = "未命名对话"
-    out.sort(key=lambda x: x["updatedAt"], reverse=True)
+    out.sort(
+        key=lambda x: (1 if x["pinned"] else 0, x["_pinnedAt"] if x["pinned"] else x["updatedAt"]),
+        reverse=True,
+    )
+    for item in out:
+        item.pop("_pinnedAt", None)
     return out
 
 

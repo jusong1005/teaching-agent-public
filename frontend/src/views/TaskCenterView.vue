@@ -662,11 +662,10 @@ onBeforeUnmount(() => {
 
 .log-panel {
   margin-top: 12px;
-  border: 1px solid color-mix(in srgb, var(--bg-stage) 76%, #ffffff);
+  border: 1px solid var(--border);
   border-radius: var(--r-panel);
   overflow: hidden;
-  background: var(--bg-stage);
-  box-shadow: var(--shadow-1);
+  background: var(--bg-elevated);
 }
 
 .log-head {
@@ -674,9 +673,9 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   padding: 7px 14px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.09);
-  background: color-mix(in srgb, var(--bg-stage) 88%, #ffffff);
-  color: #e6edf3;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-subtle);
+  color: var(--text-2);
   font-size: var(--fs-xs);
 }
 
@@ -685,15 +684,15 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 6px;
   font-weight: 600;
-  color: #e6edf3;
+  color: var(--text-1);
 }
 
 .log-title :deep(svg) {
-  color: #38d2c6;
+  color: var(--accent);
 }
 
 .log-count {
-  color: #a8b3c2;
+  color: var(--text-3);
 }
 
 .log {
@@ -701,8 +700,8 @@ onBeforeUnmount(() => {
   max-height: 280px;
   overflow: auto;
   padding: 12px 14px;
-  background: var(--bg-stage);
-  color: #e6edf3;
+  background: var(--bg-elevated);
+  color: var(--text-1);
   font-family: var(--font-mono);
   font-size: var(--fs-xs);
   line-height: 1.7;

@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { ElButton, ElMessage, ElMessageBox, ElNotification } from 'element-plus'
 
 import { ApiError, api } from '@/api/client'
+import { ensureRenderer } from '@/lib/renderer'
 import { clearSetupSeen, markSetupSeen, setupSeen } from '@/lib/setup'
 import CommandPalette from '@/components/CommandPalette.vue'
 import IconRail from '@/components/IconRail.vue'
@@ -84,13 +85,88 @@ function onKey(e: KeyboardEvent) {
   }
 }
 
-/* -------------------------------------------------- 桌面壳：拖文件导入、关闭前确认 */
+/* -------------------------------------------------- 窗口全局拖放：拖文件导入、直接提示生成 */
 
 const dropHover = ref(false)
 const COURSEWARE = /\.(pptx?|pdf|zip|7z|rar|tar|tar\.gz|tgz|tar\.bz2|tbz2|tar\.xz|txz)$/i
 const SLIDE_IMAGE = /\.(png|jpe?g|webp|bmp)$/i
 
-/** 把 PPT / PDF / 幻灯片图片拖进窗口 = 导入（原文件不动），然后跳到课程页的「课件」栏 */
+async function startDroppedJob(kind: 'notes' | 'full', pptPath: string) {
+  if (kind === 'full' && providers.ttsProblem) {
+    ElMessage.warning(`${providers.ttsProblem}，请先在「设置 → 模型服务」中配置语音合成`)
+    return
+  }
+  if (!(await ensureRenderer(kind, pptPath))) return
+  const job = await live.startJob({
+    kind,
+    ppt: pptPath,
+    sectionLevel: 4,
+    sectionMinutes: 3,
+    minKpMinutes: kind === 'full' ? 1 : undefined,
+    qualityCheck: false,
+    voice: kind === 'full' ? providers.defaultVoice : undefined,
+    noChapterVideo: kind === 'full' ? true : undefined,
+  })
+  if (!job) {
+    ElMessage.error(live.error || '任务启动失败')
+    return
+  }
+  ElMessage.success(`已开始：${job.title}`)
+}
+
+async function finishDroppedImport(importedPaths: string[], needRenderPaths: string[], count: number) {
+  await Promise.all([live.loadCourses(), live.loadImported(), live.loadCatalog()])
+  if (needRenderPaths.length) void live.renderImported(needRenderPaths)
+  const firstPath = importedPaths[0] || ''
+  const firstName = firstPath.split(/[\\/]/).pop() ?? ''
+  const firstStem = firstName.replace(/\.(pptx?|pdf)$/i, '')
+  await router.push({ path: '/courses', query: firstStem ? { tab: 'slides', chapter: firstStem } : { tab: 'slides' } })
+
+  if (!firstPath) return
+  const noteTitle = count === 1 ? `已导入「${firstStem || firstName}」` : `已导入 ${count} 份课件`
+  const subText = needRenderPaths.length
+    ? '正在后台渲染课件画面，现在就可以直接发起生成：'
+    : '课件画面已就绪，现在就可以直接发起生成：'
+  const handle = ElNotification({
+    type: 'success',
+    title: noteTitle,
+    duration: 12000,
+    message: h('div', { style: 'display:flex;flex-direction:column;gap:8px;' }, [
+      h('span', subText),
+      h('div', { style: 'display:flex;gap:8px;flex-wrap:wrap;' }, [
+        h(
+          ElButton,
+          {
+            size: 'small',
+            onClick: () => {
+              handle.close()
+              void startDroppedJob('notes', firstPath)
+            },
+          },
+          () => '生成讲稿',
+        ),
+        h(
+          ElButton,
+          {
+            size: 'small',
+            type: 'primary',
+            onClick: () => {
+              handle.close()
+              void startDroppedJob('full', firstPath)
+            },
+          },
+          () => '一键生成到视频',
+        ),
+      ]),
+    ]),
+  })
+}
+
+function currentDropDestination() {
+  return live.currentGroup && !live.currentGroup.virtual ? { courseId: live.currentGroup.id } : {}
+}
+
+/** 桌面端：把 PPT / PDF / 幻灯片图片拖进窗口 = 立刻导入并弹出生成提示 */
 async function importDropped(paths: string[]) {
   const files = paths.filter((p) => COURSEWARE.test(p))
   const images = paths.filter((p) => SLIDE_IMAGE.test(p))
@@ -98,14 +174,15 @@ async function importDropped(paths: string[]) {
     ElMessage.warning('只能导入 .ppt / .pptx / .pdf、幻灯片图片（.png / .jpg / .webp），或课件压缩包（.zip / .7z / .rar / .tar.gz）')
     return
   }
+  const to = currentDropDestination()
   let ok = 0
   const importedPaths: string[] = []
   const needRenderPaths: string[] = []
   for (const path of files) {
     try {
-      const result = await api.importLocal(path)
+      const result = await api.importLocal(path, to)
       const list = result.files ?? [result]
-      ok += list.length          // 课件包会拆成一章一份
+      ok += list.length
       for (const item of list) {
         if (item.path) {
           importedPaths.push(item.path)
@@ -119,7 +196,7 @@ async function importDropped(paths: string[]) {
   }
   if (images.length) {
     try {
-      const result = await api.importLocalImages(images)
+      const result = await api.importLocalImages(images, '', to)
       ok += 1
       if (result.path) importedPaths.push(result.path)
     } catch (error) {
@@ -127,20 +204,48 @@ async function importDropped(paths: string[]) {
     }
   }
   if (!ok) return
-  await Promise.all([live.loadCourses(), live.loadImported(), live.loadCatalog()])
-  if (needRenderPaths.length) void live.renderImported(needRenderPaths)
-  const firstStem = (importedPaths[0]?.split(/[\\/]/).pop() ?? '').replace(/\.(pptx?|pdf)$/i, '')
-  const renderingMsg = needRenderPaths.length > 0
-  ElMessage.success(
-    ok === 1
-      ? renderingMsg
-        ? '已导入，正在后台渲染课件画面'
-        : '已导入图片课件，画面已就绪'
-      : renderingMsg
-        ? `已导入 ${ok} 份课件，正在后台渲染画面`
-        : `已导入 ${ok} 份课件，画面已就绪`,
-  )
-  await router.push({ path: '/courses', query: firstStem ? { tab: 'slides', chapter: firstStem } : { tab: 'slides' } })
+  await finishDroppedImport(importedPaths, needRenderPaths, ok)
+}
+
+/** 浏览器端：直接把 PPT 拖进主窗口也走同样的自动导入与生成提示闭环 */
+async function importDroppedBrowserFiles(fileList: File[]) {
+  const files = fileList.filter((f) => COURSEWARE.test(f.name))
+  const images = fileList.filter((f) => SLIDE_IMAGE.test(f.name))
+  if (!files.length && !images.length) {
+    ElMessage.warning('只能导入 .ppt / .pptx / .pdf、幻灯片图片（.png / .jpg / .webp），或课件压缩包')
+    return
+  }
+  const to = currentDropDestination()
+  let ok = 0
+  const importedPaths: string[] = []
+  const needRenderPaths: string[] = []
+  for (const file of files) {
+    try {
+      const result = await api.importCourseware(file, to)
+      const list = result.files ?? [result]
+      ok += list.length
+      for (const item of list) {
+        if (item.path) {
+          importedPaths.push(item.path)
+          needRenderPaths.push(item.path)
+        }
+      }
+    } catch (error) {
+      ElMessage.error(`「${file.name}」导入失败：${error instanceof ApiError ? error.message : String(error)}`)
+    }
+  }
+  if (images.length) {
+    try {
+      const name = images[0].name.replace(SLIDE_IMAGE, '').replace(/[-_\s]*\d+$/, '').trim() || '图片课件'
+      const result = await api.importImages(images, name.slice(0, 60), to)
+      ok += 1
+      if (result.path) importedPaths.push(result.path)
+    } catch (error) {
+      ElMessage.error(`幻灯片图片导入失败：${error instanceof ApiError ? error.message : String(error)}`)
+    }
+  }
+  if (!ok) return
+  await finishDroppedImport(importedPaths, needRenderPaths, ok)
 }
 
 /**
@@ -244,7 +349,46 @@ async function exportChooseDir() {
 const cleanups: Array<() => void> = []
 
 onMounted(async () => {
-  if (!isDesktop) return
+  if (!isDesktop) {
+    let dragDepth = 0
+    const hasFileDrag = (e: DragEvent) =>
+      Boolean(e.dataTransfer?.types && Array.from(e.dataTransfer.types).includes('Files')) && !document.querySelector('.el-dialog')
+    const onDragEnter = (e: DragEvent) => {
+      if (!hasFileDrag(e)) return
+      e.preventDefault()
+      dragDepth += 1
+      dropHover.value = true
+    }
+    const onDragOver = (e: DragEvent) => {
+      if (!hasFileDrag(e)) return
+      e.preventDefault()
+      dropHover.value = true
+    }
+    const onDragLeave = (e: DragEvent) => {
+      if (!dropHover.value) return
+      dragDepth = Math.max(0, dragDepth - 1)
+      if (dragDepth === 0 || !e.relatedTarget) dropHover.value = false
+    }
+    const onDropWindow = (e: DragEvent) => {
+      if (!hasFileDrag(e)) return
+      e.preventDefault()
+      dragDepth = 0
+      dropHover.value = false
+      const dropped = e.dataTransfer?.files ? Array.from(e.dataTransfer.files) : []
+      if (dropped.length) void importDroppedBrowserFiles(dropped)
+    }
+    window.addEventListener('dragenter', onDragEnter)
+    window.addEventListener('dragover', onDragOver)
+    window.addEventListener('dragleave', onDragLeave)
+    window.addEventListener('drop', onDropWindow)
+    cleanups.push(() => {
+      window.removeEventListener('dragenter', onDragEnter)
+      window.removeEventListener('dragover', onDragOver)
+      window.removeEventListener('dragleave', onDragLeave)
+      window.removeEventListener('drop', onDropWindow)
+    })
+    return
+  }
   cleanups.push(await onFilesDropped({ drop: (paths) => void importDropped(paths), hover: (v) => (dropHover.value = v) }))
   cleanups.push(await guardClose(confirmClose))
   cleanups.push(await onExport({ started: exportStarted, finished: exportFinished, chooseDir: exportChooseDir }))

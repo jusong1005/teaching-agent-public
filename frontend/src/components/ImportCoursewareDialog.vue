@@ -304,6 +304,9 @@ function onPicked(event: Event) {
 function onDrop(event: DragEvent) {
   dragOver.value = false
   applyFiles(event.dataTransfer?.files)
+  if (!error.value && pickedFiles.value.length && !pickedImages.value.length && (dest.value !== NEW_COURSE || newCourse.value.trim())) {
+    void upload()
+  }
 }
 
 async function upload() {

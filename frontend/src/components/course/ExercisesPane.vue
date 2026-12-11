@@ -967,6 +967,14 @@ function selectQuestion(q: Item) {
   selected.value = { qid: q.id, chapterId: q.chapterId, page: q.page || pagesOf(q.chapterId)[0] || 1, highlight: '' }
 }
 
+function onQuestionClick(q: Item) {
+  if (batchMode.value) {
+    togglePickQuestion(q)
+    return
+  }
+  selectQuestion(q)
+}
+
 async function applyPendingFocus() {
   const handoff = pendingNewExercises.current
   if (handoff) {
@@ -1804,11 +1812,13 @@ void load()
             :data-qid="`${q.chapterId}/${q.id}`"
             class="q"
             :class="{
-              on: selected?.qid === q.id && selected?.chapterId === q.chapterId,
+              on: !batchMode && selected?.qid === q.id && selected?.chapterId === q.chapterId,
+              'batch-mode': batchMode,
+              'batch-picked': batchMode && pickedKeys.includes(itemKey(q)),
               reviewed: q.reviewed,
               unreviewed: !q.reviewed,
             }"
-            @click="selectQuestion(q)"
+            @click="onQuestionClick(q)"
           >
             <header class="q-head">
               <input
@@ -3426,6 +3436,14 @@ void load()
 
 .q.on {
   background: color-mix(in srgb, var(--accent) 4%, var(--bg-elevated));
+}
+
+.q.batch-mode {
+  user-select: none;
+}
+
+.q.batch-picked {
+  background: color-mix(in srgb, var(--accent) 7%, var(--bg-elevated));
 }
 
 .q-head {

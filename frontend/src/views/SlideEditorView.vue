@@ -2953,8 +2953,8 @@ async function stop() {
 }
 
 .pg-btn {
-  width: 24px;
-  height: 22px;
+  width: 28px;
+  height: 26px;
   display: grid;
   place-items: center;
   padding: 0;
@@ -4568,8 +4568,8 @@ async function stop() {
 
 .iab-close {
   margin-left: auto;
-  width: 22px;
-  height: 22px;
+  width: 26px;
+  height: 26px;
   border: 0;
   border-radius: var(--r-sm);
   background: transparent;

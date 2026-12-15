@@ -246,7 +246,10 @@ class TestImportLocalPath(ImportTestCase):
         self.assertEqual(data["name"], "第3章 图像.pptx")
         self.assertTrue((self.import_dir / "第3章 图像.pptx").is_file())
         self.assertTrue(source.is_file(), "原文件不能被移走")
-        # 再拖一次：不覆盖，另存一份
+        # 再拖完全相同的一份：直接复用原文件，不生成无意义的 -2 副本
+        self.assertEqual(self._post(source).get_json()["name"], "第3章 图像.pptx")
+        # 内容修改后再拖同名文件：不覆盖，另存为 -2
+        source.write_bytes(b"PK" + b"y" * 160)
         self.assertEqual(self._post(source).get_json()["name"], "第3章 图像-2.pptx")
 
     def test_rejections(self):

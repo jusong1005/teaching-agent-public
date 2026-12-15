@@ -1023,8 +1023,8 @@ async function confirmMove() {
 
 .rv-edit {
   flex: 0 0 auto;
-  width: 22px;
-  height: 22px;
+  width: 26px;
+  height: 26px;
   display: grid;
   place-items: center;
   padding: 0;
@@ -1149,8 +1149,8 @@ async function confirmMove() {
 }
 
 .kp-edit {
-  width: 22px;
-  height: 22px;
+  width: 26px;
+  height: 26px;
   display: grid;
   place-items: center;
   padding: 0;
@@ -1190,9 +1190,9 @@ async function confirmMove() {
 .kp-sec-chev,
 .kp-sec-chev-spacer {
   flex: 0 0 auto;
-  width: 20px;
-  height: 24px;
-  margin-top: 2px;
+  width: 26px;
+  height: 26px;
+  margin-top: 1px;
 }
 
 .kp-sec-chev {
@@ -1234,8 +1234,8 @@ async function confirmMove() {
 
 .kp-play {
   flex: 0 0 auto;
-  width: 22px;
-  height: 22px;
+  width: 26px;
+  height: 26px;
   display: grid;
   place-items: center;
   padding: 0;

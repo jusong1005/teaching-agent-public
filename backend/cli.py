@@ -951,6 +951,8 @@ def main(argv: list[str] | None = None) -> int:
 
     # ---------------------------------------------------------- dry-run
     if args.dry_run:
+        if args.render:
+            _maybe_ai_classify_pages(slides, out_root / title, args=args, title=title, verbose=verbose)
         target = ta_io.write_text_only(slides, title, out_root / title)
         print(f"\n✅ 已写出：{target}")
         return 0
@@ -1101,6 +1103,22 @@ def main(argv: list[str] | None = None) -> int:
                        budget_cny=args.budget_cny,
                        recorder=record)
     t_start = time.time()
+    all_notes_cached = (
+        cfg.resume
+        and cache is not None
+        and bool(slides)
+        and all(bool((cache.get_page(s.index) or {}).get("note")) for s in slides)
+    )
+    if only_pages is None and not all_notes_cached:
+        _maybe_ai_classify_pages(
+            slides,
+            out_root / title,
+            args=args,
+            title=title,
+            verbose=verbose,
+            client=client,
+            model=cfg.text_model,
+        )
     try:
         return _generate(args, cfg, client, slides, title, cache, out_root, verbose, t_start)
     except BudgetExceeded as e:
@@ -1115,6 +1133,74 @@ def main(argv: list[str] | None = None) -> int:
 
 #: 花到预算上限的退出码（任务中心据此把任务标成"到上限已停"而不是"失败"）
 EXIT_BUDGET = 4
+
+
+def _short_cli_err(exc: Exception) -> str:
+    return " ".join(str(exc).split())[:120]
+
+
+def _maybe_ai_classify_pages(
+    slides: list,
+    out_dir: Path,
+    *,
+    args,
+    title: str,
+    verbose: bool,
+    client: LLMClient | None = None,
+    model: str = "",
+) -> None:
+    """在渲染完成或生成开始前，用 1 次纯文本模型调用结合全章上下文精准分类页面（cover/toc/content/ending）。
+
+    - 已有 AI 分类结果时直接跳过，不重复调用；
+    - 未配置 API Key 或网络/解析异常时静默退回规则分类，绝不阻塞渲染与生成；
+    - 绝不覆盖教师在界面上人工改过的页面分类（`manual` 优先级永远最高）。
+    """
+    text_pages = sum(1 for s in slides if str(getattr(s, "raw_text", "") or "").strip())
+    if len(slides) < 2 or text_pages < 2 or pacing.has_ai_page_kinds(out_dir):
+        pacing.apply_page_kind_overrides(slides, out_dir)
+        return
+    try:
+        use_client = client
+        use_model = model
+        if use_client is None or not use_model:
+            resolved = ta_providers.resolve(
+                api_key=getattr(args, "api_key", "") or "",
+                base_url=getattr(args, "base_url", "") or "",
+                text_model=getattr(args, "text_model", "") or "",
+                vision_model=getattr(args, "vision_model", "") or "",
+                thinking="off",
+            )
+            if not resolved.api_key or not resolved.text_model:
+                pacing.apply_page_kind_overrides(slides, out_dir)
+                return
+            run_id = getattr(args, "run_id", None) or f"classify-{time.strftime('%Y%m%d-%H%M%S')}"
+            use_client = LLMClient(
+                resolved.api_key,
+                resolved.base_url,
+                timeout=20,
+                max_retries=1,
+                thinking="off",
+                budget_cny=None,
+                recorder=lambda call: ta_store.record_call(call, run_id=run_id, course=title),
+            )
+            use_client.stage = "page_classify"
+            use_model = resolved.text_model
+        prev_stage = getattr(use_client, "stage", "")
+        prev_thinking = getattr(use_client, "thinking", "auto")
+        try:
+            use_client.stage = "page_classify"
+            use_client.thinking = "off"
+            result = pacing.classify_deck_with_llm(slides, use_client, use_model, out_dir)
+        finally:
+            use_client.stage = prev_stage
+            use_client.thinking = prev_thinking
+        if verbose and result:
+            non_content = sum(1 for v in result.values() if v != "content")
+            print(f"  智能分类：识别出 {non_content} 页非正文（封面/目录过渡/小结）")
+    except Exception as exc:  # noqa: BLE001
+        pacing.apply_page_kind_overrides(slides, out_dir)
+        if verbose:
+            print(f"  ! 智能页面分类已回退规则模式：{_short_cli_err(exc)}", file=sys.stderr)
 
 
 def figure_pages_to_redo(slides, cache, cfg, only_pages=None) -> set[int]:

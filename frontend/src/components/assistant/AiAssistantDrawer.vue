@@ -1737,14 +1737,27 @@ function renderMarkdown(raw: string): string {
   position: absolute;
   top: 0;
   bottom: 0;
-  left: -3px;
-  width: 6px;
+  left: -5px;
+  width: 10px;
   cursor: col-resize;
   z-index: 5;
 }
 
-.ai-resizer:hover {
-  background: color-mix(in srgb, var(--accent) 26%, transparent);
+.ai-resizer::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 3px;
+  transform: translateX(-50%);
+  border-radius: 2px;
+  background: transparent;
+  transition: background-color var(--dur-fast);
+}
+
+.ai-resizer:hover::after {
+  background: color-mix(in srgb, var(--accent) 42%, transparent);
 }
 
 .ai-head {
@@ -2421,8 +2434,8 @@ function renderMarkdown(raw: string): string {
 }
 
 .nudge-close {
-  width: 20px;
-  height: 20px;
+  width: 24px;
+  height: 24px;
   display: grid;
   place-items: center;
   border: 0;

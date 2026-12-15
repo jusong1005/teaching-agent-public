@@ -805,6 +805,13 @@ function openPage(index: number) {
   void router.push(`/courses/${encodeURIComponent(live.currentId)}/slides/${index}`)
 }
 
+function onPageRowDblClick(row: { index: number }, column: { columnKey?: string } | undefined, event: Event) {
+  if (column?.columnKey === 'thumb' || column?.columnKey === 'kind') return
+  const target = event?.target as HTMLElement | null
+  if (target?.closest('.thumb-cell, .kind-cell')) return
+  openPage(row.index)
+}
+
 defineExpose({ scrollToGenerate })
 </script>
 
@@ -1177,7 +1184,7 @@ defineExpose({ scrollToGenerate })
           <div class="sec-head">
             <h3>分页明细</h3>
             <div class="sec-head-right">
-              <span class="sec-hint num">共 {{ detail?.pageRows?.length ?? course.pages }} 页 · 悬停缩略图看画面，点击行编辑讲稿</span>
+              <span class="sec-hint num">共 {{ detail?.pageRows?.length ?? course.pages }} 页 · 悬停缩略图看画面，双击行编辑讲稿</span>
               <el-button
                 v-if="previewRows.some((r) => r.imageUrl)"
                 size="small"
@@ -1195,12 +1202,12 @@ defineExpose({ scrollToGenerate })
             size="small"
             class="ed-table"
             style="width: 100%"
-            @row-click="(row: { index: number }) => openPage(row.index)"
+            @row-dblclick="onPageRowDblClick"
           >
             <el-table-column prop="index" label="页" width="46" />
-            <el-table-column label="画面" width="84">
+            <el-table-column label="画面" width="84" column-key="thumb">
               <template #default="{ row }">
-                <div class="thumb-cell" @click.stop>
+                <div class="thumb-cell" @click.stop @dblclick.stop>
                   <el-popover
                     v-if="row.imageUrl"
                     trigger="hover"
@@ -1232,9 +1239,9 @@ defineExpose({ scrollToGenerate })
                 </div>
               </template>
             </el-table-column>
-            <el-table-column label="页面分类" width="132">
+            <el-table-column label="页面分类" width="132" column-key="kind">
               <template #default="{ row }">
-                <div class="kind-cell" @click.stop>
+                <div class="kind-cell" @click.stop @dblclick.stop>
                   <el-select
                     :model-value="row.pageKind || 'content'"
                     size="small"
@@ -2756,7 +2763,7 @@ defineExpose({ scrollToGenerate })
   flex-direction: column;
   align-items: flex-end;
   gap: 10px;
-  padding: 8px 2px 8px 10px;
+  padding: 12px 6px 12px 14px;
   cursor: pointer;
 }
 

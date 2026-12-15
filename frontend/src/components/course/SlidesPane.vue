@@ -1620,14 +1620,27 @@ onBeforeUnmount(() => {
   position: absolute;
   top: 0;
   bottom: 0;
-  right: -3px;
-  width: 6px;
+  right: -5px;
+  width: 10px;
   cursor: col-resize;
   z-index: 6;
 }
 
-.drawer-resizer:hover {
-  background: color-mix(in srgb, var(--accent) 26%, transparent);
+.drawer-resizer::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 3px;
+  transform: translateX(-50%);
+  border-radius: 2px;
+  background: transparent;
+  transition: background-color var(--dur-fast);
+}
+
+.drawer-resizer:hover::after {
+  background: color-mix(in srgb, var(--accent) 42%, transparent);
 }
 
 .drawer-slot-wrap {
@@ -2393,8 +2406,8 @@ video.screen {
 }
 
 .pg-btn {
-  width: 24px;
-  height: 22px;
+  width: 28px;
+  height: 26px;
   display: grid;
   place-items: center;
   padding: 0;

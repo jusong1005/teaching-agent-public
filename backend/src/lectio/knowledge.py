@@ -38,6 +38,7 @@ from .pacing import (
     _HEADING_TAIL_RE,
     _valid_cn_heading,
     _valid_section,
+    normalize_cjk_radicals,
     parse_cn_ordinal,
 )
 
@@ -152,7 +153,7 @@ def _stacked_title(lines: list[str], start: int) -> str:
 
 def headings(raw_text: str) -> list[tuple[str, str]]:
     """一页文字层里的标题：`[(编号, 名字), ...]`，按出现顺序。四级编号截成三级。"""
-    lines = (raw_text or "").splitlines()
+    lines = normalize_cjk_radicals(raw_text or "").splitlines()
     out: list[tuple[str, str]] = []
     for i, line in enumerate(lines):
         m = _HEADING_RE.match(line)
@@ -162,7 +163,11 @@ def headings(raw_text: str) -> list[tuple[str, str]]:
         number = ".".join(m.group(1).split(".")[:3])
         title = ""
         if depth <= 3:
-            title = _clean_title(m.group(2)) or _stacked_title(lines, i + 1)
+            same_line = _clean_title(m.group(2))
+            title = same_line or _stacked_title(lines, i + 1)
+            # 孤立一行的小数（如表格/打分里的 `2.8`）既无同行标题又无竖排标题行，不当作节号
+            if not same_line and not title:
+                continue
         out.append((number, title))
     return out
 
@@ -183,7 +188,7 @@ def _number_key(number: str) -> tuple[int, ...]:
 
 def _cn_headings(raw_text: str) -> list[tuple[str, str]]:
     """兜底识别一页里的中文大节标题（`一、...`、`第一节 ...`）；「第X节」无同行标题时支持竖排拼接。"""
-    lines = (raw_text or "").splitlines()
+    lines = normalize_cjk_radicals(raw_text or "").splitlines()
     out: list[tuple[str, str]] = []
     for i, line in enumerate(lines):
         m = _CN_SECTION_RE.match(line)
@@ -230,9 +235,13 @@ def _outline_cn(pages: Sequence[tuple[int, str]]) -> list[dict[str, Any]]:
     return []
 
 
+_TOP_PART_RE = re.compile(r"^第[一二三四五六七八九十\d]{1,3}(?:部分|模块|单元|篇)$")
+
+
 def _is_chapter_page(raw: str, found: list[tuple[str, str]]) -> bool:
-    return (not found and bool(_CHAPTER_LINE_RE.search(raw or ""))
-            and len(re.sub(r"\s", "", raw or "")) <= _CHAPTER_PAGE_MAX_CHARS)
+    norm = normalize_cjk_radicals(raw or "")
+    return (not found and bool(_CHAPTER_LINE_RE.search(norm))
+            and len(re.sub(r"\s", "", norm)) <= _CHAPTER_PAGE_MAX_CHARS)
 
 
 def outline(pages: Sequence[tuple[int, str]]) -> list[dict[str, Any]]:
@@ -240,9 +249,12 @@ def outline(pages: Sequence[tuple[int, str]]) -> list[dict[str, Any]]:
 
     `pages` 是这一节的全部页（导入页 + 各小节的页）；`subs` 是三级标题，只给模型当提示。
     一页上列了两个以上节标题（本章目录）的不归任何节，后面的续页也不归。
+    当课件同时包含顶层「第X部分/模块/单元/篇」与 `X.Y` 数字节号时，若某一部分在进入 `X.Y`
+    之前自带多页正文（如「第一部分：入门」或「第三部分：降维」），也会保留为独立节，避免正文页落入空白。
     """
     sections: dict[str, dict[str, Any]] = {}
     subs: dict[str, dict[str, Any]] = {}
+    parts: dict[str, dict[str, Any]] = {}
 
     def section(number: str, title: str = "") -> dict[str, Any]:
         s = sections.get(number)
@@ -261,7 +273,16 @@ def outline(pages: Sequence[tuple[int, str]]) -> list[dict[str, Any]]:
             p["title"] = title
         return p
 
+    def part_sec(number: str, title: str = "") -> dict[str, Any]:
+        s = parts.get(number)
+        if s is None:
+            s = parts[number] = {"number": number, "title": "", "pages": [], "subs": []}
+        if title and not s["title"]:
+            s["title"] = title
+        return s
+
     current: tuple[str, str] | None = None        # (节号, 小节号或空)
+    current_part: str | None = None               # 尚未进入 X.Y 小节的顶层「第X部分」
     for index, raw in pages:
         found = headings(raw)
         if _is_chapter_page(raw, found):
@@ -275,26 +296,49 @@ def outline(pages: Sequence[tuple[int, str]]) -> list[dict[str, Any]]:
                 sub(number, title)
         if len(level3) >= 2:
             current = (_section_of(level3[0]), "")      # 小节目录页：算节的页
+            current_part = None
         elif len(level3) == 1:
             current = (_section_of(level3[0]), level3[0])
+            current_part = None
         elif len(level2) >= 2:
             current = None                               # 本章目录
+            current_part = None
             continue
         elif len(level2) == 1:
             current = (level2[0], "")
-        if current is None:
-            continue
-        s_number, sub_number = current
-        sections[s_number]["pages"].append(index)
-        if sub_number:
-            subs[sub_number]["pages"].append(index)
+            current_part = None
+        else:
+            # 本页无数字节号：检查是否开启了新的顶层「第X部分/篇/模块/单元」
+            cn_parts = [(num, title) for num, title in _cn_headings(raw) if _TOP_PART_RE.match(num)]
+            uniq_parts = list(dict.fromkeys(num for num, _ in cn_parts))
+            if len(uniq_parts) >= 2:
+                current = None
+                current_part = None
+                continue
+            if len(uniq_parts) == 1:
+                for num, title in cn_parts:
+                    part_sec(num, title)
+                current = None
+                current_part = uniq_parts[0]
+        if current is not None:
+            s_number, sub_number = current
+            sections[s_number]["pages"].append(index)
+            if sub_number:
+                subs[sub_number]["pages"].append(index)
+        elif current_part is not None:
+            parts[current_part]["pages"].append(index)
 
     ordered = sorted(sections.values(), key=lambda s: _number_key(s["number"]))
     for s in ordered:
         s["subs"].sort(key=lambda p: _number_key(p["number"]))
-    if not ordered:
-        return _outline_cn(pages)
-    return ordered
+    if ordered:
+        real_parts = [p for p in parts.values() if len(p["pages"]) >= 2]
+        if real_parts:
+            combined = ordered + real_parts
+            combined.sort(key=lambda s: (min(s["pages"]) if s["pages"] else 10**9, _number_key(s["number"])))
+            return combined
+        return ordered
+    return _outline_cn(pages)
 
 
 # ---------------------------------------------------------------- 读页面
@@ -642,7 +686,12 @@ def _section_key(section: dict[str, Any]) -> str:
     return section["number"] or section["title"] or WHOLE_CHAPTER
 
 
-def build_outline(sections: Sequence[dict[str, Any]], loose: Sequence[int]) -> str:
+def build_outline(
+    sections: Sequence[dict[str, Any]],
+    loose: Sequence[int],
+    *,
+    loose_content: Sequence[int] = (),
+) -> str:
     """提示词里「本章结构」那一段。"""
     lines: list[str] = []
     for s in sections:
@@ -653,8 +702,12 @@ def build_outline(sections: Sequence[dict[str, Any]], loose: Sequence[int]) -> s
                 for p in s.get("subs") or []]
         if subs:
             lines.append("  小节标题：" + "；".join(subs))
-    if loose:
-        lines.append(f"- 不属于任何节的页：第 {_ranges(loose)} 页（封面、目录、小结等）")
+    content_set = set(loose_content)
+    non_content_loose = [n for n in loose if n not in content_set]
+    if loose_content:
+        lines.append(f"- 未标节号的正文页：第 {_ranges(loose_content)} 页（请归入最相近的节并提炼知识点，勿遗漏）")
+    if non_content_loose:
+        lines.append(f"- 不属于任何节的页：第 {_ranges(non_content_loose)} 页（封面、目录、小结等）")
     return "\n".join(lines)
 
 
@@ -805,11 +858,21 @@ def generate(client: LLMClient, model: str, directory: Path, note_pages: Sequenc
     loose = _loose(base, numbers)
 
     raw_by_page = dict(texts)
+    kind_overrides = _pacing.load_page_kind_overrides(directory)
+    page_kind_map: dict[int, str] = {}
+    for p in note_pages:
+        idx = int(p.index)
+        note_txt = str(getattr(p, "text", "") or "")
+        page_kind_map[idx] = kind_overrides.get(idx) or _pacing.classify_slide(
+            idx, total, raw_by_page.get(idx, ""), note_text=note_txt
+        )
     content_note_pages = [
         p for p in note_pages
-        if _pacing.classify_slide(int(p.index), total, raw_by_page.get(int(p.index), "")) not in _pacing.NON_CONTENT_KINDS
+        if page_kind_map.get(int(p.index), "content") not in _pacing.NON_CONTENT_KINDS
     ]
     used_notes = content_note_pages if len(content_note_pages) >= 2 else note_pages
+    used_indices = {int(p.index) for p in used_notes}
+    loose_content = [n for n in loose if n in used_indices]
 
     allow_model_sections = not found_outline and len(used_notes) >= 6
     if allow_model_sections:
@@ -819,7 +882,7 @@ def generate(client: LLMClient, model: str, directory: Path, note_pages: Sequenc
             "- 返回 JSON 中每项的 `section` 字段直接填写该节简洁具体的主题名（3～14 字，不带序号，不要直接照抄章名），再在该节的 `points` 中列出对应知识点。"
         )
     else:
-        outline_text = build_outline(sections, loose)
+        outline_text = build_outline(sections, loose, loose_content=loose_content)
 
     user = prompts.PROMPT_KNOWLEDGE_USER.format(outline=outline_text, notes=build_notes(used_notes))
     messages = [{"role": "system", "content": prompts.PROMPT_KNOWLEDGE_SYSTEM},

@@ -140,7 +140,21 @@ interface ChapterPointOption {
   sectionNumber: string
   pages: number[]
   hasPages: boolean
+  tags: string[]
+  isKey: boolean
 }
+
+interface TotalQuotaPreset {
+  id: string
+  label: string
+  counts: QuotaCounts
+}
+
+const TOTAL_QUOTA_PRESETS: TotalQuotaPreset[] = [
+  { id: 'quiz', label: '随堂测 10题', counts: { single: 6, multiple: 2, judge: 2, blank: 0, short: 0 } },
+  { id: 'homework', label: '作业 20题', counts: { single: 10, multiple: 4, judge: 6, blank: 0, short: 0 } },
+  { id: 'bank', label: '题库 40题', counts: { single: 18, multiple: 8, judge: 8, blank: 4, short: 2 } },
+]
 
 interface QuotaCounts {
   single: number
@@ -340,17 +354,25 @@ watch(
   },
   { immediate: true },
 )
+let autoInitScope = ''
 watch(scope, () => {
   promptMentions.value = []
+  quotaDetailOpen.value = false
+  autoInitScope = ''
+  selectedPointKeys.value = []
+  for (const k of Object.keys(quotaMap)) delete quotaMap[k]
 })
 const chapterKnowledge = ref<Knowledge | null>(null)
+const quotaPlanMode = ref<'total' | 'perPoint'>('total')
+const quotaDetailOpen = ref(false)
+const totalTargetQuota = reactive<QuotaCounts>({ single: 10, multiple: 4, judge: 6, blank: 0, short: 0 })
 const defaultQuota = reactive<QuotaCounts>({ single: 1, multiple: 0, judge: 1, blank: 0, short: 0 })
 const selectedPointKeys = ref<string[]>([])
 const quotaMap = reactive<Record<string, QuotaCounts>>({})
 
-function clampQuota(n: unknown): number {
+function clampQuota(n: unknown, max = 20): number {
   const val = typeof n === 'number' && Number.isFinite(n) ? Math.round(n) : 0
-  return Math.min(20, Math.max(0, val))
+  return Math.min(max, Math.max(0, val))
 }
 
 const chapterPointOptions = computed<ChapterPointOption[]>(() => {
@@ -370,6 +392,8 @@ const chapterPointOptions = computed<ChapterPointOption[]>(() => {
       const key = seen.has(baseKey) ? `${baseKey}#${si}-${pi}` : baseKey
       seen.add(key)
       const pages = [...new Set(p.pages)].filter((n) => n > 0).sort((a, b) => a - b)
+      const tags = (p.tags ?? []).map((t) => t.trim()).filter(Boolean)
+      const isKey = tags.some((t) => t === '重点' || t === '难点' || t === '考点')
       out.push({
         key,
         title,
@@ -378,11 +402,35 @@ const chapterPointOptions = computed<ChapterPointOption[]>(() => {
         sectionNumber: secNum,
         pages,
         hasPages: pages.length > 0,
+        tags,
+        isKey,
       })
     }
   }
   return out
 })
+
+const chapterExistingCountByKey = computed<Record<string, number>>(() => {
+  const out: Record<string, number> = {}
+  const qs = single.value ? (sets.value[scope.value]?.questions ?? []) : []
+  for (const pt of chapterPointOptions.value) {
+    const titleNorm = pt.title.trim().toLowerCase()
+    const pageSet = new Set(pt.pages)
+    let cnt = 0
+    for (const q of qs) {
+      const qPts = pointTitlesOf(q).map((t) => t.trim().toLowerCase())
+      if (qPts.some((t) => t === titleNorm || t.includes(titleNorm) || titleNorm.includes(t))) {
+        cnt += 1
+      } else if (!qPts.length && typeof q.page === 'number' && pageSet.has(q.page)) {
+        cnt += 1
+      }
+    }
+    out[pt.key] = cnt
+  }
+  return out
+})
+
+const chapterExistingTotal = computed(() => (single.value ? (sets.value[scope.value]?.questions?.length ?? 0) : 0))
 
 const chapterPointGroups = computed(() => {
   const groups: { key: string; section: string; points: ChapterPointOption[] }[] = []
@@ -401,6 +449,10 @@ const chapterPointGroups = computed(() => {
 })
 
 const selectablePointOptions = computed(() => chapterPointOptions.value.filter((pt) => pt.hasPages))
+const uncoveredPointOptions = computed(() =>
+  selectablePointOptions.value.filter((pt) => (chapterExistingCountByKey.value[pt.key] ?? 0) === 0),
+)
+const keyPointOptions = computed(() => selectablePointOptions.value.filter((pt) => pt.isKey))
 const allSelectablePicked = computed(
   () =>
     selectablePointOptions.value.length > 0 &&
@@ -448,6 +500,30 @@ const quotaSums = computed(() => {
 const quotaTotal = computed(
   () => quotaSums.value.single + quotaSums.value.multiple + quotaSums.value.judge + quotaSums.value.blank + quotaSums.value.short,
 )
+const activeQuotaPointCount = computed(() => selectedQuotaRows.value.filter((r) => r.total > 0).length)
+const quotaDriftedFromTarget = computed(() => {
+  if (quotaPlanMode.value !== 'total' || !selectedQuotaRows.value.length) return false
+  const s = quotaSums.value
+  return (
+    s.single !== totalTargetQuota.single ||
+    s.multiple !== totalTargetQuota.multiple ||
+    s.judge !== totalTargetQuota.judge ||
+    s.blank !== totalTargetQuota.blank ||
+    s.short !== totalTargetQuota.short
+  )
+})
+const activeTotalPresetId = computed(() => {
+  if (quotaPlanMode.value !== 'total') return ''
+  const hit = TOTAL_QUOTA_PRESETS.find(
+    (p) =>
+      p.counts.single === totalTargetQuota.single &&
+      p.counts.multiple === totalTargetQuota.multiple &&
+      p.counts.judge === totalTargetQuota.judge &&
+      p.counts.blank === totalTargetQuota.blank &&
+      p.counts.short === totalTargetQuota.short,
+  )
+  return hit?.id ?? ''
+})
 
 const formTotal = computed(() => form.single + form.multiple + form.judge + form.blank + form.short)
 
@@ -501,6 +577,139 @@ function pointTotal(key: string): number {
   return clampQuota(q.single) + clampQuota(q.multiple) + clampQuota(q.judge) + clampQuota(q.blank) + clampQuota(q.short)
 }
 
+const QUOTA_FIELDS: (keyof QuotaCounts)[] = ['single', 'judge', 'multiple', 'blank', 'short']
+
+/** 按知识点权重（篇幅页数 + 重点/难点标签 + 题库缺口）与小节均衡度，把整章总题量自动摊到已选知识点 */
+function distributeTotalToSelected(autoSelectIfEmpty = false) {
+  if (autoSelectIfEmpty && !selectedPointKeys.value.length) {
+    selectedPointKeys.value = selectablePointOptions.value.map((pt) => pt.key)
+  }
+  const pickedSet = new Set(selectedPointKeys.value)
+  const pts = selectablePointOptions.value.filter((pt) => pickedSet.has(pt.key))
+  if (!pts.length) return
+
+  const sectionCounts = new Map<string, number>()
+  const sectionAssigned = new Map<string, number>()
+  const weights = new Map<string, number>()
+  const assignedTotal = new Map<string, number>()
+  const existingMap = chapterExistingCountByKey.value
+
+  for (const pt of pts) {
+    sectionCounts.set(pt.section, (sectionCounts.get(pt.section) ?? 0) + 1)
+    sectionAssigned.set(pt.section, 0)
+    const pageBoost = Math.min(2.0, Math.max(0, pt.pages.length - 1) * 0.35)
+    const keyBoost = pt.isKey ? 1.0 : 0
+    const gapBoost = chapterExistingTotal.value > 0 && (existingMap[pt.key] ?? 0) === 0 ? 0.4 : 0
+    weights.set(pt.key, 1.0 + pageBoost + keyBoost + gapBoost)
+    assignedTotal.set(pt.key, 0)
+    quotaMap[pt.key] = { single: 0, multiple: 0, judge: 0, blank: 0, short: 0 }
+  }
+
+  for (const field of QUOTA_FIELDS) {
+    const target = clampQuota(totalTargetQuota[field], 60)
+    for (let step = 0; step < target; step++) {
+      let bestPt: ChapterPointOption | null = null
+      let bestScore = -1
+      for (const pt of pts) {
+        const curType = quotaMap[pt.key][field]
+        if (curType >= 20) continue
+        const w = weights.get(pt.key) ?? 1.0
+        const tot = assignedTotal.get(pt.key) ?? 0
+        const secLoad = (sectionAssigned.get(pt.section) ?? 0) / (sectionCounts.get(pt.section) ?? 1)
+        const score = w / (1 + tot * 1.15 + curType * 0.45 + secLoad * 0.18)
+        if (score > bestScore) {
+          bestScore = score
+          bestPt = pt
+        }
+      }
+      if (!bestPt) break
+      quotaMap[bestPt.key][field] += 1
+      assignedTotal.set(bestPt.key, (assignedTotal.get(bestPt.key) ?? 0) + 1)
+      sectionAssigned.set(bestPt.section, (sectionAssigned.get(bestPt.section) ?? 0) + 1)
+    }
+  }
+}
+
+function setQuotaPlanMode(mode: 'total' | 'perPoint') {
+  if (quotaPlanMode.value === mode) return
+  quotaPlanMode.value = mode
+  if (mode === 'total') {
+    if (selectedPointKeys.value.length) distributeTotalToSelected(false)
+  } else if (selectedPointKeys.value.length) {
+    applyDefaultToSelected()
+  }
+}
+
+function setTotalTargetField(field: keyof QuotaCounts, value: number | null | undefined) {
+  totalTargetQuota[field] = clampQuota(value, 60)
+  distributeTotalToSelected(true)
+}
+
+function applyTotalPreset(preset: TotalQuotaPreset) {
+  quotaPlanMode.value = 'total'
+  totalTargetQuota.single = preset.counts.single
+  totalTargetQuota.multiple = preset.counts.multiple
+  totalTargetQuota.judge = preset.counts.judge
+  totalTargetQuota.blank = preset.counts.blank
+  totalTargetQuota.short = preset.counts.short
+  distributeTotalToSelected(true)
+}
+
+function setDefaultQuotaField(field: keyof QuotaCounts, value: number | null | undefined) {
+  defaultQuota[field] = clampQuota(value, 20)
+  if (quotaPlanMode.value === 'perPoint' && selectedPointKeys.value.length) {
+    applyDefaultToSelected()
+  }
+}
+
+function sectionSelectablePoints(group: { points: ChapterPointOption[] }): ChapterPointOption[] {
+  return group.points.filter((pt) => pt.hasPages)
+}
+
+function sectionSelectedCount(group: { points: ChapterPointOption[] }): number {
+  const picked = new Set(selectedPointKeys.value)
+  return group.points.filter((pt) => pt.hasPages && picked.has(pt.key)).length
+}
+
+function isSectionAllSelected(group: { points: ChapterPointOption[] }): boolean {
+  const selectable = sectionSelectablePoints(group)
+  return selectable.length > 0 && sectionSelectedCount(group) === selectable.length
+}
+
+function toggleSectionPoints(group: { points: ChapterPointOption[] }) {
+  const selectable = sectionSelectablePoints(group)
+  if (!selectable.length) return
+  if (isSectionAllSelected(group)) {
+    const drop = new Set(selectable.map((pt) => pt.key))
+    selectedPointKeys.value = selectedPointKeys.value.filter((k) => !drop.has(k))
+    for (const k of drop) delete quotaMap[k]
+  } else {
+    for (const pt of selectable) {
+      if (!selectedPointKeys.value.includes(pt.key)) {
+        selectedPointKeys.value.push(pt.key)
+      }
+      if (quotaPlanMode.value === 'perPoint' && !quotaMap[pt.key]) {
+        quotaMap[pt.key] = makeDefaultQuotaInit()
+      }
+    }
+  }
+  if (quotaPlanMode.value === 'total') {
+    distributeTotalToSelected(false)
+  }
+}
+
+function selectPointsBySubset(pts: ChapterPointOption[]) {
+  const nextKeys = pts.filter((pt) => pt.hasPages).map((pt) => pt.key)
+  for (const k of Object.keys(quotaMap)) delete quotaMap[k]
+  selectedPointKeys.value = nextKeys
+  if (!nextKeys.length) return
+  if (quotaPlanMode.value === 'total') {
+    distributeTotalToSelected(false)
+  } else {
+    applyDefaultToSelected()
+  }
+}
+
 function toggleQuotaPoint(pt: ChapterPointOption) {
   if (!pt.hasPages) return
   const idx = selectedPointKeys.value.indexOf(pt.key)
@@ -509,7 +718,12 @@ function toggleQuotaPoint(pt: ChapterPointOption) {
     delete quotaMap[pt.key]
   } else {
     selectedPointKeys.value.push(pt.key)
-    quotaMap[pt.key] = makeDefaultQuotaInit()
+    if (quotaPlanMode.value === 'perPoint') {
+      quotaMap[pt.key] = makeDefaultQuotaInit()
+    }
+  }
+  if (quotaPlanMode.value === 'total') {
+    distributeTotalToSelected(false)
   }
 }
 
@@ -518,9 +732,12 @@ function selectAllQuotaPoints() {
     if (!selectedPointKeys.value.includes(pt.key)) {
       selectedPointKeys.value.push(pt.key)
     }
-    if (!quotaMap[pt.key]) {
+    if (quotaPlanMode.value === 'perPoint' && !quotaMap[pt.key]) {
       quotaMap[pt.key] = makeDefaultQuotaInit()
     }
+  }
+  if (quotaPlanMode.value === 'total') {
+    distributeTotalToSelected(false)
   }
 }
 
@@ -555,8 +772,12 @@ function chipTooltip(pt: ChapterPointOption): string {
   if (!pt.hasPages) {
     return `${pt.section ? `${pt.section} · ` : ''}${pt.label}：该知识点未关联具体课件页，无法单独按页命题`
   }
-  const base = `${pt.section} · 第 ${pageRanges(pt.pages)} 页`
-  return isQuotaSelected(pt.key) ? `${base} · 已设 ${pointTotal(pt.key)} 道题（点击取消勾选）` : `${base}（点击勾选）`
+  const existing = chapterExistingCountByKey.value[pt.key] ?? 0
+  const parts = [`${pt.section} · 第 ${pageRanges(pt.pages)} 页`]
+  if (pt.tags.length) parts.push(pt.tags.join('/'))
+  if (existing > 0) parts.push(`已有 ${existing} 题`)
+  const base = parts.join(' · ')
+  return isQuotaSelected(pt.key) ? `${base} · 本次 ${pointTotal(pt.key)} 道（点击取消勾选）` : `${base}（点击勾选）`
 }
 
 function previewQuotaPoint(pt: ChapterPointOption) {
@@ -572,8 +793,22 @@ function previewQuotaPoint(pt: ChapterPointOption) {
 
 watch(chapterPointOptions, (pts) => {
   genMode.value = pts.length ? 'quota' : 'chapter'
-  const valid = new Set(pts.filter((p) => p.hasPages).map((p) => p.key))
+  const selectable = pts.filter((p) => p.hasPages)
+  const valid = new Set(selectable.map((p) => p.key))
   selectedPointKeys.value = selectedPointKeys.value.filter((k) => valid.has(k))
+  for (const k of Object.keys(quotaMap)) {
+    if (!valid.has(k)) delete quotaMap[k]
+  }
+  const cid = single.value ? scope.value : ''
+  if (cid && autoInitScope !== cid && selectable.length > 0 && !selectedPointKeys.value.length) {
+    autoInitScope = cid
+    selectedPointKeys.value = selectable.map((p) => p.key)
+    if (quotaPlanMode.value === 'total') {
+      distributeTotalToSelected(false)
+    } else {
+      applyDefaultToSelected()
+    }
+  }
 })
 
 async function loadChapterKnowledge() {
@@ -1524,115 +1759,264 @@ void load()
                 </div>
 
                 <div v-else class="quota-studio">
-                  <!-- ① 批量快捷配额栏 -->
+                  <!-- ① 批量配额模式与快捷预设栏 -->
                   <div class="qp-batch">
-                    <div class="qp-batch-defaults">
-                      <span class="qp-batch-label">每知识点默认：</span>
-                      <label class="qp-mini-field">
-                        <span>单选</span>
-                        <el-input-number
-                          :model-value="defaultQuota.single"
-                          :min="0"
-                          :max="20"
-                          :step="1"
-                          :precision="0"
-                          :value-on-clear="0"
+                    <div class="qp-batch-top">
+                      <div class="qp-mode-seg" role="tablist" aria-label="配题方式">
+                        <button
+                          type="button"
+                          role="tab"
+                          class="qp-mode-btn"
+                          :class="{ on: quotaPlanMode === 'total' }"
+                          :aria-selected="quotaPlanMode === 'total'"
+                          @click="setQuotaPlanMode('total')"
+                        >
+                          按总题量分配
+                        </button>
+                        <button
+                          type="button"
+                          role="tab"
+                          class="qp-mode-btn"
+                          :class="{ on: quotaPlanMode === 'perPoint' }"
+                          :aria-selected="quotaPlanMode === 'perPoint'"
+                          @click="setQuotaPlanMode('perPoint')"
+                        >
+                          每知识点统一
+                        </button>
+                      </div>
+
+                      <div v-if="quotaPlanMode === 'total'" class="qp-presets" aria-label="题量预设">
+                        <button
+                          v-for="preset in TOTAL_QUOTA_PRESETS"
+                          :key="preset.id"
+                          type="button"
+                          class="qp-preset-pill"
+                          :class="{ on: activeTotalPresetId === preset.id }"
+                          @click="applyTotalPreset(preset)"
+                        >
+                          {{ preset.label }}
+                        </button>
+                      </div>
+
+                      <div class="qp-batch-ops">
+                        <el-button
                           size="small"
-                          controls-position="right"
-                          @update:model-value="(v: number | null | undefined) => { defaultQuota.single = clampQuota(v) }"
-                        />
-                      </label>
-                      <label class="qp-mini-field">
-                        <span>多选</span>
-                        <el-input-number
-                          :model-value="defaultQuota.multiple"
-                          :min="0"
-                          :max="20"
-                          :step="1"
-                          :precision="0"
-                          :value-on-clear="0"
+                          :disabled="!selectablePointOptions.length || allSelectablePicked"
+                          @click="selectAllQuotaPoints"
+                        >
+                          全选知识点
+                        </el-button>
+                        <el-button
+                          v-if="chapterExistingTotal > 0 && uncoveredPointOptions.length > 0"
                           size="small"
-                          controls-position="right"
-                          @update:model-value="(v: number | null | undefined) => { defaultQuota.multiple = clampQuota(v) }"
-                        />
-                      </label>
-                      <label class="qp-mini-field">
-                        <span>判断</span>
-                        <el-input-number
-                          :model-value="defaultQuota.judge"
-                          :min="0"
-                          :max="20"
-                          :step="1"
-                          :precision="0"
-                          :value-on-clear="0"
+                          @click="selectPointsBySubset(uncoveredPointOptions)"
+                        >
+                          选未出题 ({{ uncoveredPointOptions.length }})
+                        </el-button>
+                        <el-button
+                          v-if="keyPointOptions.length > 0"
                           size="small"
-                          controls-position="right"
-                          @update:model-value="(v: number | null | undefined) => { defaultQuota.judge = clampQuota(v) }"
-                        />
-                      </label>
-                      <label class="qp-mini-field">
-                        <span>填空</span>
-                        <el-input-number
-                          :model-value="defaultQuota.blank"
-                          :min="0"
-                          :max="20"
-                          :step="1"
-                          :precision="0"
-                          :value-on-clear="0"
+                          @click="selectPointsBySubset(keyPointOptions)"
+                        >
+                          仅选重难点 ({{ keyPointOptions.length }})
+                        </el-button>
+                        <el-button
+                          v-if="selectedQuotaRows.length > 0"
                           size="small"
-                          controls-position="right"
-                          @update:model-value="(v: number | null | undefined) => { defaultQuota.blank = clampQuota(v) }"
-                        />
-                      </label>
-                      <label class="qp-mini-field">
-                        <span>简答</span>
-                        <el-input-number
-                          :model-value="defaultQuota.short"
-                          :min="0"
-                          :max="20"
-                          :step="1"
-                          :precision="0"
-                          :value-on-clear="0"
-                          size="small"
-                          controls-position="right"
-                          @update:model-value="(v: number | null | undefined) => { defaultQuota.short = clampQuota(v) }"
-                        />
-                      </label>
+                          text
+                          type="danger"
+                          @click="clearQuotaPoints"
+                        >
+                          清空已选
+                        </el-button>
+                      </div>
                     </div>
-                    <div class="qp-batch-ops">
-                      <el-button
-                        size="small"
-                        :disabled="!selectablePointOptions.length || allSelectablePicked"
-                        @click="selectAllQuotaPoints"
-                      >
-                        全选知识点
-                      </el-button>
-                      <el-button
-                        size="small"
-                        type="primary"
-                        plain
-                        :disabled="!selectedQuotaRows.length"
-                        @click="applyDefaultToSelected"
-                      >
-                        应用默认题量到已选
-                      </el-button>
-                      <el-button
-                        v-if="selectedQuotaRows.length > 0"
-                        size="small"
-                        text
-                        type="danger"
-                        @click="clearQuotaPoints"
-                      >
-                        清空已选
-                      </el-button>
+
+                    <div class="qp-batch-fields">
+                      <template v-if="quotaPlanMode === 'total'">
+                        <span class="qp-batch-label">本章总题量：</span>
+                        <label class="qp-mini-field">
+                          <span>单选</span>
+                          <el-input-number
+                            :model-value="totalTargetQuota.single"
+                            :min="0"
+                            :max="60"
+                            :step="1"
+                            :precision="0"
+                            :value-on-clear="0"
+                            size="small"
+                            controls-position="right"
+                            @update:model-value="(v: number | null | undefined) => setTotalTargetField('single', v)"
+                          />
+                        </label>
+                        <label class="qp-mini-field">
+                          <span>多选</span>
+                          <el-input-number
+                            :model-value="totalTargetQuota.multiple"
+                            :min="0"
+                            :max="60"
+                            :step="1"
+                            :precision="0"
+                            :value-on-clear="0"
+                            size="small"
+                            controls-position="right"
+                            @update:model-value="(v: number | null | undefined) => setTotalTargetField('multiple', v)"
+                          />
+                        </label>
+                        <label class="qp-mini-field">
+                          <span>判断</span>
+                          <el-input-number
+                            :model-value="totalTargetQuota.judge"
+                            :min="0"
+                            :max="60"
+                            :step="1"
+                            :precision="0"
+                            :value-on-clear="0"
+                            size="small"
+                            controls-position="right"
+                            @update:model-value="(v: number | null | undefined) => setTotalTargetField('judge', v)"
+                          />
+                        </label>
+                        <label class="qp-mini-field">
+                          <span>填空</span>
+                          <el-input-number
+                            :model-value="totalTargetQuota.blank"
+                            :min="0"
+                            :max="60"
+                            :step="1"
+                            :precision="0"
+                            :value-on-clear="0"
+                            size="small"
+                            controls-position="right"
+                            @update:model-value="(v: number | null | undefined) => setTotalTargetField('blank', v)"
+                          />
+                        </label>
+                        <label class="qp-mini-field">
+                          <span>简答</span>
+                          <el-input-number
+                            :model-value="totalTargetQuota.short"
+                            :min="0"
+                            :max="60"
+                            :step="1"
+                            :precision="0"
+                            :value-on-clear="0"
+                            size="small"
+                            controls-position="right"
+                            @update:model-value="(v: number | null | undefined) => setTotalTargetField('short', v)"
+                          />
+                        </label>
+                        <span class="qp-auto-hint">按课件篇幅与重难点自动均摊</span>
+                        <el-button
+                          v-if="quotaDriftedFromTarget"
+                          size="small"
+                          text
+                          type="primary"
+                          @click="distributeTotalToSelected(false)"
+                        >
+                          重新均摊
+                        </el-button>
+                      </template>
+                      <template v-else>
+                        <span class="qp-batch-label">每知识点统一：</span>
+                        <label class="qp-mini-field">
+                          <span>单选</span>
+                          <el-input-number
+                            :model-value="defaultQuota.single"
+                            :min="0"
+                            :max="20"
+                            :step="1"
+                            :precision="0"
+                            :value-on-clear="0"
+                            size="small"
+                            controls-position="right"
+                            @update:model-value="(v: number | null | undefined) => setDefaultQuotaField('single', v)"
+                          />
+                        </label>
+                        <label class="qp-mini-field">
+                          <span>多选</span>
+                          <el-input-number
+                            :model-value="defaultQuota.multiple"
+                            :min="0"
+                            :max="20"
+                            :step="1"
+                            :precision="0"
+                            :value-on-clear="0"
+                            size="small"
+                            controls-position="right"
+                            @update:model-value="(v: number | null | undefined) => setDefaultQuotaField('multiple', v)"
+                          />
+                        </label>
+                        <label class="qp-mini-field">
+                          <span>判断</span>
+                          <el-input-number
+                            :model-value="defaultQuota.judge"
+                            :min="0"
+                            :max="20"
+                            :step="1"
+                            :precision="0"
+                            :value-on-clear="0"
+                            size="small"
+                            controls-position="right"
+                            @update:model-value="(v: number | null | undefined) => setDefaultQuotaField('judge', v)"
+                          />
+                        </label>
+                        <label class="qp-mini-field">
+                          <span>填空</span>
+                          <el-input-number
+                            :model-value="defaultQuota.blank"
+                            :min="0"
+                            :max="20"
+                            :step="1"
+                            :precision="0"
+                            :value-on-clear="0"
+                            size="small"
+                            controls-position="right"
+                            @update:model-value="(v: number | null | undefined) => setDefaultQuotaField('blank', v)"
+                          />
+                        </label>
+                        <label class="qp-mini-field">
+                          <span>简答</span>
+                          <el-input-number
+                            :model-value="defaultQuota.short"
+                            :min="0"
+                            :max="20"
+                            :step="1"
+                            :precision="0"
+                            :value-on-clear="0"
+                            size="small"
+                            controls-position="right"
+                            @update:model-value="(v: number | null | undefined) => setDefaultQuotaField('short', v)"
+                          />
+                        </label>
+                        <el-button
+                          size="small"
+                          text
+                          type="primary"
+                          :disabled="!selectedQuotaRows.length"
+                          @click="applyDefaultToSelected"
+                        >
+                          全部重置为默认
+                        </el-button>
+                      </template>
                     </div>
                   </div>
 
-                  <!-- ② 知识点点选区（芯片网格） -->
+                  <!-- ② 知识点点选区（按节快捷勾选 + 芯片网格） -->
                   <div class="qp-tray-box">
                     <div v-for="group in chapterPointGroups" :key="group.key" class="qp-sec-group">
                       <div v-if="group.section && chapterPointGroups.length > 1" class="qp-sec-head">
                         <span class="qp-sec-name" :title="group.section">{{ group.section }}</span>
+                        <span v-if="sectionSelectablePoints(group).length" class="qp-sec-meta num">
+                          {{ sectionSelectedCount(group) }}/{{ sectionSelectablePoints(group).length }}
+                        </span>
+                        <button
+                          v-if="sectionSelectablePoints(group).length"
+                          type="button"
+                          class="qp-sec-toggle"
+                          @click="toggleSectionPoints(group)"
+                        >
+                          {{ isSectionAllSelected(group) ? '取消本节' : '全选本节' }}
+                        </button>
                       </div>
                       <div class="qp-chips">
                         <button
@@ -1640,13 +2024,18 @@ void load()
                           :key="pt.key"
                           type="button"
                           class="qp-chip"
-                          :class="{ on: isQuotaSelected(pt.key), 'is-disabled': !pt.hasPages }"
+                          :class="{
+                            on: isQuotaSelected(pt.key),
+                            'is-zero': isQuotaSelected(pt.key) && pointTotal(pt.key) === 0,
+                            'is-disabled': !pt.hasPages,
+                          }"
                           :disabled="!pt.hasPages"
                           :title="chipTooltip(pt)"
                           @click="toggleQuotaPoint(pt)"
                         >
                           <AppIcon v-if="isQuotaSelected(pt.key)" name="check" :size="11" class="qp-chip-check" />
                           <span class="qp-chip-label" :title="chipTooltip(pt)">{{ pt.label }}</span>
+                          <span v-if="pt.isKey" class="qp-chip-key" title="重点/难点">重</span>
                           <span v-if="!pt.hasPages" class="qp-chip-empty">(无页码)</span>
                           <span v-else-if="isQuotaSelected(pt.key)" class="qp-chip-quota num">· {{ pointTotal(pt.key) }}道</span>
                         </button>
@@ -1654,13 +2043,26 @@ void load()
                     </div>
                   </div>
 
-                  <!-- ③ 已选知识点配额微调表 + 生成提交栏 -->
+                  <!-- ③ 已选知识点配额微调表（默认折叠，需精细调整单点题量时展开） -->
                   <div v-if="selectedQuotaRows.length > 0" class="qp-detail">
-                    <div class="qp-detail-head">
-                      <span class="qp-detail-title">已选知识点题量明细</span>
-                      <span class="qp-detail-hint">点击页码可在右侧预览对应讲义</span>
-                    </div>
-                    <div class="qp-rows">
+                    <button
+                      type="button"
+                      class="qp-detail-head qp-detail-toggle"
+                      :aria-expanded="quotaDetailOpen"
+                      @click="quotaDetailOpen = !quotaDetailOpen"
+                    >
+                      <span class="qp-detail-head-l">
+                        <AppIcon :name="quotaDetailOpen ? 'chevron-down' : 'chevron-right'" :size="13" />
+                        <span class="qp-detail-title">微调单个知识点题量</span>
+                        <span class="qp-detail-stat num">
+                          已分配 {{ activeQuotaPointCount }}/{{ selectedQuotaRows.length }} 个知识点 · {{ quotaTotal }} 道
+                        </span>
+                      </span>
+                      <span class="qp-detail-hint">
+                        {{ quotaDetailOpen ? '收起明细（点击页码可预览讲义）' : '展开逐点微调' }}
+                      </span>
+                    </button>
+                    <div v-show="quotaDetailOpen" class="qp-rows">
                       <div v-for="row in selectedQuotaRows" :key="row.key" class="qp-row">
                         <div class="qp-row-left">
                           <span class="qp-row-title" :title="`${row.section} · ${row.label}`">{{ row.label }}</span>
@@ -3132,22 +3534,104 @@ void load()
 
 .qp-batch {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px 12px;
-  padding: 8px 10px;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px 11px;
   border: 1px solid var(--border);
   border-radius: var(--r-btn);
   background: var(--bg-surface);
 }
 
-.qp-batch-defaults {
+.qp-batch-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  min-width: 0;
+}
+
+.qp-mode-seg {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-btn);
+  background: var(--bg-app);
+}
+
+.qp-mode-btn {
+  padding: 3px 10px;
+  border: 0;
+  border-radius: calc(var(--r-btn) - 2px);
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color var(--dur-fast), color var(--dur-fast), box-shadow var(--dur-fast);
+}
+
+.qp-mode-btn:hover {
+  color: var(--text-1);
+}
+
+.qp-mode-btn.on {
+  background: var(--bg-surface);
+  color: var(--accent);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+}
+
+.qp-presets {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
+.qp-preset-pill {
+  padding: 3px 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-pill);
+  background: var(--bg-elevated);
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  line-height: 18px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color var(--dur-fast), background-color var(--dur-fast), color var(--dur-fast);
+}
+
+.qp-preset-pill:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--bg-surface);
+}
+
+.qp-preset-pill.on {
+  border-color: var(--accent);
+  background: var(--accent-weak);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.qp-batch-fields {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 6px 8px;
   min-width: 0;
+  padding-top: 7px;
+  border-top: 1px dashed var(--border);
+}
+
+.qp-auto-hint {
+  margin-left: 4px;
+  color: var(--text-3);
+  font-size: 11px;
+  white-space: nowrap;
 }
 
 .qp-batch-label {
@@ -3215,6 +3699,7 @@ void load()
 .qp-sec-head {
   display: flex;
   align-items: center;
+  gap: 8px;
   min-width: 0;
 }
 
@@ -3228,6 +3713,31 @@ void load()
   font-size: 11px;
   font-weight: 600;
   line-height: 16px;
+}
+
+.qp-sec-meta {
+  flex: 0 0 auto;
+  color: var(--text-3);
+  font-size: 11px;
+}
+
+.qp-sec-toggle {
+  flex: 0 0 auto;
+  margin-left: auto;
+  padding: 1px 7px;
+  border: 1px solid transparent;
+  border-radius: var(--r-chip);
+  background: transparent;
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color var(--dur-fast), border-color var(--dur-fast);
+}
+
+.qp-sec-toggle:hover {
+  border-color: color-mix(in srgb, var(--accent) 26%, transparent);
+  background: var(--accent-weak);
 }
 
 .qp-chips {
@@ -3267,6 +3777,25 @@ void load()
   background: var(--accent-weak);
   color: var(--accent);
   font-weight: 600;
+}
+
+.qp-chip.on.is-zero {
+  border-style: dashed;
+  border-color: color-mix(in srgb, var(--accent) 42%, transparent);
+  background: color-mix(in srgb, var(--accent) 5%, var(--bg-surface));
+  color: var(--text-2);
+  font-weight: 500;
+}
+
+.qp-chip-key {
+  flex: 0 0 auto;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--warn-fill) 16%, transparent);
+  color: var(--warn);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 14px;
 }
 
 .qp-chip.is-disabled {
@@ -3315,9 +3844,39 @@ void load()
   align-items: center;
   justify-content: space-between;
   gap: 4px 10px;
-  padding: 6px 10px;
-  border-bottom: 1px solid var(--border);
+  padding: 7px 10px;
   background: var(--bg-app);
+}
+
+.qp-detail-toggle {
+  width: 100%;
+  border: 0;
+  text-align: left;
+  cursor: pointer;
+  color: var(--text-1);
+  transition: background-color var(--dur-fast);
+}
+
+.qp-detail-toggle:hover {
+  background: var(--bg-elevated);
+}
+
+.qp-detail-toggle[aria-expanded='true'] {
+  border-bottom: 1px solid var(--border);
+}
+
+.qp-detail-head-l {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.qp-detail-stat {
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+  font-weight: 500;
 }
 
 .qp-detail-title {
@@ -3445,8 +4004,8 @@ void load()
 }
 
 .qp-remove {
-  width: 22px;
-  height: 22px;
+  width: 26px;
+  height: 26px;
   padding: 0;
   display: inline-flex;
   align-items: center;
@@ -3897,8 +4456,8 @@ void load()
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 22px;
-  height: 22px;
+  width: 26px;
+  height: 26px;
   padding: 0;
   border: 0;
   border-left: 1px solid color-mix(in srgb, var(--border) 80%, transparent);

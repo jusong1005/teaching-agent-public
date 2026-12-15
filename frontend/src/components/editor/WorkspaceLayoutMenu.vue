@@ -683,8 +683,8 @@ onBeforeUnmount(() => {
 }
 
 .wl-custom-del {
-  width: 22px;
-  height: 22px;
+  width: 26px;
+  height: 26px;
   display: grid;
   place-items: center;
   border: 0;

@@ -30,8 +30,42 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Any, Sequence
+
+#: CJK Radicals Supplement（\u2e80-\u2eff）中 NFKC 不会自动转换的常见简化部首 → 标准汉字
+_CJK_RADICAL_SUPPLEMENT_MAP: dict[str, str] = {
+    "⺠": "民", "⻄": "西", "⻅": "见", "⻆": "角", "⻇": "角",
+    "⻈": "讠", "⻉": "贝", "⻊": "足", "⻋": "车", "⻌": "辶",
+    "⻍": "辶", "⻐": "钅", "⻑": "长", "⻒": "长", "⻓": "长",
+    "⻔": "门", "⻕": "阝", "⻖": "阝", "⻗": "雨", "⻘": "青",
+    "⻙": "韦", "⻚": "页", "⻛": "风", "⻜": "飞", "⻝": "食",
+    "⻞": "食", "⻟": "食", "⻠": "饣", "⻡": "首", "⻢": "马",
+    "⻣": "骨", "⻤": "鬼", "⻥": "鱼", "⻦": "鸟", "⻧": "卤",
+    "⻨": "麦", "⻩": "黄", "⻪": "黾", "⻫": "齐", "⻬": "齐",
+    "⻭": "齿", "⻮": "齿", "⻯": "龙", "⻰": "龙", "⻱": "龟",
+    "⻲": "龟", "⻳": "龟", "⻁": "虎", "⻂": "衤", "⻃": "西",
+}
+_KANGXI_COMPAT_RE = re.compile(r"[\u2e80-\u2eff\u2f00-\u2fdf\uf900-\ufaff]")
+
+
+def normalize_cjk_radicals(text: str) -> str:
+    """将 PDF/macOS PPT 常见的康熙部首与兼容汉字（如 ⾮/⽀/⽋/⼀/⼆/⼋/⼤/⼊/⻔）归一化为标准汉字。
+
+    仅转换康熙部首/部首扩展/CJK 兼容汉字区，保持数学上下标（如 `x²`）、序号与标点原样。
+    """
+    if not text or not _KANGXI_COMPAT_RE.search(text):
+        return text
+
+    def _repl(match: re.Match[str]) -> str:
+        ch = match.group(0)
+        mapped = _CJK_RADICAL_SUPPLEMENT_MAP.get(ch)
+        if mapped is not None:
+            return mapped
+        return unicodedata.normalize("NFKC", ch)
+
+    return _KANGXI_COMPAT_RE.sub(_repl, text)
 
 # ---------------------------------------------------------------- 默认参数
 
@@ -162,24 +196,11 @@ PAGE_KIND_MAX_CHARS: dict[str, int] = {
     "ending": 65,
 }
 
-#: 教师人工编辑过的页面分类覆写文件（存放在章产物目录，形如 `{"16": "content"}`）
+#: 页面分类持久化文件（存放在章产物目录，支持 `{"manual": {...}, "ai": {...}}` 与旧版扁平 `{"16": "content"}`）
 PAGE_KINDS_FILE = "page-kinds.json"
 
 
-def load_page_kind_overrides(directory: Any) -> dict[int, str]:
-    """读取本章被教师手动修改过的页面分类映射 `{页码: 'cover'|'toc'|'content'|'ending'}`。"""
-    import json
-    from pathlib import Path
-
-    if not directory:
-        return {}
-    path = Path(directory) / PAGE_KINDS_FILE
-    if not path.is_file():
-        return {}
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
+def _parse_kind_map(raw: Any) -> dict[int, str]:
     if not isinstance(raw, dict):
         return {}
     out: dict[int, str] = {}
@@ -194,31 +215,85 @@ def load_page_kind_overrides(directory: Any) -> dict[int, str]:
     return out
 
 
-def save_page_kind_override(directory: Any, page: int, kind: str) -> dict[int, str]:
-    """写入或清除某一页的人工页面分类；空串表示恢复自动识别。"""
+def _write_page_kind_state(directory: Any, manual: dict[int, str], ai: dict[int, str]) -> None:
     import json
     import os
     from pathlib import Path
 
     d = Path(directory)
     d.mkdir(parents=True, exist_ok=True)
+    target = d / PAGE_KINDS_FILE
+    if not manual and not ai:
+        target.unlink(missing_ok=True)
+        return
+    payload: dict[str, Any] = {}
+    if manual:
+        payload["manual"] = {str(k): v for k, v in sorted(manual.items())}
+    if ai:
+        payload["ai"] = {str(k): v for k, v in sorted(ai.items())}
+    tmp = target.with_name(target.name + ".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, target)
+
+
+def load_page_kind_state(directory: Any) -> tuple[dict[int, str], dict[int, str]]:
+    """读取 `(manual, ai)` 两层页面分类：人工修改的 `manual` 优先级永远高于 AI 分类 `ai`。"""
+    import json
+    from pathlib import Path
+
+    if not directory:
+        return {}, {}
+    path = Path(directory) / PAGE_KINDS_FILE
+    if not path.is_file():
+        return {}, {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}, {}
+    if not isinstance(raw, dict):
+        return {}, {}
+    if "manual" in raw or "ai" in raw:
+        return _parse_kind_map(raw.get("manual")), _parse_kind_map(raw.get("ai"))
+    # 兼容旧版扁平结构 `{"16": "content"}`：一律视为人工覆写
+    return _parse_kind_map(raw), {}
+
+
+def load_manual_page_kinds(directory: Any) -> dict[int, str]:
+    manual, _ = load_page_kind_state(directory)
+    return manual
+
+
+def has_ai_page_kinds(directory: Any) -> bool:
+    _, ai = load_page_kind_state(directory)
+    return bool(ai)
+
+
+def load_page_kind_overrides(directory: Any) -> dict[int, str]:
+    """读取本章生效的页面分类覆写 `{页码: 'cover'|'toc'|'content'|'ending'}`（manual 覆盖 ai）。"""
+    manual, ai = load_page_kind_state(directory)
+    return {**ai, **manual}
+
+
+def save_page_kind_override(directory: Any, page: int, kind: str) -> dict[int, str]:
+    """写入或清除某一页的人工页面分类；空串表示撤销人工覆写，退回 AI 或自动识别。"""
     kind_clean = str(kind or "").strip()
     if kind_clean and kind_clean not in PAGE_KIND_LABELS:
         raise ValueError(f"不支持的页面分类：{kind_clean}")
-    overrides = load_page_kind_overrides(d)
+    manual, ai = load_page_kind_state(directory)
     if kind_clean:
-        overrides[int(page)] = kind_clean
+        manual[int(page)] = kind_clean
     else:
-        overrides.pop(int(page), None)
-    target = d / PAGE_KINDS_FILE
-    if not overrides:
-        target.unlink(missing_ok=True)
-        return {}
-    tmp = target.with_name(target.name + ".tmp")
-    payload = {str(k): v for k, v in sorted(overrides.items())}
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, target)
-    return overrides
+        manual.pop(int(page), None)
+    _write_page_kind_state(directory, manual, ai)
+    return manual
+
+
+def save_ai_page_kinds(directory: Any, ai_kinds: dict[int, str]) -> dict[int, str]:
+    """持久化整章 AI 全局页面分类（绝不覆盖 `manual` 中已人工锁定的页面）。"""
+    clean_ai = _parse_kind_map(ai_kinds)
+    manual, _ = load_page_kind_state(directory)
+    _write_page_kind_state(directory, manual, clean_ai)
+    return {**clean_ai, **manual}
 
 
 def coarse_kind_to_category(kind: str, raw_text: str = "", *, has_figure: bool = False) -> str:
@@ -234,7 +309,7 @@ def coarse_kind_to_category(kind: str, raw_text: str = "", *, has_figure: bool =
 
 
 def apply_page_kind_overrides(slides: Sequence[Any], directory: Any) -> dict[int, str]:
-    """把目录中持久化的人工页面分类覆写应用到 Slide 列表的 `page_type` 上。"""
+    """把目录中持久化的人工/AI 页面分类覆写应用到 Slide 列表的 `page_type` 上。"""
     overrides = load_page_kind_overrides(directory)
     if not overrides:
         return {}
@@ -247,6 +322,117 @@ def apply_page_kind_overrides(slides: Sequence[Any], directory: Any) -> dict[int
         has_figure = bool(getattr(s, "has_figure", False))
         s.page_type = coarse_kind_to_category(kind, raw_text, has_figure=has_figure)
     return overrides
+
+
+_AI_CLASSIFY_SYSTEM = (
+    "你是高校课件结构分析助手。请结合整份 PPT 的前后页节奏与各页文字摘要，找出其中的非正文页。\n"
+    "仅区分 3 类非正文页（其余页默认全为正文页 content）：\n"
+    "- cover：课程/章节封面页（通常在首页，含课名/章名/主讲人/学院/日期等，无具体知识展开）；\n"
+    "- toc：目录页或纯章节/部分/步骤/任务过渡页（例如目录清单，或全页仅 1~2 行简短大标题如「步骤八：模型调优」「Part 3 案例分析」「第一部分 概述」而无正文讲解）；\n"
+    "- ending：末尾的致谢页、谢谢观看、Q&A、纯课后作业/本章小结收尾页。\n"
+    "重要判别原则：\n"
+    "1. 含公式、定义、代码、表格、算例、坐标数值、架构图/示意图讲解的页面，即使文字很少或有编号，都属于正文页，不要放进 toc；\n"
+    "2. 部分封面页或过渡页角落可能带有校徽/装饰底图而被标为「含图」，请以整份课件的前后结构和文字意图为准，不要仅凭「含图」就把纯过渡页当正文；\n"
+    "3. 仅输出严格 JSON 对象，不要解释或附加 Markdown：{\"cover\":[1],\"toc\":[2,15],\"ending\":[59]}（无则空数组）。"
+)
+
+
+def classify_deck_with_llm(
+    slides: Sequence[Any],
+    client: Any,
+    model: str,
+    directory: Any = None,
+) -> dict[int, str]:
+    """用 1 次纯文本大模型调用结合整章上下文分类每页 PPT（cover / toc / content / ending）。
+
+    只让模型输出少量非正文页码（通常 30~80 token），速度快、成本极低；
+    若传入 `directory` 则持久化至 `page-kinds.json` 的 `ai` 层并保留人工锁定页 `manual`。
+    """
+    import json
+
+    ordered = sorted(slides, key=lambda s: int(getattr(s, "index", 0) or 0))
+    valid_indices = [int(getattr(s, "index", 0) or 0) for s in ordered if int(getattr(s, "index", 0) or 0) > 0]
+    if len(valid_indices) < 2:
+        return {}
+    valid_set = set(valid_indices)
+
+    lines: list[str] = []
+    for s in ordered:
+        idx = int(getattr(s, "index", 0) or 0)
+        if idx <= 0:
+            continue
+        raw = str(getattr(s, "raw_text", "") or "").strip()
+        one_line = " / ".join(ln.strip() for ln in raw.splitlines() if ln.strip())
+        snippet = one_line[:110] + ("…" if len(one_line) > 110 else "")
+        fig = "含图" if getattr(s, "has_figure", False) else "无图"
+        chars = len(re.sub(r"\s+", "", raw))
+        lines.append(f"第{idx}页 | {chars}字 | {fig} | {snippet or '（无文字）'}")
+
+    user_msg = f"本课件共 {len(valid_indices)} 页，请识别其中所有非正文页（cover / toc / ending）：\n" + "\n".join(lines)
+    reply = client.chat(
+        model,
+        [
+            {"role": "system", "content": _AI_CLASSIFY_SYSTEM},
+            {"role": "user", "content": user_msg},
+        ],
+        temperature=0.1,
+        max_tokens=800,
+    )
+    text = (reply or "").strip()
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end <= start:
+        raise ValueError("AI 页面分类未返回合法 JSON 对象")
+    data = json.loads(text[start:end + 1])
+    if not isinstance(data, dict):
+        raise ValueError("AI 页面分类 JSON 根对象不是字典")
+
+    def _pick_pages(key: str) -> set[int]:
+        vals = data.get(key)
+        if not isinstance(vals, list):
+            return set()
+        picked: set[int] = set()
+        for item in vals:
+            try:
+                pg = int(item)
+            except (TypeError, ValueError):
+                continue
+            if pg in valid_set:
+                picked.add(pg)
+        return picked
+
+    cover_set = _pick_pages("cover")
+    ending_set = _pick_pages("ending") - cover_set
+    toc_set = _pick_pages("toc") - cover_set - ending_set
+
+    non_content_total = len(cover_set) + len(ending_set) + len(toc_set)
+    # 防止模型幻觉把整份正文课件一半以上都判为非正文
+    if len(valid_indices) >= 8 and non_content_total > len(valid_indices) * 0.5:
+        raise ValueError(f"AI 分类异常：非正文页占比过高（{non_content_total}/{len(valid_indices)}）")
+
+    ai_result: dict[int, str] = {}
+    for idx in valid_indices:
+        if idx in cover_set:
+            ai_result[idx] = "cover"
+        elif idx in ending_set:
+            ai_result[idx] = "ending"
+        elif idx in toc_set:
+            ai_result[idx] = "toc"
+        else:
+            ai_result[idx] = "content"
+
+    if directory:
+        save_ai_page_kinds(directory, ai_result)
+        apply_page_kind_overrides(slides, directory)
+    else:
+        for s in ordered:
+            idx = int(getattr(s, "index", 0) or 0)
+            if idx in ai_result:
+                s.page_type = coarse_kind_to_category(
+                    ai_result[idx],
+                    str(getattr(s, "raw_text", "") or ""),
+                    has_figure=bool(getattr(s, "has_figure", False)),
+                )
+    return ai_result
 
 #: 整份课件一个节号都认不出来时，按每 N 页一组兜底，保住「10 分钟一节」的约束。
 FALLBACK_BLOCK_PAGES = 10
@@ -277,7 +463,7 @@ _UNIT_EN_MULTI = (
     r"mb|kb|gb|tb|pb|hz|khz|mhz|ghz|mm|cm|dm|km|px|pt|fps|bps|kbps|mbps|gbps"
     r"|db|bit|bits|byte|bytes|ms|us|ns|mah|wh|kw|mw|kv|mv|kg|mg|ml"
 )
-_UNIT_EN_SINGLE = r"b(?!树|\+)|m(?!进制)|s(?!形)|v(?!模型)|w|g|k(?!均值)|l"
+_UNIT_EN_SINGLE = r"[bmsvwgkl](?=$|[\s,，。.；;：:、！!？?（）()/\\|~～]|字|元|级)"
 _UNIT_CN = (
     r"声道(?!数)|分钟|小时|毫秒|微秒|纳秒|分贝|赫兹|千赫|兆赫|吉赫|字节|千字节|兆字节|吉字节"
     r"|毫米|厘米|分米|千米|英寸|英尺"
@@ -289,14 +475,17 @@ _UNIT_CN = (
 _BULLET_BARE_NUM_RE = r"(?![ \t]*(?:[•·▪●◆■□▸▹►][ \t]*|[\-\*][ \t]+)\d{1,2}(?:\.\d{1,2}){1,3}[ \t\r]*$)"
 #: 允许行首可选项目符号（如 `• 2.1、...`、`▪ 2.1 ...`、`· 2.1`、`- 2.1 ...`），避免负号 `-1.2` 误匹配。
 _HEADING_LEAD_RE = rf"^{_BULLET_BARE_NUM_RE}[ \t]*(?:[•·▪●◆■□▸▹►][ \t]*|[\-\*][ \t]+)?"
+#: 显式标题分隔符（带顿号/冒号/全角点/点+空格时绝不是物理计量单位，如 `2.1、K-means聚类`、`2.1、K近邻算法`）。
+_HEADING_SEP_EXPLICIT_RE = r"(?:[、：:．]|\.(?=[ \t]))"
 #: 允许节号后接常见标题分隔符（如 `2.1、...`、`2.1：...`、`2.1: ...`、`2.1 - ...`、`2.1. ...`）。
 _HEADING_SEP_RE = r"(?:[、：:．\-—–]|\.(?=[ \t]))?"
 _HEADING_TAIL_RE = (
     r"(?![0-9]|\.[0-9])"
     r"(?=[ \t\r]*$"
+    rf"|[ \t]*{_HEADING_SEP_EXPLICIT_RE}[ \t]*(?:[\u3400-\u4dbf\u4e00-\u9fff]|[A-Za-z][A-Za-z0-9 +.#/_&'\-]*)"
     rf"|[ \t]*{_HEADING_SEP_RE}[ \t]*(?!{_UNIT_CN})[\u3400-\u4dbf\u4e00-\u9fff]"
     rf"|[ \t]*{_HEADING_SEP_RE}[ \t]*(?!(?i:(?:{_UNIT_EN_MULTI}))(?![A-Za-z]))"
-    rf"(?!(?i:(?:{_UNIT_EN_SINGLE}))(?![A-Za-z]))"
+    rf"(?!(?i:(?:{_UNIT_EN_SINGLE})))"
     r"[A-Za-z][A-Za-z0-9 +.#/_&'-]*(?:[ \t\r]*$|[\u3400-\u4dbf\u4e00-\u9fff（）()：:、—\-]))"
 )
 
@@ -360,7 +549,7 @@ def _valid_cn_heading(num: str, title: str) -> bool:
 def detect_cn_headings(raw_text: str) -> list[tuple[str, str]]:
     """识别一页中的中文序号节标题（如 `一、绿色转型意义重大`、`第一节 绪论`）。"""
     out: list[tuple[str, str]] = []
-    for m in _CN_SECTION_RE.finditer(raw_text or ""):
+    for m in _CN_SECTION_RE.finditer(normalize_cjk_radicals(raw_text or "")):
         if m.group(1):
             num = m.group(1)
             title = _clean_cn_title(m.group(2) or "")
@@ -545,7 +734,8 @@ def detect_section(raw_text: str, level: int = 2) -> str:
 
     识别不出来返回空串，由调用方沿用上一页的节号。
     """
-    labels = [m.group(1) for m in _SECTION_RE.finditer(raw_text or "")
+    norm = normalize_cjk_radicals(raw_text or "")
+    labels = [m.group(1) for m in _SECTION_RE.finditer(norm)
               if _valid_section(m.group(1))]
     if not labels:
         return ""
@@ -638,6 +828,14 @@ _CHAPTER_ENUM_COUNT_RE = re.compile(r"第[一二三四五六七八九十百\d]+[
 
 _MATH_EXPR_RE = re.compile(r"[=∑∏√∫≈≠≤≥±÷×^]|(?:\|\s*[a-zA-Z0-9])")
 _BARE_NUM_LINE_RE = re.compile(r"^[ \t]*[\(\[（【]?\s*-?\d+(?:\.\d+)?(?:\s*[,，;；\s]\s*-?\d+(?:\.\d+)?)*\s*[\)\]）】]?[ \t]*$")
+_SHORT_DIVIDER_RE = re.compile(
+    r"^(?:[•·▪●◆■□▸▹►\-\*\s]*)"
+    r"(?:(?:步骤|任务|阶段|专题|模块|项目|部分|篇章|环节|实验|案例|情景)\s*[一二三四五六七八九十百零\d]+(?:[/／&、与和][一二三四五六七八九十百零\d]+)?"
+    r"|第\s*[一二三四五六七八九十百零\d]+\s*(?:部分|篇|模块|单元|阶段|节)"
+    r"|(?:Part|Section|Unit|Step|Module|Chapter|Topic|Task)\s*[A-Za-z\d]+)"
+    r"(?:[ \t]*[：:、.\-—–·\s]|$)",
+    re.IGNORECASE,
+)
 
 
 def _is_heading_like_sec_match(raw: str, match: re.Match[str]) -> bool:
@@ -663,7 +861,7 @@ def _is_heading_like_sec_match(raw: str, match: re.Match[str]) -> bool:
 
 def classify_slide(index: int, total_pages: int, raw_text: str, note_text: str = "") -> str:
     """将单页 PPT 分为 4 类：`cover`（封面页）、`toc`（目录/过渡页）、`ending`（小结/致谢页）、`content`（正文页）。"""
-    raw = (raw_text or "").strip()
+    raw = normalize_cjk_radicals(raw_text or "").strip()
     compact = re.sub(r"\s+", "", raw)
     note_chars = count_spoken_chars(note_text) if note_text else 0
     if not compact:
@@ -691,14 +889,19 @@ def classify_slide(index: int, total_pages: int, raw_text: str, note_text: str =
         return "toc"
     if len(level3) >= 3 and len(compact) <= 220 and not has_math_expr:
         return "toc"
-    # 纯二级节过渡页：仅有单个二级节标题（不含三级小节、无长正文展开）
-    if len(level2) == 1 and not level3 and len(compact) <= 45 and note_chars < 180 and not has_math_expr:
+    # 纯二级节过渡页：仅有单个二级节标题（不含三级小节、无长正文展开、且不含「——子主题」破折号副标题）
+    if len(level2) == 1 and not level3 and len(compact) <= 45 and note_chars < 180 and not has_math_expr and "——" not in raw and "--" not in raw:
         lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
         non_head = [
             ln for ln in lines
             if not _SECTION_RE.match(ln) and not _CHAPTER_COVER_RE.match(ln) and ln not in ("目录", "本章内容")
         ]
         if len("".join(non_head)) <= 16:
+            return "toc"
+    # 通用短标题过渡页兜底（如「步骤八：模型调优」「任务二：数据清洗」「Part 3 案例分析」，无正文展开且无句末标点）
+    if len(compact) <= 35 and note_chars < 180 and not has_math_expr and not _CN_SENTENCE_END.search(raw):
+        non_empty_lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+        if 1 <= len(non_empty_lines) <= 2 and _SHORT_DIVIDER_RE.match(non_empty_lines[0]):
             return "toc"
 
     # 3. 封面页
@@ -746,7 +949,7 @@ def classify_page_category(
     - `body_mixed`：正文文字+图片页（文字充足且含有效内容图）
     - `ending`：小结/致谢页（兼容已有控时与过滤逻辑）
     """
-    raw = (raw_text or "").strip()
+    raw = normalize_cjk_radicals(raw_text or "").strip()
     compact = re.sub(r"\s+", "", raw)
     if vision_threshold is None:
         from .config import VISION_REQUIRED_CHARS

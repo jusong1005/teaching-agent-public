@@ -81,7 +81,7 @@ from jobs import _load_sources as _job_sources  # noqa: E402
 # ---------------------------------------------------------------- 常量
 
 #: 与 pyproject.toml 的 version 保持一致（桌面壳用它判断要不要提示"后端要重启"）
-__version__ = "0.3.16"
+__version__ = "0.3.17"
 SERVICE = "lectio"
 DEFAULT_PORT = 8765
 STARTED_AT = time.time()
@@ -123,6 +123,27 @@ def _read_json(path: Path) -> dict[str, Any] | None:
         return json.loads(path.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, OSError):
         return None
+
+
+def _same_file_content(a: Path, b: Path) -> bool:
+    """判断两个文件大小与字节内容是否完全一致（流式分块比对，不占大内存）。"""
+    try:
+        if not (a.is_file() and b.is_file()):
+            return False
+        if a.resolve() == b.resolve():
+            return True
+        if a.stat().st_size != b.stat().st_size:
+            return False
+        with a.open("rb") as fa, b.open("rb") as fb:
+            while True:
+                ca = fa.read(1024 * 1024)
+                cb = fb.read(1024 * 1024)
+                if ca != cb:
+                    return False
+                if not ca:
+                    return True
+    except OSError:
+        return False
 
 
 def _unique_path(target: Path) -> Path:
@@ -426,6 +447,25 @@ def _images_from_zip(archive: Path, chapter_name: str) -> list[Path]:
     return [_pack_images_to_pdf(items, chapter_name)]
 
 
+def _safe_unlink(path: Path) -> None:
+    """安全删除临时文件：清掉 Windows 只读属性并做短暂重试，不让清理失败打断已完成的导入。"""
+    import stat
+
+    for attempt in range(3):
+        try:
+            if not path.exists():
+                return
+            try:
+                os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+            except OSError:
+                pass
+            path.unlink(missing_ok=True)
+            return
+        except OSError:
+            if attempt < 2:
+                time.sleep(0.15)
+
+
 def _expand_zip(archive: Path, source_name: str = "") -> list[Path]:
     """把导入的课件包拆开：里面每个 PPT/PDF 解压成 `data/imported/` 下的一份独立课件，然后删掉这份压缩包。
 
@@ -442,12 +482,18 @@ def _expand_zip(archive: Path, source_name: str = "") -> list[Path]:
         else:
             extracted = _slides_with_tar(archive)
     except zipfile.BadZipFile:
-        archive.unlink(missing_ok=True)
+        _safe_unlink(archive)
         abort(400, description="压缩包打不开（文件可能损坏或不是 zip）")
+    except (RuntimeError, NotImplementedError) as exc:
+        _safe_unlink(archive)
+        msg = str(exc)
+        if "encrypted" in msg.lower() or "password" in msg.lower():
+            abort(400, description="压缩包已加密，请先在本地解压后再导入课件")
+        abort(400, description=f"压缩包解压失败（可能使用了暂不支持的压缩方式，请先解压后再导入）：{_short(msg, 80)}")
     except HTTPException:
-        archive.unlink(missing_ok=True)
+        _safe_unlink(archive)
         raise
-    archive.unlink(missing_ok=True)
+    _safe_unlink(archive)
     if not extracted:
         abort(400, description="压缩包里没有 .ppt / .pptx / .pdf 或幻灯片图片")
     return extracted
@@ -936,7 +982,8 @@ def _course_detail(directory: Path) -> dict[str, Any]:
     raw_layer = dict(knowledge.page_texts(directory)) if not slides else {}
     all_indices = sorted(set(slides) | set(pacing_pages) | set(preflight))
     total_pages = max(all_indices) if all_indices else 0
-    kind_overrides = pacing_mod.load_page_kind_overrides(directory)
+    manual_kinds, ai_kinds = pacing_mod.load_page_kind_state(directory)
+    kind_overrides = {**ai_kinds, **manual_kinds}
     page_kinds: dict[int, str] = {}
     pages: list[dict[str, Any]] = []
     # 预检过的产物：只有渲染图与文字层（report.json / pacing.json 都没有），
@@ -954,7 +1001,7 @@ def _course_detail(directory: Path) -> dict[str, Any]:
                 "section": pace.get("section") or slide.get("section") or pre.get("section") or "",
                 "pageKind": pkind,
                 "pageKindLabel": pacing_mod.PAGE_KIND_LABELS.get(pkind, "正文页"),
-                "pageKindEdited": index in kind_overrides,
+                "pageKindEdited": index in manual_kinds,
                 "topic": _short(slide.get("topic") or pre.get("topic") or "", 80),
                 "chars": int(pace.get("chars") or slide.get("text_len") or 0),
                 # 注意字段名不同：report.pages 用 char_budget，pacing.pages 用 budget
@@ -1336,7 +1383,8 @@ def _page_detail(directory: Path, index: int) -> dict[str, Any]:
         for f in _open_flags(directory)
         if int(f["page"]) == index
     ]
-    kind_overrides = pacing_mod.load_page_kind_overrides(directory)
+    manual_kinds, ai_kinds = pacing_mod.load_page_kind_state(directory)
+    kind_overrides = {**ai_kinds, **manual_kinds}
     total_pages = max(
         [int(s.get("index") or 0) for s in _pages_of(report)]
         + [int(p.get("index") or 0) for p in _preflight_pages(directory)]
@@ -1350,7 +1398,7 @@ def _page_detail(directory: Path, index: int) -> dict[str, Any]:
         "section": pace.get("section") or slide.get("section") or pre.get("section") or "",
         "pageKind": pkind,
         "pageKindLabel": pacing_mod.PAGE_KIND_LABELS.get(pkind, "正文页"),
-        "pageKindEdited": index in kind_overrides,
+        "pageKindEdited": index in manual_kinds,
         "topic": slide.get("topic") or pre.get("topic") or "",
         "rawText": recognized or layer_text,
         # 原文从哪来：vision = 读图模型识别的，layer = 程序从课件文字层抽的
@@ -1627,8 +1675,15 @@ def import_courseware():
                     abort(413, description=f"文件 {size_mb} MB，超过上限 {MAX_IMPORT_MB} MB")
                 dst.write(chunk)
     except Exception:
-        target.unlink(missing_ok=True)
+        _safe_unlink(target)
         raise
+
+    # 重复上传内容完全一致的同名课件：直接复用已有文件，不留无意义的 `-2` 副本
+    if name.lower().endswith(SLIDE_EXTS) and target.name != name:
+        existing = IMPORT_DIR / name
+        if _same_file_content(target, existing):
+            _safe_unlink(target)
+            target = existing
 
     return _import_response(target, name, *_import_destination(request.form))
 
@@ -1909,11 +1964,16 @@ def import_local_courseware():
     size_bytes = source.stat().st_size
     if size_bytes > MAX_IMPORT_MB * 1024 * 1024:
         abort(413, description=f"文件 {round(size_bytes / 1024 / 1024, 2)} MB，超过上限 {MAX_IMPORT_MB} MB")
+    if source.name.lower().endswith(SLIDE_EXTS):
+        existing = IMPORT_DIR / source.name
+        if _same_file_content(source, existing):
+            return _import_response(existing, source.name, *_import_destination(body))
     target = _import_target(source.name, "拖进来的是")
     try:
-        shutil.copy2(source, target)
+        # 用 copyfile 而非 copy2：避免把外部文件的只读属性复制到工作区，导致 Windows 清理临时 zip 时报 WinError 5
+        shutil.copyfile(source, target)
     except OSError as e:
-        target.unlink(missing_ok=True)
+        _safe_unlink(target)
         abort(409, description=f"复制失败，文件可能正被占用：{_short(str(e), 100)}")
     return _import_response(target, source.name, *_import_destination(body))
 

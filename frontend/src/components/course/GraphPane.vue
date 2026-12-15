@@ -2173,10 +2173,14 @@ function onPointerDown(event: PointerEvent) {
 function onPointerMove(event: PointerEvent) {
   const el = svgEl.value
   if (!drag || !el) return
-  const scale = box.w / el.clientWidth
   const dx = event.clientX - drag.x
   const dy = event.clientY - drag.y
-  if (Math.abs(dx) + Math.abs(dy) > 3) drag.moved = true
+  // 容忍 5px 以内的点击手抖，避免误判为拖拽画布而吞掉点击事件
+  if (!drag.moved) {
+    if (Math.hypot(dx, dy) <= 5) return
+    drag.moved = true
+  }
+  const scale = box.w / el.clientWidth
   box.x = drag.bx - dx * scale
   box.y = drag.by - dy * scale
 }
@@ -2456,6 +2460,66 @@ function labelAttrs(n: GNode) {
   if (n.depth === 0) return { x: n.x - r, y: n.y + 5, anchor: 'end', transform: '' }
   if (n.children.length) return { x: n.x - r, y: n.y - r - 2, anchor: 'end', transform: '' }
   return { x: n.x + r, y: n.y + 4, anchor: 'start', transform: '' }
+}
+
+/** 环形布局水平标签一体化点击热区：桥接圆点、标题与页码，避免间隙与边缘误点背景 */
+function radialLabelHitAttrs(n: RadialRingNode) {
+  const box = n.labelPos.box
+  const h = Math.max(box.h + 4, 24)
+  const y = n.labelPos.ly - h / 2
+  const alignedWithDot = Math.abs(n.labelPos.ly - n.y) <= 10
+  const dotPad = n.ring === 1 ? 14 : 10
+  let left = box.x - 8
+  let right = box.x + box.w + 8
+  if (alignedWithDot && n.labelPos.anchor === 'start') {
+    left = Math.min(n.x - dotPad, box.x - 8)
+    right = box.x + box.w + 10
+  } else if (alignedWithDot && n.labelPos.anchor === 'end') {
+    left = box.x - 10
+    right = Math.max(n.x + dotPad, box.x + box.w + 8)
+  }
+  return {
+    x: left.toFixed(2),
+    y: y.toFixed(2),
+    width: Math.max(36, right - left).toFixed(2),
+    height: h.toFixed(2),
+  }
+}
+
+/** 环形布局放射状旋转标签点击热区（位于节点局部旋转坐标系内） */
+function radialRotatedHitAttrs(n: RadialRingNode) {
+  const isOut = n.labelMode === 'radial-out'
+  const anchorEnd = isOut ? n.flip : !n.flip
+  const offset = isOut ? 8 : 9
+  const textW = measureTextWidth(n.label, 11.5, isOut ? 500 : 600)
+  const span = offset + textW + 10
+  const h = 18
+  return {
+    x: (anchorEnd ? -span : -6).toFixed(2),
+    y: (-h / 2).toFixed(2),
+    width: (span + 6).toFixed(2),
+    height: h.toFixed(2),
+  }
+}
+
+/** 树形布局节点文字与圆点一体化点击热区 */
+function treeLabelHitAttrs(n: GNode) {
+  const la = labelAttrs(n)
+  const w = labelWidth(n)
+  const h = Math.max(24, FONT[n.kind] + 10)
+  const cy = la.y - FONT[n.kind] * 0.35
+  let left = la.x - w - 12
+  let right = Math.abs(cy - n.y) <= 10 ? Math.max(n.x + 12, la.x + 8) : la.x + 8
+  if (la.anchor === 'start') {
+    left = Math.min(n.x - 12, la.x - 8)
+    right = la.x + w + 12
+  }
+  return {
+    x: left.toFixed(2),
+    y: (cy - h / 2).toFixed(2),
+    width: Math.max(36, right - left).toFixed(2),
+    height: h.toFixed(2),
+  }
 }
 
 /* ------------------------------------------------------------ 选中 */
@@ -2901,6 +2965,13 @@ onBeforeUnmount(() => {
               @dblclick.stop="radialScene.scopeMode === 'course' && n.node.kind === 'chapter' && drillRadialChapter(n.node)"
             >
               <title>{{ [n.node.full, n.node.pages.length ? `第${pageRanges(n.node.pages)}页` : (n.node.kind === 'point' ? '无对应页' : ''), !radialScene.isExpandAll && n.hasChildren ? '点击展开/收起下一层同心圆' : '', radialScene.scopeMode === 'course' && n.node.kind === 'chapter' ? '双击进入本章视图' : '', n.node.brief].filter(Boolean).join('\n') }}</title>
+              <circle
+                class="af-hit"
+                fill="transparent"
+                :cx="n.x.toFixed(2)"
+                :cy="n.y.toFixed(2)"
+                :r="n.ring === 1 ? 18 : n.hasChildren ? 15 : 13"
+              />
 
               <!-- Ring 1 primary star node -->
               <template v-if="n.ring === 1">
@@ -3008,6 +3079,7 @@ onBeforeUnmount(() => {
                 v-if="n.labelMode === 'radial-in' || n.labelMode === 'radial-out'"
                 :transform="`translate(${n.x.toFixed(2)} ${n.y.toFixed(2)}) rotate(${n.rot.toFixed(2)})`"
               >
+                <rect class="af-hit-pill" fill="transparent" v-bind="radialRotatedHitAttrs(n)" rx="5" />
                 <text
                   :x="n.labelMode === 'radial-out' ? (n.flip ? -8 : 8) : n.flip ? 9 : -9"
                   y="0"
@@ -3018,28 +3090,30 @@ onBeforeUnmount(() => {
                   {{ n.label }}
                 </text>
               </g>
-              <text
-                v-else
-                :x="n.labelPos.lx.toFixed(2)"
-                :y="n.labelPos.ly.toFixed(2)"
-                :text-anchor="n.labelPos.anchor"
-                class="af-label"
-                :class="n.ring === 1 ? 'af-r1-label' : n.hasChildren ? 'af-r2-branch-label' : 'af-r2-label'"
-              >
-                <template v-if="n.labelPos.showMeta && n.metaText">
-                  <template v-if="n.labelPos.anchor === 'start'">
-                    <tspan class="af-lbl-main">{{ n.label }}</tspan>
-                    <tspan dx="7" class="af-r2-meta">{{ n.metaText }}</tspan>
+              <template v-else>
+                <rect class="af-hit-pill" fill="transparent" v-bind="radialLabelHitAttrs(n)" rx="7" />
+                <text
+                  :x="n.labelPos.lx.toFixed(2)"
+                  :y="n.labelPos.ly.toFixed(2)"
+                  :text-anchor="n.labelPos.anchor"
+                  class="af-label"
+                  :class="n.ring === 1 ? 'af-r1-label' : n.hasChildren ? 'af-r2-branch-label' : 'af-r2-label'"
+                >
+                  <template v-if="n.labelPos.showMeta && n.metaText">
+                    <template v-if="n.labelPos.anchor === 'start'">
+                      <tspan class="af-lbl-main">{{ n.label }}</tspan>
+                      <tspan dx="7" class="af-r2-meta">{{ n.metaText }}</tspan>
+                    </template>
+                    <template v-else>
+                      <tspan class="af-r2-meta">{{ n.metaText }}</tspan>
+                      <tspan dx="7" class="af-lbl-main">{{ n.label }}</tspan>
+                    </template>
                   </template>
                   <template v-else>
-                    <tspan class="af-r2-meta">{{ n.metaText }}</tspan>
-                    <tspan dx="7" class="af-lbl-main">{{ n.label }}</tspan>
+                    <tspan class="af-lbl-main">{{ n.label }}</tspan>
                   </template>
-                </template>
-                <template v-else>
-                  <tspan class="af-lbl-main">{{ n.label }}</tspan>
-                </template>
-              </text>
+                </text>
+              </template>
             </g>
           </g>
 
@@ -3104,6 +3178,8 @@ onBeforeUnmount(() => {
             @click.stop="pick(n)"
           >
             <title>{{ [n.full, n.pages.length ? `第${pageRanges(n.pages)}页` : (n.kind === 'point' ? '无对应页' : ''), n.brief].filter(Boolean).join('\n') }}</title>
+            <circle class="node-hit" fill="transparent" :cx="n.x" :cy="n.y" :r="Math.max(14, R[n.kind] + 8)" />
+            <rect class="node-hit-pill" fill="transparent" v-bind="treeLabelHitAttrs(n)" rx="6" />
             <circle v-if="n.id === selectedId" class="halo" :cx="n.x" :cy="n.y" :r="R[n.kind] + 7" />
             <circle class="dot" :cx="n.x" :cy="n.y" :r="R[n.kind]" />
             <text
@@ -3955,6 +4031,25 @@ onBeforeUnmount(() => {
   transition: opacity 200ms ease;
 }
 
+.af-hit {
+  fill: transparent;
+  pointer-events: all;
+}
+
+.af-hit-pill {
+  fill: transparent;
+  pointer-events: all;
+  transition: fill 150ms ease;
+}
+
+.af-node.hovered .af-hit-pill {
+  fill: color-mix(in srgb, var(--accent) 8%, transparent);
+}
+
+.af-node.selected .af-hit-pill {
+  fill: color-mix(in srgb, var(--warn-fill) 10%, transparent);
+}
+
 .af-node.dimmed {
   opacity: 0.25;
 }
@@ -4138,6 +4233,25 @@ onBeforeUnmount(() => {
 .node {
   cursor: pointer;
   transition: opacity var(--dur-fast);
+}
+
+.node-hit {
+  fill: transparent;
+  pointer-events: all;
+}
+
+.node-hit-pill {
+  fill: transparent;
+  pointer-events: all;
+  transition: fill var(--dur-fast);
+}
+
+.node:hover .node-hit-pill {
+  fill: color-mix(in srgb, var(--accent) 8%, transparent);
+}
+
+.node.on .node-hit-pill {
+  fill: color-mix(in srgb, var(--warn-fill) 10%, transparent);
 }
 
 .node.dim {

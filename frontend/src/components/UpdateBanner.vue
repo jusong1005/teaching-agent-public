@@ -36,7 +36,7 @@ function onReadyAction() {
         <template v-else-if="updater.status === 'downloading'">
           <strong class="upd-title">正在后台下载 Lectio v{{ updater.version }}</strong>
           <span class="upd-bar" aria-hidden="true">
-            <span class="upd-bar-fill" :style="{ width: `${Math.max(6, updater.percent)}%` }" />
+            <span class="upd-bar-fill" :style="{ width: `${Math.min(100, Math.max(updater.percent > 0 ? 4 : 0, updater.percent))}%` }" />
           </span>
           <span class="upd-pct num">{{ updater.percent }}%</span>
           <span class="upd-desc">下载期间可继续正常备课</span>
@@ -196,6 +196,7 @@ function onReadyAction() {
 }
 
 .upd-bar {
+  display: block;
   width: 110px;
   height: 6px;
   flex: 0 0 auto;
@@ -205,6 +206,7 @@ function onReadyAction() {
 }
 
 .upd-bar-fill {
+  display: block;
   height: 100%;
   border-radius: 999px;
   background: var(--accent);

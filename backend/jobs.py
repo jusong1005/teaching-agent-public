@@ -585,8 +585,16 @@ class JobRunner:
     # ---------------------------------------------------------------- 查询
 
     def list(self, limit: int | None = 20) -> list[dict[str, Any]]:
+        def _sort_key(j: Job) -> tuple[int, float, int]:
+            # 进行中置顶（最新开始在前），排队中紧随其后（按入队先后，方便看下一章跑谁），已结束按时间倒序
+            if j.status == "running":
+                return (0, -j.started_at, -j.seq)
+            if j.status == "queued":
+                return (1, j.started_at, j.seq)
+            return (2, -j.started_at, -j.seq)
+
         with self._lock:
-            jobs = sorted(self._jobs.values(), key=lambda j: (j.started_at, j.seq), reverse=True)
+            jobs = sorted(self._jobs.values(), key=_sort_key)
         picked = jobs if limit is None else jobs[:limit]
         return [j.as_dict() for j in picked]
 

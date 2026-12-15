@@ -194,6 +194,23 @@ const savingDefaultStyle = ref(false)
 const batchMode = ref(false)
 const pickedKeys = ref<string[]>([])
 const batchDeleting = ref(false)
+const batchAiOpen = ref(false)
+const batchAiInstruction = ref('')
+const batchAiEditing = ref(false)
+const BATCH_AI_PRESETS = [
+  '提高题目难度，更侧重理解与分析应用',
+  '结合实际工程或生活案例改写题干场景',
+  '优化干扰项，使其更具区分度和迷惑性',
+  '精简题干表述并补充清晰的逐项解析',
+  '降低难度为「易」，聚焦基础概念辨析',
+]
+
+function shouldStackOptions(q: { options?: Record<string, string> }, compact = false): boolean {
+  const vals = Object.values(q.options ?? {})
+  if (!vals.length) return false
+  const limit = compact ? 18 : 26
+  return vals.some((v) => String(v ?? '').includes('\n') || String(v ?? '').length > limit)
+}
 const styleModifiedFromDefault = computed(
   () =>
     stylePreset.value !== providers.exerciseStyle.preset ||
@@ -237,6 +254,40 @@ function togglePickAllShown() {
   const visible = shown.value.map(itemKey)
   const allPicked = visible.length > 0 && visible.every((k) => pickedKeys.value.includes(k))
   pickedKeys.value = allPicked ? [] : visible
+}
+
+async function runBatchAiEdit() {
+  const instruction = batchAiInstruction.value.trim()
+  if (!instruction || batchAiEditing.value) return
+  const pickedSet = new Set(pickedKeys.value)
+  const targets = items.value.filter((q) => pickedSet.has(itemKey(q)))
+  if (!targets.length) return
+  if (targets.length > 30) {
+    ElMessage.warning('单次批量 AI 编辑最多支持 30 道题，请减少选择数量后重试')
+    return
+  }
+  batchAiEditing.value = true
+  try {
+    const res = await api.exercisesBatchAiEdit(
+      targets.map((q) => ({ chapterId: q.chapterId, id: q.id })),
+      instruction,
+    )
+    batchAiOpen.value = false
+    batchAiInstruction.value = ''
+    pickedKeys.value = []
+    batchMode.value = false
+    await load(false)
+    live.exerciseVersion += 1
+    if (res.failed > 0) {
+      ElMessage.warning(`已 AI 修改 ${res.updated} 道习题，另有 ${res.failed} 道未通过校验已保留原题`)
+    } else {
+      ElMessage.success(`已 AI 修改 ${res.updated} 道习题`)
+    }
+  } catch (error) {
+    ElMessage.error(`批量 AI 编辑失败：${message(error)}`)
+  } finally {
+    batchAiEditing.value = false
+  }
 }
 
 async function batchDeleteSelected() {
@@ -1255,11 +1306,11 @@ void load()
           <el-button
             v-if="items.length"
             size="small"
-            :type="batchMode ? 'danger' : 'default'"
+            :type="batchMode ? 'primary' : 'default'"
             :plain="batchMode"
             @click="toggleBatchMode"
           >
-            <AppIcon name="list-checks" :size="13" /> {{ batchMode ? '取消多选' : '多选删除' }}
+            <AppIcon name="list-checks" :size="13" /> {{ batchMode ? '退出批量' : '批量操作' }}
           </el-button>
           <el-button
             size="small"
@@ -1306,6 +1357,15 @@ void load()
         <div class="batch-ops">
           <el-button size="small" text @click="togglePickAllShown">
             {{ shown.length > 0 && shown.every((q) => pickedKeys.includes(itemKey(q))) ? '取消全选' : '全选当前' }}
+          </el-button>
+          <el-button
+            size="small"
+            type="primary"
+            plain
+            :disabled="!pickedKeys.length || batchDeleting"
+            @click="batchAiOpen = true"
+          >
+            <AppIcon name="sparkles" :size="13" /> 批量 AI 编辑（{{ pickedKeys.length }}）
           </el-button>
           <el-button size="small" type="danger" :loading="batchDeleting" :disabled="!pickedKeys.length" @click="batchDeleteSelected">
             <AppIcon name="trash" :size="13" /> 删除已选（{{ pickedKeys.length }}）
@@ -1876,7 +1936,7 @@ void load()
               <span class="ans-tag">参考答案</span>
               <div class="ans-text">{{ answerShort(q) }}</div>
             </div>
-            <ul v-else class="opts">
+            <ul v-else class="opts" :class="{ 'opts--stack': shouldStackOptions(q, previewOpen) }">
               <li v-for="(text, key) in q.options" :key="key" :class="{ right: isCorrect(q, String(key)) }">
                 <b class="opt-key">{{ String(key).toUpperCase() }}</b>
                 <span class="opt-text">{{ text }}</span>
@@ -1987,7 +2047,7 @@ void load()
     <el-dialog
       :model-value="!!editing"
       title="编辑习题"
-      width="640px"
+      width="min(700px, 92vw)"
       append-to-body
       @update:model-value="(open: boolean) => { if (!open) editing = null }"
     >
@@ -2019,7 +2079,12 @@ void load()
         </el-form-item>
         <template v-if="editing.type === 'single' || editing.type === 'multiple'">
           <el-form-item v-for="key in ['a', 'b', 'c', 'd']" :key="key" :label="`选项 ${key.toUpperCase()}`">
-            <el-input v-model="draft.options[key]" />
+            <el-input
+              v-model="draft.options[key]"
+              type="textarea"
+              :autosize="{ minRows: 1, maxRows: 5 }"
+              resize="vertical"
+            />
           </el-form-item>
         </template>
         <el-form-item :label="editing.type === 'short' ? '参考答案' : '正确答案'">
@@ -2079,6 +2144,53 @@ void load()
       <template #footer>
         <el-button @click="editing = null">取消</el-button>
         <el-button type="primary" :loading="saving" @click="saveEdit">保存</el-button>
+      </template>
+    </el-dialog>
+
+    <el-dialog
+      v-model="batchAiOpen"
+      title="批量 AI 编辑习题"
+      width="min(560px, 92vw)"
+      append-to-body
+      :close-on-click-modal="!batchAiEditing"
+    >
+      <div class="batch-ai-body">
+        <p class="batch-ai-tip">
+          已选 <b class="num">{{ pickedKeys.length }}</b> 道习题（最多 30 道）。AI 将保持每道题的原有题型不变，并结合对应课件讲稿逐题改写保存。
+        </p>
+        <div class="batch-ai-presets">
+          <button
+            v-for="preset in BATCH_AI_PRESETS"
+            :key="preset"
+            type="button"
+            class="batch-ai-chip"
+            :class="{ on: batchAiInstruction.trim() === preset }"
+            :disabled="batchAiEditing"
+            @click="batchAiInstruction = preset"
+          >
+            {{ preset }}
+          </button>
+        </div>
+        <el-input
+          v-model="batchAiInstruction"
+          type="textarea"
+          :autosize="{ minRows: 3, maxRows: 6 }"
+          maxlength="600"
+          show-word-limit
+          :disabled="batchAiEditing"
+          placeholder="输入统一的 AI 修改要求，例如：提高难度、把题干改为机器学习工程场景、补充更详细的解析…"
+        />
+      </div>
+      <template #footer>
+        <el-button :disabled="batchAiEditing" @click="batchAiOpen = false">取消</el-button>
+        <el-button
+          type="primary"
+          :loading="batchAiEditing"
+          :disabled="!batchAiInstruction.trim() || !pickedKeys.length"
+          @click="runBatchAiEdit"
+        >
+          {{ batchAiEditing ? `正在修改 ${pickedKeys.length} 道题…` : `开始批量修改（${pickedKeys.length} 道）` }}
+        </el-button>
       </template>
     </el-dialog>
   </div>
@@ -3559,17 +3671,22 @@ void load()
   gap: 8px;
 }
 
+.opts--stack {
+  grid-template-columns: minmax(0, 1fr);
+}
+
 .opts li {
   display: flex;
   align-items: flex-start;
   gap: 9px;
+  min-width: 0;
   padding: 9px 12px;
   border: 1px solid var(--border);
   border-radius: var(--r-btn);
   background: var(--bg-surface);
   color: color-mix(in srgb, var(--text-1) 88%, var(--text-2));
   font-size: var(--fs-md);
-  line-height: 1.5;
+  line-height: 1.55;
   transition: border-color var(--dur-fast), background-color var(--dur-fast);
 }
 
@@ -3593,6 +3710,8 @@ void load()
 .opt-text {
   flex: 1;
   min-width: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
   overflow-wrap: anywhere;
 }
 
@@ -3850,6 +3969,50 @@ void load()
 
 .edit {
   padding: var(--sp-4) var(--sp-5) 0;
+}
+
+.batch-ai-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: var(--sp-2) var(--sp-1) 0;
+}
+
+.batch-ai-tip {
+  margin: 0;
+  font-size: var(--fs-sm);
+  line-height: 1.55;
+  color: var(--text-2);
+}
+
+.batch-ai-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.batch-ai-chip {
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-pill);
+  background: var(--bg-surface);
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 1.4;
+  cursor: pointer;
+  transition: border-color var(--dur-fast), background-color var(--dur-fast), color var(--dur-fast);
+}
+
+.batch-ai-chip:hover:not(:disabled),
+.batch-ai-chip.on {
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.batch-ai-chip:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 @media (max-width: 1100px) {

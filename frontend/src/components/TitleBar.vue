@@ -1,5 +1,5 @@
 <script setup lang="ts">
-/** 自绘标题栏：左侧品牌标识 + 当前位置，右侧全局快速检索、当前课件切换、主题快捷切换与设置入口。 */
+/** 自绘标题栏：左侧品牌标识 + 历史前进后退 + 当前位置，右侧全局快速检索、任务进度、更新提示与主题快捷切换。 */
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
@@ -25,13 +25,58 @@ const router = useRouter()
 
 const maximized = ref(false)
 const fullscreen = ref(false)
+const canBack = ref(false)
+const canForward = ref(false)
+
+function syncHistoryState() {
+  const st = window.history.state as { back?: string | null; forward?: string | null } | null
+  canBack.value = Boolean(st?.back)
+  canForward.value = Boolean(st?.forward)
+}
+
+function goBack() {
+  if (!canBack.value) return
+  router.back()
+}
+
+function goForward() {
+  if (!canForward.value) return
+  router.forward()
+}
+
+function onHistoryKeydown(event: KeyboardEvent) {
+  const target = event.target as HTMLElement | null
+  if (target && target.closest('input, textarea, select, [contenteditable="true"]')) return
+  const backHit = (event.altKey && !event.ctrlKey && !event.metaKey && event.key === 'ArrowLeft') || (isMac && event.metaKey && !event.altKey && event.key === '[')
+  const fwdHit = (event.altKey && !event.ctrlKey && !event.metaKey && event.key === 'ArrowRight') || (isMac && event.metaKey && !event.altKey && event.key === ']')
+  if (backHit && canBack.value) {
+    event.preventDefault()
+    router.back()
+  } else if (fwdHit && canForward.value) {
+    event.preventDefault()
+    router.forward()
+  }
+}
+
 let stopWatching: () => void = () => {}
+let stopAfterEach: () => void = () => {}
 onMounted(async () => {
+  syncHistoryState()
+  stopAfterEach = router.afterEach(() => {
+    window.setTimeout(syncHistoryState, 0)
+  })
+  window.addEventListener('popstate', syncHistoryState)
+  window.addEventListener('keydown', onHistoryKeydown)
   stopWatching = isMac
     ? await watchFullscreen((value) => (fullscreen.value = value))
     : await watchMaximized((value) => (maximized.value = value))
 })
-onBeforeUnmount(() => stopWatching())
+onBeforeUnmount(() => {
+  stopAfterEach()
+  window.removeEventListener('popstate', syncHistoryState)
+  window.removeEventListener('keydown', onHistoryKeydown)
+  stopWatching()
+})
 
 const themeIcon = computed(() => (ui.theme === 'dark' ? 'moon' : ui.theme === 'light' ? 'sun' : 'monitor'))
 const themeLabel = computed(() => (ui.theme === 'dark' ? '深色' : ui.theme === 'light' ? '浅色' : '跟随系统'))
@@ -39,19 +84,6 @@ const themeLabel = computed(() => (ui.theme === 'dark' ? '深色' : ui.theme ===
 function cycleTheme() {
   const order: ThemeMode[] = ['light', 'dark', 'system']
   ui.setTheme(order[(order.indexOf(ui.theme) + 1) % order.length])
-}
-
-async function switchCourse(id: string) {
-  if (id === '__manage') {
-    await router.push('/courses')
-    return
-  }
-  if (id === live.currentId) return
-  if (route.name === 'slides') {
-    await router.push({ name: 'slides', params: { courseId: id, pageNo: 1 } })
-    return
-  }
-  await live.selectCourse(id)
 }
 
 const running = computed(() => live.runningJobs)
@@ -93,6 +125,28 @@ function onUpdateChipClick() {
       <span class="app-name" data-tauri-drag-region>Lectio</span>
     </div>
     <span class="divider" data-tauri-drag-region />
+    <div class="nav-history" role="group" aria-label="页面历史导航">
+      <button
+        type="button"
+        class="nav-hist-btn"
+        :disabled="!canBack"
+        :title="isMac ? '返回上一页 (⌘[ / Alt+←)' : '返回上一页 (Alt+←)'"
+        aria-label="返回上一页"
+        @click="goBack"
+      >
+        <AppIcon name="arrow-left" :size="15" />
+      </button>
+      <button
+        type="button"
+        class="nav-hist-btn"
+        :disabled="!canForward"
+        :title="isMac ? '前进下一页 (⌘] / Alt+→)' : '前进下一页 (Alt+→)'"
+        aria-label="前进下一页"
+        @click="goForward"
+      >
+        <AppIcon name="arrow-right" :size="15" />
+      </button>
+    </div>
     <span class="where" data-tauri-drag-region>{{ where }}</span>
 
     <span class="spacer" data-tauri-drag-region />
@@ -117,44 +171,6 @@ function onUpdateChipClick() {
     >
       <AppIcon name="loader" :size="12" class="spin" />
       <span class="job-text">{{ runningText }}</span>
-    </button>
-
-    <!-- 当前课件：保留 .chip 以满足标题栏课件名检查 -->
-    <el-dropdown
-      v-if="live.online && live.courses.length"
-      trigger="click"
-      placement="bottom-end"
-      max-height="60vh"
-      @command="switchCourse"
-    >
-      <button
-        class="chip source-chip"
-        :title="live.currentCourse ? `切换当前课件（${live.pptNameOf(live.currentCourse.title)}）` : '切换当前课件'"
-      >
-        <span class="live-dot" />
-        <span class="source-name">{{ live.sourceLabel }}</span>
-        <AppIcon name="chevron-down" :size="12" />
-      </button>
-      <template #dropdown>
-        <el-dropdown-menu>
-          <template v-for="(g, gi) in live.groups" :key="g.id">
-            <el-dropdown-item disabled :divided="gi > 0" class="group-head">{{ g.name }}</el-dropdown-item>
-            <el-dropdown-item
-              v-for="c in g.chapters.filter((x) => x.summary)"
-              :key="c.id"
-              :command="c.id"
-              :class="{ 'is-current': c.id === live.currentId }"
-              :title="live.pptNameOf(c.summary?.title ?? c.id)"
-            >
-              {{ (c.summary?.title || c.id).replace(/\.(pptx?|pdf)$/i, '') }}
-            </el-dropdown-item>
-          </template>
-          <el-dropdown-item command="__manage" divided>管理课程…</el-dropdown-item>
-        </el-dropdown-menu>
-      </template>
-    </el-dropdown>
-    <button v-else class="chip" :class="live.online ? 'chip--ok' : 'chip--outline'" @click="router.push('/courses')">
-      {{ live.sourceLabel }}
     </button>
 
     <button
@@ -249,6 +265,39 @@ function onUpdateChipClick() {
   color: var(--text-1);
 }
 
+.nav-history {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  -webkit-app-region: no-drag;
+}
+
+.nav-hist-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-2);
+  cursor: pointer;
+  transition: background-color var(--dur-fast), color var(--dur-fast), opacity var(--dur-fast);
+}
+
+.nav-hist-btn:hover:not(:disabled) {
+  background: var(--bg-subtle);
+  color: var(--text-1);
+}
+
+.nav-hist-btn:disabled {
+  color: var(--text-3);
+  opacity: 0.38;
+  cursor: default;
+}
+
 .divider {
   width: 1px;
   height: 14px;
@@ -296,31 +345,6 @@ function onUpdateChipClick() {
   }
 }
 
-.source-chip {
-  max-width: 280px;
-  height: 28px;
-  padding: 0 10px;
-  border: 1px solid var(--border);
-  border-radius: var(--r-btn);
-  background: var(--bg-surface);
-  color: var(--text-1);
-  font-weight: 500;
-  transition: border-color var(--dur-fast), background-color var(--dur-fast);
-}
-
-.source-chip:hover {
-  border-color: var(--border-strong);
-  background: var(--bg-app);
-}
-
-.live-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--ok-fill);
-  flex: 0 0 auto;
-}
-
 .job-chip {
   max-width: 250px;
   height: 26px;
@@ -344,24 +368,6 @@ function onUpdateChipClick() {
   to {
     transform: rotate(360deg);
   }
-}
-
-:global(.el-dropdown-menu__item.group-head) {
-  color: var(--text-3) !important;
-  font-size: var(--fs-xs);
-  font-weight: 700;
-  cursor: default;
-}
-
-.source-name {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.source-chip :deep(svg) {
-  flex: 0 0 auto;
-  color: var(--text-3);
 }
 
 .tb-btn {

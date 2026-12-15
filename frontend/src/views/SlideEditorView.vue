@@ -24,7 +24,16 @@ import ReadingsDialog from '@/components/ReadingsDialog.vue'
 import VoiceCloneDialog from '@/components/VoiceCloneDialog.vue'
 import VoicePreviewButton from '@/components/VoicePreviewButton.vue'
 import { rememberPage } from '@/components/course/SlidesPane.vue'
-import { ApiError, api, fileUrl, type ClonedVoice, type RewriteTarget, type SectionLevel, type StartJobPayload } from '@/api/client'
+import {
+  ApiError,
+  api,
+  fileUrl,
+  type ClonedVoice,
+  type RewriteTarget,
+  type SectionLevel,
+  type SlidePageKind,
+  type StartJobPayload,
+} from '@/api/client'
 import {
   PANEL_META,
   allowedDropZonesFor,
@@ -68,6 +77,35 @@ const pages = computed(() => live.detail?.pageRows ?? [])
 const page = computed(() => live.page)
 const pageNo = computed(() => page.value?.index ?? Number(route.params.pageNo ?? 1))
 const currentRow = computed(() => pages.value.find((r) => r.index === pageNo.value))
+const PAGE_KIND_OPTIONS: { value: SlidePageKind; label: string }[] = [
+  { value: 'content', label: '正文页' },
+  { value: 'cover', label: '封面页' },
+  { value: 'toc', label: '目录/过渡页' },
+  { value: 'ending', label: '小结/致谢页' },
+]
+const savingPageKind = ref(false)
+const currentPageKind = computed<SlidePageKind>(() => (page.value?.pageKind || currentRow.value?.pageKind || 'content') as SlidePageKind)
+const hasCourseMedia = computed(() =>
+  Boolean(
+    pageAudioUrl.value ||
+      live.currentCourse?.artifacts.video ||
+      (live.currentCourse?.artifacts.knowledgeVideos ?? 0) > 0,
+  ),
+)
+
+async function changeCurrentPageKind(nextKind: SlidePageKind) {
+  if (!courseId.value || !pageNo.value) return
+  savingPageKind.value = true
+  try {
+    const res = await api.setPageKind(courseId.value, pageNo.value, nextKind)
+    await Promise.all([live.reloadDetail(), live.selectPage(pageNo.value)])
+    ElMessage.success(`第 ${pageNo.value} 页已设为「${res.pageKindLabel}」`)
+  } catch (err) {
+    ElMessage.error(err instanceof ApiError ? err.message : '修改页面分类失败')
+  } finally {
+    savingPageKind.value = false
+  }
+}
 
 /** 翻页（键盘、搜索跳转）或打开左侧「页面」抽屉后，缩略图跟着滚到当前页 */
 watch(
@@ -1990,13 +2028,22 @@ async function stop() {
           {{ pageAudioPlaying ? `暂停 ${formatDuration(pageAudioTime)}` : '试听本页' }}
         </el-button>
 
-        <span v-if="currentRow?.pageKind && currentRow.pageKind !== 'content'" class="chip chip--outline sf-kind">
-          {{ currentRow.pageKindLabel }}
-        </span>
+        <el-select
+          v-if="page || currentRow"
+          :model-value="currentPageKind"
+          size="small"
+          class="sf-kind sf-kind-select"
+          :class="{ 'sf-kind-select--accent': currentPageKind !== 'content' }"
+          :disabled="savingPageKind"
+          aria-label="修改本页分类"
+          @change="changeCurrentPageKind"
+        >
+          <el-option v-for="opt in PAGE_KIND_OPTIONS" :key="opt.value" :label="opt.label" :value="opt.value" />
+        </el-select>
 
         <div v-if="page" class="sf-metrics">
           <span class="sf-m">讲稿 <b class="num">{{ page.chars ?? 0 }}</b><em class="num">/{{ page.budget ?? 0 }} 字</em></span>
-          <span class="sf-m">时长 <b class="num">{{ formatDuration(page.seconds ?? 0) }}</b></span>
+          <span v-if="hasCourseMedia" class="sf-m">时长 <b class="num">{{ formatDuration(page.seconds ?? 0) }}</b></span>
           <span v-if="preflightOnly" class="chip chip--warn">未生成讲稿</span>
           <span
             v-else
@@ -2954,6 +3001,30 @@ async function stop() {
 .sf-kind,
 .sf-tag {
   flex: 0 0 auto;
+}
+
+.sf-kind-select {
+  width: 108px;
+}
+
+.sf-kind-select :deep(.el-select__wrapper) {
+  min-height: 24px;
+  padding: 1px 8px;
+  border-radius: var(--r-pill);
+  font-size: 11px;
+  box-shadow: 0 0 0 1px var(--border) inset;
+  background: var(--bg-surface);
+}
+
+.sf-kind-select--accent :deep(.el-select__wrapper) {
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 40%, transparent) inset;
+  background: var(--accent-weak);
+  color: var(--accent);
+}
+
+.sf-kind-select--accent :deep(.el-select__selected-item) {
+  color: var(--accent);
+  font-weight: 500;
 }
 
 .sf-metrics {

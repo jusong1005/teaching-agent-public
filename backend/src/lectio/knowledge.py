@@ -682,14 +682,61 @@ def _extract_json(text: str) -> Any:
         raise
 
 
-def parse_points(text: str, sections: Sequence[dict[str, Any]], total: int) -> list[dict[str, Any]]:
-    """模型回复 → 节（带知识点）。节以自动认出来的为准，模型给的陌生节号丢掉；同一节里同名的知识点合并。
-    JSON 本身坏了抛 ValueError。"""
+def parse_points(
+    text: str,
+    sections: Sequence[dict[str, Any]],
+    total: int,
+    *,
+    allow_model_sections: bool = False,
+) -> list[dict[str, Any]]:
+    """模型回复 → 节（带知识点）。
+
+    - 有显式节号时（`allow_model_sections=False`）：节以自动认出来的为准，模型给的陌生节号丢掉；
+    - 课件无显式节号退化成单节「本章」时（`allow_model_sections=True`）：采纳模型按讲义脉络划出的 2~6 个逻辑主题节，
+      避免整章几十页全部堆进同一个同名节里。
+    JSON 本身坏了抛 ValueError。
+    """
     data = _extract_json(text)
     if isinstance(data, dict):
         data = data.get("sections")
     if not isinstance(data, list):
         raise ValueError("没有 sections 数组")
+
+    if allow_model_sections:
+        model_sections: list[dict[str, Any]] = []
+        seen_global: set[str] = set()
+        by_norm_title: dict[str, dict[str, Any]] = {}
+        for item in data[:MAX_SECTIONS]:
+            if not isinstance(item, dict):
+                continue
+            raw_sec = str(item.get("title") or item.get("section") or item.get("number") or "").strip()
+            sec_title = _clean_title(_strip_point_prefix(raw_sec)) or _clean_title(raw_sec) or WHOLE_CHAPTER
+            pts: list[dict[str, Any]] = []
+            for raw in (item.get("points") or [])[:MAX_POINTS]:
+                point = _clean_point(raw, total)
+                if not point or not point["title"]:
+                    continue
+                key = _SQUEEZE.sub("", point["title"])
+                if key in seen_global:
+                    continue
+                seen_global.add(key)
+                point["number"] = ""
+                pts.append(point)
+            if not pts:
+                continue
+            sec_key = _SQUEEZE.sub("", sec_title)
+            existing = by_norm_title.get(sec_key)
+            if existing is not None:
+                existing["points"].extend(pts)
+                existing["pages"] = sorted(set(existing["pages"]) | {pg for p in pts for pg in p["pages"]})
+            else:
+                sec_pages = sorted({pg for p in pts for pg in p["pages"]})
+                entry = {"number": "", "title": sec_title, "pages": sec_pages, "points": pts}
+                by_norm_title[sec_key] = entry
+                model_sections.append(entry)
+        if model_sections:
+            return model_sections
+
     by_key: dict[str, dict[str, Any]] = {}
     for s in sections:
         by_key[_section_key(s)] = s
@@ -764,7 +811,17 @@ def generate(client: LLMClient, model: str, directory: Path, note_pages: Sequenc
     ]
     used_notes = content_note_pages if len(content_note_pages) >= 2 else note_pages
 
-    user = prompts.PROMPT_KNOWLEDGE_USER.format(outline=build_outline(sections, loose), notes=build_notes(used_notes))
+    allow_model_sections = not found_outline and len(used_notes) >= 6
+    if allow_model_sections:
+        outline_text = (
+            f"- 本章共 {total} 页，课件未标注显式数字节号。\n"
+            "- 请先根据讲义内容的自然逻辑脉络，将本章划分为 2～6 个清晰具体的主题节（不要把全章所有知识点堆在同一个「本章」里）。\n"
+            "- 返回 JSON 中每项的 `section` 字段直接填写该节简洁具体的主题名（3～14 字，不带序号，不要直接照抄章名），再在该节的 `points` 中列出对应知识点。"
+        )
+    else:
+        outline_text = build_outline(sections, loose)
+
+    user = prompts.PROMPT_KNOWLEDGE_USER.format(outline=outline_text, notes=build_notes(used_notes))
     messages = [{"role": "system", "content": prompts.PROMPT_KNOWLEDGE_SYSTEM},
                 {"role": "user", "content": user}]
     result: list[dict[str, Any]] | None = None
@@ -773,7 +830,7 @@ def generate(client: LLMClient, model: str, directory: Path, note_pages: Sequenc
     for _ in range(2):
         try:
             reply = client.chat(model, messages, temperature=0.2, max_tokens=8000)
-            result = parse_points(reply, sections, total)
+            result = parse_points(reply, sections, total, allow_model_sections=allow_model_sections)
             break
         except BudgetExceeded:
             raise

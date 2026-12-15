@@ -150,6 +150,10 @@ class StageRunner:
         """阶段收尾：补一次落盘 + 打印统计。"""
         if self.cache is not None:
             self.cache.save()
+        if self.verbose and self._since_flush > 0:
+            progress = self.done + self.skipped
+            print(f"    进度 {progress}/{self.total}", file=sys.stderr)
+            self._since_flush = 0
         if self.verbose and self.skipped:
             print(f"    复用缓存 {self.skipped} 页")
 
@@ -877,6 +881,8 @@ def run_pipeline(
     调用方拿 `pacing.audit(slides, ...)` 再算一次即可（幂等、零成本）。
     """
     stage_seconds: dict[str, float] = {}
+    if cfg.out_dir is not None:
+        pacing.apply_page_kind_overrides(slides, cfg.out_dir)
 
     if verbose:
         print("\n[阶段①] 逐页生成讲义初稿 ...")

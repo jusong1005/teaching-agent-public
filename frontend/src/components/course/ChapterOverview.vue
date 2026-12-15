@@ -10,12 +10,11 @@ import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 
 import AppIcon from '@/components/AppIcon.vue'
-import ProgressRow from '@/components/ProgressRow.vue'
 import StatusDot from '@/components/StatusDot.vue'
 import VoiceCloneDialog from '@/components/VoiceCloneDialog.vue'
 import VoicePreviewButton from '@/components/VoicePreviewButton.vue'
 import { rememberPage } from '@/components/course/SlidesPane.vue'
-import { ApiError, api, type ClonedVoice, type JobKind, type SectionLevel } from '@/api/client'
+import { ApiError, api, fileUrl, type ClonedVoice, type JobKind, type SectionLevel, type SlidePageKind } from '@/api/client'
 import { formatCount, formatDuration, pageRanges, stripSectionPrefix } from '@/lib/format'
 import { knowledgeLabel, matchKnowledgeVideo } from '@/lib/knowledge'
 import { ensureRenderer } from '@/lib/renderer'
@@ -40,6 +39,70 @@ const kpVideosMb = computed(() => {
   const list = detail.value?.knowledgeVideos ?? []
   return list.length ? Number(list.reduce((sum, v) => sum + (v.sizeMb || 0), 0).toFixed(1)) : 0
 })
+
+/** 本章是否已生成视频（微课或整章视频）：未生成视频时界面隐藏时长相关展示 */
+const hasAnyVideo = computed(() => Boolean(course.value?.artifacts.video || kpVideosCount.value > 0))
+
+const PAGE_KIND_OPTIONS: { value: SlidePageKind; label: string }[] = [
+  { value: 'content', label: '正文页' },
+  { value: 'cover', label: '封面页' },
+  { value: 'toc', label: '目录/过渡页' },
+  { value: 'ending', label: '小结/致谢页' },
+]
+
+const savingKindPage = ref<number | null>(null)
+const previewPageIndex = ref<number | null>(null)
+const previewRows = computed(() => detail.value?.pageRows ?? [])
+const previewPos = computed(() =>
+  previewPageIndex.value == null ? -1 : previewRows.value.findIndex((r) => r.index === previewPageIndex.value),
+)
+const previewRow = computed(() => (previewPos.value >= 0 ? previewRows.value[previewPos.value] : null))
+const previewOpen = computed({
+  get: () => previewRow.value !== null,
+  set: (open: boolean) => {
+    if (!open) previewPageIndex.value = null
+  },
+})
+
+function openSlidePreview(pageIndex: number) {
+  previewPageIndex.value = pageIndex
+}
+
+function stepSlidePreview(delta: number) {
+  const rows = previewRows.value
+  const pos = previewPos.value
+  if (pos < 0 || !rows.length) return
+  const next = pos + delta
+  if (next >= 0 && next < rows.length) {
+    previewPageIndex.value = rows[next].index
+  }
+}
+
+function onPreviewKeydown(e: KeyboardEvent) {
+  if (!previewOpen.value) return
+  if (e.key === 'ArrowLeft') {
+    e.preventDefault()
+    stepSlidePreview(-1)
+  } else if (e.key === 'ArrowRight') {
+    e.preventDefault()
+    stepSlidePreview(1)
+  }
+}
+
+async function changePageKind(pageIndex: number, nextKind: SlidePageKind) {
+  const cid = course.value?.id
+  if (!cid) return
+  savingKindPage.value = pageIndex
+  try {
+    const res = await api.setPageKind(cid, pageIndex, nextKind)
+    await live.reloadDetail()
+    ElMessage.success(`第 ${pageIndex} 页已设为「${res.pageKindLabel}」`)
+  } catch (err) {
+    ElMessage.error(err instanceof ApiError ? err.message : '修改页面分类失败')
+  } finally {
+    savingKindPage.value = null
+  }
+}
 
 /** 产物清单 + 每一项的导出 / 下载入口（壳里落到「导出位置」，浏览器里按浏览器的下载设置） */
 const artifacts = computed(() => {
@@ -88,17 +151,6 @@ const artifacts = computed(() => {
     downloads?: { label: string; href: string; title?: string; primary?: boolean }[]
   }[]
 })
-
-/** 后端算的时长账（pacing.json），不是前端自己算的 */
-const sectionRows = computed(() =>
-  (detail.value?.sections ?? []).map((s) => ({
-    label: s.label || (s.section === '未编号' ? '封面与目录' : stripSectionPrefix(s.section)) || '目录/过渡页',
-    seconds: s.seconds,
-    target: s.target_minutes * 60,
-    text: `${s.time} / ${s.target_minutes.toFixed(1)} 分 · ${s.page_count} 页`
-      + (s.squeezed && s.budget_ratio ? ` · 时间偏紧（讲义的 ${Math.round(s.budget_ratio * 100)}%）` : ''),
-  })),
-)
 
 /** 按知识点汇总页码、时长与微课视频下载入口 */
 interface KnowledgeOverviewRow {
@@ -195,7 +247,7 @@ const knowledgeOverviewRows = computed<KnowledgeOverviewRow[]>(() => {
 async function jumpToSlide(pageNo: number) {
   if (!course.value || !pageNo) return
   rememberPage(course.value.id, pageNo)
-  await router.replace({ path: '/courses', query: { ...route.query, tab: 'slides' } })
+  await router.push({ path: '/courses', query: { ...route.query, tab: 'slides' } })
 }
 
 /**
@@ -240,59 +292,13 @@ function jobTokenText(job: { promptTokens?: number; completionTokens?: number })
   return `${formatCount(p)} 输入 · ${formatCount(c)} 输出`
 }
 
-/** 需关注的一页；待复核的带复核项 id，可以就地「标记已复核」 */
-interface IssueItem {
-  page: number
-  text: string
-  flagId?: string
-}
-
-/** 需要留意的页：真实复核项 + 真实超支，按「要怎么处理」分组。
- *  讲得比字数上限短不算问题：时长是上限，讲稿按内容写，不再凑字数 */
-const issueGroups = computed<{ id: string; label: string; tone: string; icon: string; action: string; items: IssueItem[] }[]>(() => {
+/** 顶部指标与提示用的需关注数量（复核项 + 失败页 + 超出 10% 以上页） */
+const issueTotal = computed(() => {
   const d = detail.value
-  if (!d) return []
+  if (!d) return 0
   const rows = d.pageRows ?? []
-  const review = (d.reviewFlags ?? []).map((f) => ({ page: f.page, text: `${f.kind}：${f.detail}`, flagId: f.id }))
-  const failed = rows.filter((p) => p.error).map((p) => ({ page: p.index, text: p.error }))
-  const severe = rows
-    .filter((p) => p.severe)
-    .map((p) => ({ page: p.index, text: `超出字数上限 10% 以上（${p.chars}/${p.budget} 字）` }))
-  return [
-    {
-      id: 'failed',
-      label: '待处理',
-      tone: 'danger',
-      icon: 'triangle-alert',
-      action: '处理第一页',
-      items: failed,
-    },
-    {
-      id: 'review',
-      label: '待复核',
-      tone: 'warn',
-      icon: 'circle-check',
-      action: '复核第一页',
-      items: review,
-    },
-    {
-      id: 'over',
-      label: '超出 10% 以上',
-      tone: 'warn',
-      icon: 'timer',
-      action: '查看第一页',
-      items: severe,
-    },
-  ].filter((g) => g.items.length > 0)
+  return (d.reviewFlags?.length ?? 0) + rows.filter((p) => p.error).length + rows.filter((p) => p.severe).length
 })
-
-const issueTotal = computed(() => issueGroups.value.reduce((sum, g) => sum + g.items.length, 0))
-const ISSUE_PREVIEW = 3
-const expandedGroup = ref('')
-
-async function markReview(id: string, resolved: boolean) {
-  if (!(await live.markReview(id, resolved))) ElMessage.error(`操作失败：${live.error || '未知错误'}`)
-}
 
 /* ------------------------------------------------------------ 生成任务 */
 
@@ -543,12 +549,14 @@ onMounted(() => {
   pollTimer = window.setInterval(() => {
     if (live.runningJobs.length) void live.loadJobs()
   }, 1500)
+  window.addEventListener('keydown', onPreviewKeydown)
   void focusGenerate()
 })
 
 onBeforeUnmount(() => {
   if (pollTimer) window.clearInterval(pollTimer)
   window.clearTimeout(saveSettingsTimer)
+  window.removeEventListener('keydown', onPreviewKeydown)
 })
 
 /** `?focus=generate`：滚到生成卡，然后把参数去掉（下次再点同一个入口才会再触发） */
@@ -578,6 +586,7 @@ watch(
 function jobStatusText(status: string) {
   return (
     {
+      queued: '排队中',
       running: '进行中',
       done: '已完成',
       failed: '失败',
@@ -590,7 +599,7 @@ function jobStatusText(status: string) {
 
 function jobChip(status: string) {
   if (status === 'done') return 'chip--ok'
-  if (status === 'running') return 'chip--accent'
+  if (status === 'running' || status === 'queued') return 'chip--accent'
   if (status === 'cost-capped' || status === 'stopped' || status === 'interrupted') return 'chip--warn'
   return 'chip--danger'
 }
@@ -725,7 +734,7 @@ async function retryFailedPages() {
 function watchJobDone(id: string) {
   const timer = window.setInterval(() => {
     const done = live.jobs.find((j) => j.id === id)
-    if (!done || done.status === 'running') return
+    if (!done || done.status === 'running' || done.status === 'queued') return
     window.clearInterval(timer)
     if (done.status === 'done') {
       if (done.note && done.note.includes('失败')) {
@@ -763,9 +772,9 @@ const outlineSections = computed(() => {
     { id: 'sec-generate', label: '生成与控制' },
     { id: 'sec-exports', label: '输出文件' },
   ]
-  if (knowledgeOverviewRows.value.length) list.push({ id: 'sec-micro', label: '知识点微课' })
-  list.push({ id: 'sec-pacing', label: '时长分配' })
-  if (issueGroups.value.length || course.value?.reviewResolved?.length) list.push({ id: 'sec-review', label: '需关注页面' })
+  if (knowledgeOverviewRows.value.length) {
+    list.push({ id: 'sec-micro', label: hasAnyVideo.value ? '知识点微课' : '知识点列表' })
+  }
   list.push({ id: 'sec-pages', label: '分页明细' })
   return list
 })
@@ -816,7 +825,7 @@ defineExpose({ scrollToGenerate })
             <span v-else class="eyebrow-muted">已生成讲稿</span>
             <template v-if="issueTotal">
               <span class="eyebrow-sep">·</span>
-              <button type="button" class="eyebrow-warn num" @click="scrollToSection('sec-review')">
+              <button type="button" class="eyebrow-warn num" @click="scrollToSection('sec-pages')">
                 {{ issueTotal }} 项需关注
               </button>
             </template>
@@ -838,15 +847,15 @@ defineExpose({ scrollToGenerate })
             源文件：{{ sourceIsZip ? `${sourceChapterPpt}（${sourceName}）` : sourceName }}
           </p>
 
-          <!-- 纯排版 4 列数据带（无卡片框，仅上下 1px 细线与轻竖线分隔） -->
-          <div class="stats">
+          <!-- 纯排版数据带（无视频时隐藏预计时长，3 列等宽） -->
+          <div class="stats" :class="{ 'stats--3': !hasAnyVideo }">
             <div class="metric">
               <span class="metric-label">页数</span>
               <span class="metric-val num">{{ course.pages }} 页</span>
               <span class="metric-sub num">{{ formatCount(course.chars) }} 字讲稿</span>
             </div>
-            <div class="metric">
-              <span class="metric-label">预计时长</span>
+            <div v-if="hasAnyVideo" class="metric">
+              <span class="metric-label">视频时长</span>
               <span class="metric-val num">{{ course.time }}</span>
               <span class="metric-sub" :class="hasPacing ? (course.chapterOver ? 'is-warn' : 'is-ok') : ''">
                 {{ timeDelta }}
@@ -1101,10 +1110,10 @@ defineExpose({ scrollToGenerate })
           </div>
         </section>
 
-        <!-- 4. 知识点时长与微课视频（开放式播客/教案行流） -->
+        <!-- 4. 知识点列表 / 微课视频（未生成视频时不展示时长与播放按钮） -->
         <section v-if="knowledgeOverviewRows.length" id="sec-micro" class="ed-sec">
           <div class="sec-head">
-            <h3>知识点时长与微课视频</h3>
+            <h3>{{ hasAnyVideo ? '知识点时长与微课视频' : '知识点列表' }}</h3>
             <span class="sec-hint num">
               {{ totalKnowledgePoints || knowledgeOverviewRows.length }} 个知识点{{ kpVideosCount ? ` · 已合成 ${kpVideosCount} 段微课${kpVideosMb ? `（${kpVideosMb} MB）` : ''}` : '' }}
             </span>
@@ -1112,13 +1121,13 @@ defineExpose({ scrollToGenerate })
 
           <div class="kp-list">
             <div v-for="kp in knowledgeOverviewRows" :key="kp.key" class="kp-item">
-              <div class="kp-main">
+              <div class="kp-main" :class="{ 'kp-main--clickable': kp.startPage > 0 }" @click="kp.startPage && jumpToSlide(kp.startPage)">
                 <button
-                  v-if="kp.startPage"
+                  v-if="kp.startPage && kp.videoUrl"
                   type="button"
                   class="kp-play-dot"
                   :title="`查看课件第 ${kp.startPage} 页`"
-                  @click="jumpToSlide(kp.startPage)"
+                  @click.stop="jumpToSlide(kp.startPage)"
                 >
                   <AppIcon name="play" :size="11" />
                 </button>
@@ -1129,15 +1138,17 @@ defineExpose({ scrollToGenerate })
                   </div>
                   <div class="kp-meta num">
                     <span>{{ kp.pages.length ? `第 ${pageRanges(kp.pages)} 页` : '—' }}</span>
-                    <span>·</span>
-                    <span>{{ kp.seconds ? formatDuration(kp.seconds) : '—' }}</span>
+                    <template v-if="hasAnyVideo || kp.videoUrl">
+                      <span>·</span>
+                      <span>{{ kp.seconds ? formatDuration(kp.seconds) : '—' }}</span>
+                    </template>
                     <template v-if="kp.videoUrl">
                       <span>·</span>
                       <span>{{ kp.sizeMb.toFixed(1) }} MB</span>
                     </template>
                   </div>
                 </div>
-                <div class="kp-ops">
+                <div class="kp-ops" @click.stop>
                   <a
                     v-if="kp.videoUrl"
                     class="ed-accent-link"
@@ -1151,7 +1162,7 @@ defineExpose({ scrollToGenerate })
               </div>
               <div v-if="kp.mergedPoints && kp.mergedPoints.length > 1" class="kp-merged">
                 <span class="kp-merged-lbl num">
-                  合并微课 · 共 {{ formatDuration(kp.videoSeconds || kp.seconds) }} · 含 {{ kp.mergedPoints.length }} 个知识点：
+                  合并微课<template v-if="hasAnyVideo || kp.videoUrl"> · 共 {{ formatDuration(kp.videoSeconds || kp.seconds) }}</template> · 含 {{ kp.mergedPoints.length }} 个知识点：
                 </span>
                 <span v-for="pt in kp.mergedPoints" :key="pt" class="chip chip--outline" :title="pt">
                   {{ pt }}
@@ -1161,110 +1172,22 @@ defineExpose({ scrollToGenerate })
           </div>
         </section>
 
-        <!-- 5. 时长分配（无框进度条） -->
-        <section id="sec-pacing" class="ed-sec" data-check="pacing">
-          <div class="sec-head">
-            <h3>时长分配</h3>
-            <span
-              v-if="hasPacing"
-              class="sec-hint num"
-              :title="
-                course.chapterLimited === false
-                  ? (course.minKpMinutes && course.minKpMinutes > 0
-                      ? `单知识点 ${course.minKpMinutes}~${course.sectionMinutes} 分钟`
-                      : `单知识点上限 ${course.sectionMinutes} 分钟`)
-                  : `整章上限 ${course.targetMinutes} 分钟`
-              "
-            >
-              <template v-if="course.chapterLimited === false">
-                {{
-                  course.minKpMinutes && course.minKpMinutes > 0
-                    ? `单知识点 ${course.minKpMinutes}~${course.sectionMinutes} 分钟`
-                    : `单知识点上限 ${course.sectionMinutes} 分钟`
-                }}
-              </template>
-              <template v-else>
-                整章上限 {{ course.targetMinutes }} 分钟{{ course.contentLimited && course.contentMinutes ? ` · 内容约够 ${Math.round(course.contentMinutes)} 分钟` : '' }} · {{ course.sectionLevel === 4 ? '单知识点上限' : '单节上限' }} {{ course.sectionMinutes }} 分钟 · 生效上限 {{ course.effectiveSectionMinutes }} 分钟{{ course.sectionLimitBinding ? ' · 受上限限制' : '' }}
-              </template>
-            </span>
-          </div>
-          <div v-if="sectionRows.length" class="pacing-rows">
-            <ProgressRow
-              v-for="row in sectionRows"
-              :key="row.label"
-              :label="row.label"
-              :value="row.seconds"
-              :target="row.target"
-              :value-text="row.text"
-            />
-          </div>
-          <p v-else class="tip">{{ detailLoading ? '加载中' : '暂无时长数据' }}</p>
-        </section>
-
-        <!-- 6. 需关注页面 & 已复核 -->
-        <section id="sec-review" class="ed-sec">
-          <div class="sec-head">
-            <h3>需关注页面</h3>
-            <span class="chip" :class="issueTotal ? 'chip--warn' : 'chip--ok'">{{ issueTotal }} 项</span>
-          </div>
-
-          <div v-if="issueGroups.length" class="issue-groups">
-            <div v-for="g in issueGroups" :key="g.id" class="issue-group">
-              <div class="ig-head">
-                <span class="chip" :class="`chip--${g.tone}`">
-                  <AppIcon :name="g.icon" :size="11" />{{ g.label }}
-                </span>
-                <span class="ig-count num">{{ g.items.length }} 页</span>
-                <el-button size="small" text type="primary" @click="openPage(g.items[0].page)">
-                  {{ g.action }} →
-                </el-button>
-              </div>
-              <div class="issues">
-                <div
-                  v-for="(it, i) in g.items.slice(0, expandedGroup === g.id ? g.items.length : ISSUE_PREVIEW)"
-                  :key="`${g.id}-${it.page}-${i}`"
-                  class="issue-row"
-                >
-                  <button class="issue" @click="openPage(it.page)">
-                    <span class="p num">第 {{ it.page }} 页</span>
-                    <span class="t" :title="it.text">{{ it.text }}</span>
-                    <AppIcon name="chevron-right" :size="14" />
-                  </button>
-                  <el-button v-if="it.flagId" size="small" text type="primary" @click="markReview(it.flagId, true)">
-                    标记已复核
-                  </el-button>
-                </div>
-                <button
-                  v-if="g.items.length > ISSUE_PREVIEW"
-                  class="issue more"
-                  @click="expandedGroup = expandedGroup === g.id ? '' : g.id"
-                >
-                  {{ expandedGroup === g.id ? '收起' : `展开其余 ${g.items.length - ISSUE_PREVIEW} 页` }}
-                </button>
-              </div>
-            </div>
-          </div>
-          <p v-else class="tip">{{ detailLoading ? '加载中' : '暂无需关注页面' }}</p>
-
-          <div v-if="course.reviewResolved?.length" class="resolved-block">
-            <div class="resolved-head">已复核（{{ course.reviewResolved.length }} 条）</div>
-            <div v-for="(f, i) in course.reviewResolved" :key="f.id ?? i" class="flag flag--done">
-              <button class="flag-main" @click="openPage(f.page)">
-                <span class="chip chip--ok">{{ f.kind }}</span>
-                <span class="p num">第 {{ f.page }} 页</span>
-                <span class="t" :title="f.detail">{{ f.detail }}</span>
-              </button>
-              <span class="num muted">{{ f.resolvedAt }}</span>
-              <el-button v-if="f.id" size="small" text @click="markReview(f.id, false)">撤销</el-button>
-            </div>
-          </div>
-        </section>
-
-        <!-- 7. 分页明细（无框通栏表格） -->
+        <!-- 5. 分页明细（无框通栏表格，含缩略图悬停预览与点击大图校对分类） -->
         <section id="sec-pages" class="ed-sec" data-check="pages">
           <div class="sec-head">
             <h3>分页明细</h3>
-            <span class="sec-hint num">共 {{ detail?.pageRows?.length ?? course.pages }} 页 · 点击任意行编辑讲稿</span>
+            <div class="sec-head-right">
+              <span class="sec-hint num">共 {{ detail?.pageRows?.length ?? course.pages }} 页 · 悬停缩略图看画面，点击行编辑讲稿</span>
+              <el-button
+                v-if="previewRows.some((r) => r.imageUrl)"
+                size="small"
+                text
+                type="primary"
+                @click="openSlidePreview(previewRows[0].index)"
+              >
+                <AppIcon name="eye" :size="13" /> 逐页预览校对
+              </el-button>
+            </div>
           </div>
           <el-table
             v-loading="detailLoading && !(detail?.pageRows?.length)"
@@ -1274,20 +1197,61 @@ defineExpose({ scrollToGenerate })
             style="width: 100%"
             @row-click="(row: { index: number }) => openPage(row.index)"
           >
-            <el-table-column prop="index" label="页" width="52" />
-            <el-table-column label="页面分类" width="112">
+            <el-table-column prop="index" label="页" width="46" />
+            <el-table-column label="画面" width="84">
               <template #default="{ row }">
-                <span
-                  class="chip"
-                  :class="row.pageKind && row.pageKind !== 'content' ? 'chip--accent' : 'chip--outline'"
-                >
-                  {{ row.pageKindLabel || '正文页' }}
-                </span>
+                <div class="thumb-cell" @click.stop>
+                  <el-popover
+                    v-if="row.imageUrl"
+                    trigger="hover"
+                    placement="right"
+                    :show-after="120"
+                    :hide-after="40"
+                    :width="368"
+                    popper-class="slide-thumb-popover"
+                  >
+                    <template #reference>
+                      <button
+                        type="button"
+                        class="pg-thumb-btn"
+                        :aria-label="`预览第 ${row.index} 页画面`"
+                        @click="openSlidePreview(row.index)"
+                      >
+                        <img :src="fileUrl(row.imageUrl)" :alt="`第 ${row.index} 页`" loading="lazy" />
+                      </button>
+                    </template>
+                    <div class="thumb-pop">
+                      <img :src="fileUrl(row.imageUrl)" :alt="`第 ${row.index} 页`" class="thumb-pop-img" />
+                      <div class="thumb-pop-meta">
+                        <span class="thumb-pop-pg num">第 {{ row.index }} 页</span>
+                        <span class="thumb-pop-topic">{{ row.topic || '点击缩略图进入大图校对分类' }}</span>
+                      </div>
+                    </div>
+                  </el-popover>
+                  <span v-else class="pg-thumb-empty">无图</span>
+                </div>
+              </template>
+            </el-table-column>
+            <el-table-column label="页面分类" width="132">
+              <template #default="{ row }">
+                <div class="kind-cell" @click.stop>
+                  <el-select
+                    :model-value="row.pageKind || 'content'"
+                    size="small"
+                    class="kind-select"
+                    :class="{ 'kind-select--accent': row.pageKind && row.pageKind !== 'content' }"
+                    :disabled="savingKindPage === row.index"
+                    aria-label="修改页面分类"
+                    @change="(val: SlidePageKind) => changePageKind(row.index, val)"
+                  >
+                    <el-option v-for="opt in PAGE_KIND_OPTIONS" :key="opt.value" :label="opt.label" :value="opt.value" />
+                  </el-select>
+                </div>
               </template>
             </el-table-column>
             <el-table-column prop="chars" label="字数" width="66" />
             <el-table-column prop="budget" label="字数上限" width="80" />
-            <el-table-column label="时长" width="68">
+            <el-table-column v-if="hasAnyVideo" label="时长" width="68">
               <template #default="{ row }">{{ formatDuration(row.seconds) }}</template>
             </el-table-column>
             <el-table-column label="状态" width="136">
@@ -1332,6 +1296,86 @@ defineExpose({ scrollToGenerate })
     </nav>
 
     <VoiceCloneDialog v-model="cloneOpen" @created="onVoiceCloned" />
+
+    <!-- PPT 大图预览与快捷分类校对弹窗 -->
+    <el-dialog
+      v-model="previewOpen"
+      width="min(800px, 92vw)"
+      append-to-body
+      class="slide-preview-dialog"
+      :show-close="true"
+    >
+      <template #header>
+        <div v-if="previewRow" class="sp-head">
+          <span class="sp-pg num">第 {{ previewRow.index }} / {{ previewRows.length }} 页</span>
+          <span class="sp-topic" :title="previewRow.topic">{{ previewRow.topic || '页面预览与分类校对' }}</span>
+          <el-button
+            size="small"
+            text
+            type="primary"
+            class="sp-edit-link"
+            @click="previewOpen = false; openPage(previewRow.index)"
+          >
+            编辑讲稿 →
+          </el-button>
+        </div>
+      </template>
+
+      <div v-if="previewRow" class="sp-body">
+        <div class="sp-stage">
+          <button
+            type="button"
+            class="sp-nav sp-nav--prev"
+            :disabled="previewPos <= 0"
+            aria-label="上一页"
+            @click="stepSlidePreview(-1)"
+          >
+            <AppIcon name="chevron-left" :size="18" />
+          </button>
+          <img
+            v-if="previewRow.imageUrl"
+            :src="fileUrl(previewRow.imageUrl)"
+            :alt="`第 ${previewRow.index} 页`"
+            class="sp-img"
+          />
+          <div v-else class="sp-empty">本页暂无渲染画面</div>
+          <button
+            type="button"
+            class="sp-nav sp-nav--next"
+            :disabled="previewPos < 0 || previewPos >= previewRows.length - 1"
+            aria-label="下一页"
+            @click="stepSlidePreview(1)"
+          >
+            <AppIcon name="chevron-right" :size="18" />
+          </button>
+        </div>
+
+        <div class="sp-bar">
+          <div class="sp-kind-group" role="radiogroup" aria-label="选择页面分类">
+            <span class="sp-kind-lbl">页面分类</span>
+            <button
+              v-for="opt in PAGE_KIND_OPTIONS"
+              :key="opt.value"
+              type="button"
+              role="radio"
+              class="sp-kind-pill"
+              :class="{ on: (previewRow.pageKind || 'content') === opt.value }"
+              :aria-checked="(previewRow.pageKind || 'content') === opt.value"
+              :disabled="savingKindPage === previewRow.index"
+              @click="changePageKind(previewRow.index, opt.value)"
+            >
+              {{ opt.label }}
+            </button>
+          </div>
+          <div class="sp-meta num">
+            <span>讲稿 {{ previewRow.chars }} / {{ previewRow.budget }} 字</span>
+            <span v-if="previewRow.severe" class="chip chip--warn">超出 10% 以上</span>
+            <span v-else-if="previewRow.over" class="chip chip--outline">略超</span>
+            <span v-else class="chip chip--ok">正常</span>
+          </div>
+        </div>
+      </div>
+    </el-dialog>
   </div>
 </template>
 
@@ -1449,7 +1493,7 @@ defineExpose({ scrollToGenerate })
   white-space: nowrap;
 }
 
-/* 4 列开放数据带（零卡片套框，仅上下 1px 建筑细线与内部轻竖线） */
+/* 4 列开放数据带（零卡片套框，仅上下 1px 建筑细线与内部轻竖线；无视频时自动 3 列） */
 .stats {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -1460,6 +1504,43 @@ defineExpose({ scrollToGenerate })
   border-bottom: 1px solid var(--border);
   background: transparent;
   align-items: start;
+}
+
+.stats--3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.kp-main--clickable {
+  cursor: pointer;
+}
+
+.kind-cell {
+  display: inline-flex;
+  align-items: center;
+}
+
+.kind-select {
+  width: 108px;
+}
+
+.kind-select :deep(.el-select__wrapper) {
+  min-height: 24px;
+  padding: 1px 8px;
+  border-radius: var(--r-pill);
+  font-size: 11px;
+  box-shadow: 0 0 0 1px var(--border) inset;
+  background: var(--bg-surface);
+}
+
+.kind-select--accent :deep(.el-select__wrapper) {
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 40%, transparent) inset;
+  background: var(--accent-weak);
+  color: var(--accent);
+}
+
+.kind-select--accent :deep(.el-select__selected-item) {
+  color: var(--accent);
+  font-weight: 500;
 }
 
 .metric {
@@ -2346,6 +2427,249 @@ defineExpose({ scrollToGenerate })
   flex-wrap: wrap;
   align-items: center;
   gap: 4px;
+}
+
+.sec-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.thumb-cell {
+  display: inline-flex;
+  align-items: center;
+}
+
+.pg-thumb-btn {
+  display: block;
+  width: 60px;
+  height: 36px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--bg-elevated);
+  overflow: hidden;
+  cursor: zoom-in;
+  transition: border-color var(--dur-fast), transform var(--dur-fast), box-shadow var(--dur-fast);
+}
+
+.pg-thumb-btn:hover {
+  border-color: var(--accent);
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--accent) 18%, transparent);
+  transform: scale(1.04);
+}
+
+.pg-thumb-btn img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.pg-thumb-empty {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 60px;
+  height: 36px;
+  border: 1px dashed var(--border);
+  border-radius: 5px;
+  font-size: 10px;
+  color: var(--text-3);
+}
+
+.thumb-pop {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.thumb-pop-img {
+  display: block;
+  width: 100%;
+  max-height: 240px;
+  object-fit: contain;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+}
+
+.thumb-pop-meta {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.thumb-pop-pg {
+  flex: 0 0 auto;
+  font-weight: 600;
+  color: var(--text-1);
+}
+
+.thumb-pop-topic {
+  flex: 1;
+  min-width: 0;
+  color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sp-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding-right: 24px;
+  min-width: 0;
+}
+
+.sp-pg {
+  flex: 0 0 auto;
+  font-weight: 700;
+  font-size: var(--fs-sm);
+  color: var(--text-1);
+}
+
+.sp-topic {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sp-edit-link {
+  flex: 0 0 auto;
+}
+
+.sp-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.sp-stage {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 320px;
+  padding: 12px 48px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-elevated);
+}
+
+.sp-img {
+  display: block;
+  max-width: 100%;
+  max-height: 56vh;
+  object-fit: contain;
+  border-radius: 6px;
+  box-shadow: var(--shadow-1);
+}
+
+.sp-empty {
+  color: var(--text-3);
+  font-size: var(--fs-sm);
+}
+
+.sp-nav {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border: 1px solid var(--border);
+  border-radius: 50%;
+  background: var(--bg-surface);
+  color: var(--text-1);
+  cursor: pointer;
+  transition: border-color var(--dur-fast), background-color var(--dur-fast), opacity var(--dur-fast);
+}
+
+.sp-nav--prev {
+  left: 10px;
+}
+
+.sp-nav--next {
+  right: 10px;
+}
+
+.sp-nav:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.sp-nav:disabled {
+  opacity: 0.32;
+  cursor: default;
+}
+
+.sp-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  padding-top: 2px;
+}
+
+.sp-kind-group {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.sp-kind-lbl {
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+  margin-right: 2px;
+}
+
+.sp-kind-pill {
+  padding: 5px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-pill);
+  background: var(--bg-surface);
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color var(--dur-fast), background-color var(--dur-fast), color var(--dur-fast);
+}
+
+.sp-kind-pill:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  color: var(--text-1);
+}
+
+.sp-kind-pill.on {
+  border-color: var(--accent);
+  background: var(--accent-weak);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.sp-kind-pill:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+
+.sp-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--fs-xs);
+  color: var(--text-2);
 }
 
 .tip {

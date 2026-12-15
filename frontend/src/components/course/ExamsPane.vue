@@ -1050,7 +1050,11 @@ async function saveMeta() {
             <p class="pq-stem">{{ q.question }} <span class="pq-inline-score num">（{{ q.score }} 分）</span></p>
 
             <!-- 选择/判断题选项 -->
-            <ul v-if="q.type === 'single' || q.type === 'multiple' || q.type === 'judge'" class="pq-opts">
+            <ul
+              v-if="q.type === 'single' || q.type === 'multiple' || q.type === 'judge'"
+              class="pq-opts"
+              :class="{ 'pq-opts--stack': Object.values(q.options ?? {}).some((v) => String(v ?? '').includes('\n') || String(v ?? '').length > 26) }"
+            >
               <li
                 v-for="(text, key) in q.options"
                 :key="key"
@@ -1860,17 +1864,30 @@ async function saveMeta() {
   gap: 6px 12px;
 }
 
+.pq-opts--stack {
+  grid-template-columns: minmax(0, 1fr);
+}
+
 .pq-opts li {
   display: flex;
   align-items: flex-start;
   gap: 6px;
+  min-width: 0;
   padding: 6px 10px;
   border: 1px solid var(--border);
   border-radius: var(--r-btn);
   background: var(--bg-surface);
   color: var(--text-2);
   font-size: var(--fs-sm);
-  line-height: 1.5;
+  line-height: 1.55;
+}
+
+.pq-opts li span {
+  flex: 1;
+  min-width: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: anywhere;
 }
 
 .pq-opts li.right {

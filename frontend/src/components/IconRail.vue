@@ -630,6 +630,19 @@ const running = computed(() => live.runningJobs.length)
         </div>
       </div>
 
+      <div class="drawer-action">
+        <button
+          type="button"
+          class="course-add-btn"
+          :class="{ 'drop-target': drag.active && drag.overNew }"
+          data-drop-new="1"
+          @click="newGroup"
+        >
+          <AppIcon name="folder-plus" :size="14" />
+          <span>{{ drag.active && drag.overNew ? '松开新建课程并移入' : '新建课程' }}</span>
+        </button>
+      </div>
+
       <div class="drawer-body">
         <div v-if="live.online && live.groups.length" class="courses" :class="{ 'is-dragging': drag.active }" role="list" aria-label="课程">
           <div
@@ -729,19 +742,6 @@ const running = computed(() => live.runningJobs.length)
             </button>
           </div>
         </div>
-      </div>
-
-      <div class="drawer-foot">
-        <button
-          type="button"
-          class="course-add-btn"
-          :class="{ 'drop-target': drag.active && drag.overNew }"
-          data-drop-new="1"
-          @click="newGroup"
-        >
-          <AppIcon name="folder-plus" :size="14" />
-          <span>{{ drag.active && drag.overNew ? '松开新建课程并移入' : '新建课程' }}</span>
-        </button>
       </div>
     </aside>
 
@@ -1324,10 +1324,10 @@ const running = computed(() => live.runningJobs.length)
   cursor: not-allowed;
 }
 
-.drawer-foot {
+.drawer-action {
   flex: 0 0 auto;
-  padding: 10px 12px 12px;
-  border-top: 1px solid var(--border);
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border);
 }
 
 .course-add-btn {

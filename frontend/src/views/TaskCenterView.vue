@@ -51,7 +51,7 @@ const existingCourses = computed(() => new Set(live.courses.map((c) => c.id)))
 
 const filteredJobs = computed(() =>
   jobs.value.filter((j) => {
-    if (statusFilter.value === 'running' && j.status !== 'running') return false
+    if (statusFilter.value === 'running' && j.status !== 'running' && j.status !== 'queued') return false
     if (statusFilter.value === 'done' && j.status !== 'done') return false
     if (statusFilter.value === 'failed' && j.status !== 'failed') return false
     if (statusFilter.value === 'stopped' && !['stopped', 'cost-capped', 'interrupted'].includes(j.status)) return false
@@ -107,7 +107,7 @@ async function diagnoseFailed() {
 }
 
 const counts = computed(() => ({
-  running: jobs.value.filter((j) => j.status === 'running').length,
+  running: jobs.value.filter((j) => j.status === 'running' || j.status === 'queued').length,
   done: jobs.value.filter((j) => j.status === 'done').length,
   stopped: jobs.value.filter((j) => ['stopped', 'cost-capped', 'interrupted'].includes(j.status)).length,
   interrupted: jobs.value.filter((j) => j.status === 'interrupted').length,
@@ -147,6 +147,7 @@ const queueHint = computed(() => {
 function statusText(status: JobInfo['status']) {
   return (
     {
+      queued: '排队中',
       running: '进行中',
       done: '已完成',
       failed: '失败',
@@ -159,13 +160,13 @@ function statusText(status: JobInfo['status']) {
 
 function chipOf(status: JobInfo['status']) {
   if (status === 'done') return 'chip--ok'
-  if (status === 'running') return 'chip--accent'
+  if (status === 'running' || status === 'queued') return 'chip--accent'
   if (status === 'failed') return 'chip--danger'
   return 'chip--warn'
 }
 
 function jobCardClass(status: JobInfo['status']) {
-  if (status === 'running') return 'live'
+  if (status === 'running' || status === 'queued') return 'live'
   if (status === 'done') return 'done'
   if (status === 'failed') return 'failed'
   return 'stopped'
@@ -204,7 +205,7 @@ onMounted(() => {
   void live.loadJobs().then(() => diagnoseFailed())
   // 有任务在跑就每 1.5 秒刷一次（进度来自进程日志，只能轮询）
   timer = window.setInterval(() => {
-    if (live.jobs.some((j) => j.status === 'running')) void live.loadJobs()
+    if (live.jobs.some((j) => j.status === 'running' || j.status === 'queued')) void live.loadJobs()
   }, 1500)
 })
 
@@ -297,7 +298,7 @@ onBeforeUnmount(() => {
             <MetaLine
               :parts="[
                 job.courseId || '未关联课程',
-                `${job.elapsedSeconds}s`,
+                job.status === 'queued' ? '等待前序任务' : `${job.elapsedSeconds}s`,
                 job.progress.total ? `${job.progress.done}/${job.progress.total}` : '',
                 job.progress.stage ?? '',
               ]"
@@ -321,8 +322,8 @@ onBeforeUnmount(() => {
             <p v-else-if="job.note && job.note !== statusText(job.status)" class="jnote">{{ job.note }}</p>
 
             <div class="jops">
-              <el-button v-if="job.status === 'running'" size="small" @click="stop(job)">
-                <AppIcon name="pause" :size="12" /> 停止
+              <el-button v-if="job.status === 'running' || job.status === 'queued'" size="small" @click="stop(job)">
+                <AppIcon name="pause" :size="12" /> {{ job.status === 'queued' ? '取消排队' : '停止' }}
               </el-button>
               <el-button
                 v-if="job.courseId && existingCourses.has(job.courseId)"

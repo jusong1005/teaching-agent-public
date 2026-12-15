@@ -81,7 +81,7 @@ from jobs import _load_sources as _job_sources  # noqa: E402
 # ---------------------------------------------------------------- 常量
 
 #: 与 pyproject.toml 的 version 保持一致（桌面壳用它判断要不要提示"后端要重启"）
-__version__ = "0.3.12"
+__version__ = "0.3.16"
 SERVICE = "lectio"
 DEFAULT_PORT = 8765
 STARTED_AT = time.time()
@@ -156,6 +156,7 @@ def _zip_chapters(zip_path: Path) -> list[dict[str, Any]]:
                 )
     except (zipfile.BadZipFile, OSError):
         return []
+    out.sort(key=lambda item: _chapter_sort_key(item["name"]))
     return out
 
 
@@ -185,9 +186,25 @@ def _is_image_name(path: str) -> bool:
             and "__MACOSX/" not in f"{raw}/")
 
 
+_CN_CHAPTER_ORDER_RE = re.compile(r"第\s*([一二三四五六七八九十百\d]+)\s*[章讲课节单元篇部分]")
+
+
 def _natural_key(name: str) -> list[tuple[int, Any]]:
     """自然排序键：让 `Slide2.png` 排在 `Slide10.png` 前面。"""
     return [(0, int(tok)) if tok.isdigit() else (1, tok.lower()) for tok in re.split(r"(\d+)", name)]
+
+
+def _chapter_sort_key(name: str) -> tuple[int, int, list[tuple[int, Any]]]:
+    """章节自然排序键：支持 `第1讲..第10讲`、`第一章..第十章` 以及普通数字前缀。"""
+    from lectio.pacing import parse_cn_ordinal
+
+    m = _CN_CHAPTER_ORDER_RE.search(name or "")
+    if m:
+        tok = m.group(1)
+        num = int(tok) if tok.isdigit() else parse_cn_ordinal(tok)
+        if num is not None:
+            return (0, num, _natural_key(name))
+    return (1, 0, _natural_key(name))
 
 
 def _sanitize_chapter_name(raw: str, fallback: str = "图片课件") -> str:
@@ -327,7 +344,7 @@ def _slides_from_zip(archive: Path) -> list[Path]:
             return write
 
         return [_place_slide(name, info.file_size, writer(info))
-                for name, info in sorted(members, key=lambda m: m[0])]
+                for name, info in sorted(members, key=lambda m: _chapter_sort_key(m[0]))]
 
 
 def _tar_exe() -> str | None:
@@ -363,7 +380,7 @@ def _slides_with_tar(archive: Path) -> list[Path]:
                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         staging_resolved = staging.resolve()
         found = []
-        for p in sorted(staging.rglob("*"), key=lambda x: x.name):
+        for p in sorted(staging.rglob("*"), key=lambda x: _chapter_sort_key(x.name)):
             if p.is_symlink() or not p.is_file():
                 continue
             try:
@@ -919,6 +936,7 @@ def _course_detail(directory: Path) -> dict[str, Any]:
     raw_layer = dict(knowledge.page_texts(directory)) if not slides else {}
     all_indices = sorted(set(slides) | set(pacing_pages) | set(preflight))
     total_pages = max(all_indices) if all_indices else 0
+    kind_overrides = pacing_mod.load_page_kind_overrides(directory)
     page_kinds: dict[int, str] = {}
     pages: list[dict[str, Any]] = []
     # 预检过的产物：只有渲染图与文字层（report.json / pacing.json 都没有），
@@ -928,7 +946,7 @@ def _course_detail(directory: Path) -> dict[str, Any]:
         pace = pacing_pages.get(index, {})
         pre = preflight.get(index, {})
         raw_txt = str(slide.get("raw_text") or pre.get("rawText") or raw_layer.get(index) or "")
-        pkind = pacing_mod.classify_slide(index, total_pages, raw_txt)
+        pkind = kind_overrides.get(index) or pacing_mod.classify_slide(index, total_pages, raw_txt)
         page_kinds[index] = pkind
         pages.append(
             {
@@ -936,6 +954,7 @@ def _course_detail(directory: Path) -> dict[str, Any]:
                 "section": pace.get("section") or slide.get("section") or pre.get("section") or "",
                 "pageKind": pkind,
                 "pageKindLabel": pacing_mod.PAGE_KIND_LABELS.get(pkind, "正文页"),
+                "pageKindEdited": index in kind_overrides,
                 "topic": _short(slide.get("topic") or pre.get("topic") or "", 80),
                 "chars": int(pace.get("chars") or slide.get("text_len") or 0),
                 # 注意字段名不同：report.pages 用 char_budget，pacing.pages 用 budget
@@ -1317,11 +1336,21 @@ def _page_detail(directory: Path, index: int) -> dict[str, Any]:
         for f in _open_flags(directory)
         if int(f["page"]) == index
     ]
+    kind_overrides = pacing_mod.load_page_kind_overrides(directory)
+    total_pages = max(
+        [int(s.get("index") or 0) for s in _pages_of(report)]
+        + [int(p.get("index") or 0) for p in _preflight_pages(directory)]
+        + [index]
+    )
+    pkind = kind_overrides.get(index) or pacing_mod.classify_slide(index, total_pages, layer_text)
 
     return {
         "index": index,
         "courseId": directory.name,
         "section": pace.get("section") or slide.get("section") or pre.get("section") or "",
+        "pageKind": pkind,
+        "pageKindLabel": pacing_mod.PAGE_KIND_LABELS.get(pkind, "正文页"),
+        "pageKindEdited": index in kind_overrides,
         "topic": slide.get("topic") or pre.get("topic") or "",
         "rawText": recognized or layer_text,
         # 原文从哪来：vision = 读图模型识别的，layer = 程序从课件文字层抽的
@@ -1753,7 +1782,7 @@ def _running_jobs(course_id: str) -> list[dict[str, Any]]:
         items = runner.list(limit=None)
     except TypeError:
         items = runner.list(limit=50)
-    return [j for j in items if j.get("status") == "running" and j.get("courseId") == course_id]
+    return [j for j in items if j.get("status") in ("running", "queued") and j.get("courseId") == course_id]
 
 
 def _preempt_render_job(course_id: str) -> bool:
@@ -1957,8 +1986,101 @@ def page_detail(course_id: str, index: int):
     return jsonify(_page_detail(directory, index))
 
 
-#: 读图识别一页原文最多花多少（元）。正常一页一两分钱，上限只为兜住异常
-RECOGNIZE_BUDGET_CNY = 0.2
+@app.post("/api/courses/<path:course_id>/pages/<int:index>/kind")
+def page_set_kind(course_id: str, index: int):
+    """人工修改单页页面分类（封面页 / 目录/过渡页 / 正文页 / 小结/致谢页），持久化并即时重算字数上限。"""
+    from lectio.models import Slide
+    from lectio.pipeline import audit_pacing
+
+    directory = _course_dir_or_404(course_id)
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body, dict):
+        abort(400, description="参数格式不对")
+    kind = str(body.get("pageKind") or "").strip()
+    if kind and kind not in pacing_mod.PAGE_KIND_LABELS:
+        abort(400, description="pageKind 只能是 cover / toc / content / ending 或空串")
+
+    # 确认该页存在
+    report = _read_json(directory / "report.json") or {}
+    report_pages = _pages_of(report)
+    pre_pages = _preflight_pages(directory)
+    if not any(int(p.get("index") or 0) == index for p in report_pages) and not any(
+        int(p.get("index") or 0) == index for p in pre_pages
+    ):
+        abort(404, description=f"没有第 {index} 页")
+
+    overrides = pacing_mod.save_page_kind_override(directory, index, kind)
+
+    # 同步更新预检 pages.json 的 pageType / pageTypeLabel
+    pre_item = next((p for p in pre_pages if int(p.get("index") or 0) == index), None)
+    if pre_item is not None:
+        raw_t = str(pre_item.get("rawText") or "")
+        new_cat = (
+            pacing_mod.coarse_kind_to_category(kind, raw_t, has_figure=bool(pre_item.get("hasFigure")))
+            if kind
+            else pacing_mod.classify_page_category(index, len(pre_pages), raw_t, has_figure=bool(pre_item.get("hasFigure")))
+        )
+        _rewrite_page(
+            directory / "pages.json",
+            index,
+            lambda row: row.update(
+                pageType=new_cat,
+                pageTypeLabel=pacing_mod.PAGE_CATEGORY_LABELS.get(new_cat, "正文纯文字页"),
+            ),
+        )
+
+    # 若已有 report.json，则即时按新页面分类重算字数预算与超预算标记
+    updated_pace: dict[str, Any] = {}
+    if report_pages:
+        fields = set(Slide.__dataclass_fields__)
+        slides = []
+        for raw in report_pages:
+            s = Slide(**{k: v for k, v in raw.items() if k in fields})
+            if s.index == index and not kind:
+                s.page_type = ""
+            slides.append(s)
+        pacing_mod.apply_page_kind_overrides(slides, directory)
+        old = report.get("pacing") or _read_json(directory / "pacing.json") or {}
+        sec_level = int(old.get("section_level") or pacing_mod.LEGACY_SECTION_LEVEL)
+        audit = audit_pacing(
+            slides,
+            section_minutes=float(old.get("target_minutes_per_section") or pacing_mod.SECTION_TARGET_MINUTES),
+            chars_per_min=float(old.get("chars_per_min") or pacing_mod.CHARS_PER_MIN),
+            level=sec_level,
+            chapter_minutes=float(old.get("chapter_minutes") or pacing_mod.CHAPTER_TARGET_MINUTES),
+            knowledge_points=knowledge.load(directory) if sec_level == 4 else None,
+        )
+        title = str(report.get("title") or directory.name)
+        audit_dict = audit.to_dict()
+        _atomic_write(directory / "pacing.json", json.dumps(audit_dict, ensure_ascii=False, indent=2))
+        if (directory / "时长表.md").exists():
+            _atomic_write(directory / "时长表.md", pacing_mod.format_table(audit, title))
+        report["pages"] = [s.to_dict() for s in slides]
+        report["pacing"] = audit_dict
+        _atomic_write(directory / "report.json", json.dumps(report, ensure_ascii=False, indent=2))
+        updated_pace = next(
+            (p for p in audit_dict.get("pages") or [] if int(p.get("page") or 0) == index),
+            {},
+        )
+
+    detail = _page_detail(directory, index)
+    return jsonify(
+        {
+            "ok": True,
+            "index": index,
+            "pageKind": detail["pageKind"],
+            "pageKindLabel": detail["pageKindLabel"],
+            "pageKindEdited": index in overrides,
+            "budget": int(updated_pace.get("budget") or detail.get("budget") or 0),
+            "over": bool(updated_pace.get("over") if updated_pace else detail.get("over")),
+            "severe": bool(updated_pace.get("severe") if updated_pace else detail.get("severe")),
+            "under": bool(updated_pace.get("under") if updated_pace else detail.get("under")),
+        }
+    )
+
+
+#: 已取消服务端 API 预算硬上限（None = 不限制），保留常量名兼容旧引用
+RECOGNIZE_BUDGET_CNY: float | None = None
 
 
 def _vision_client(course: str):
@@ -1972,7 +2094,7 @@ def _vision_client(course: str):
     client = LLMClient(resolved.api_key, resolved.base_url, thinking=resolved.thinking,
                        vision_api_key=resolved.vision_api_key,
                        vision_base_url=resolved.vision_base_url,
-                       budget_cny=RECOGNIZE_BUDGET_CNY,
+                       budget_cny=None,
                        recorder=lambda call: store.record_call(call, run_id=run_id, course=course))
     client.stage = "source_recognize"
     return client, resolved
@@ -2169,8 +2291,8 @@ def course_knowledge(course_id: str):
     return jsonify(knowledge.load(_course_dir_or_404(course_id)))
 
 
-#: 抽一次知识点最多花多少（元）。一章讲义三万字左右，正常几分钱
-KNOWLEDGE_BUDGET_CNY = 0.5
+#: 已取消知识点抽取 API 预算限制
+KNOWLEDGE_BUDGET_CNY: float | None = None
 
 
 @app.post("/api/courses/<path:course_id>/knowledge/generate")
@@ -2246,7 +2368,7 @@ def save_knowledge(course_id: str):
 
 # ---------------------------------------------------------------- 教学配套（讨论话题 + 章节导学）
 
-COMPANION_BUDGET_CNY = 0.5
+COMPANION_BUDGET_CNY: float | None = None
 
 
 @app.get("/api/courses/<path:course_id>/companion")
@@ -2542,7 +2664,8 @@ def jobs_start():
             _backup_before_regen(course_id, str(body.get("regenPages")))
 
         try:
-            job = runner.start(kind, body, budget_cny=budget)
+            # 服务端已取消 API 预算硬限制（保留上方参数校验以兼容历史调用方）
+            job = runner.start(kind, body, budget_cny=None)
         except ValueError as exc:
             abort(400, description=str(exc))
     return jsonify(job.as_dict()), 201
@@ -3483,7 +3606,10 @@ def _course_busy(course_id: str) -> bool:
 def _busy_reason(course_id: str) -> str:
     """「这门课正在运行『合成音频』」——说清是哪个任务，老师才知道该等什么。只管这门课自己的任务。"""
     running = _running_jobs(course_id)
-    title = (running[0] if running else {}).get("title") or "任务"
+    first = running[0] if running else {}
+    title = first.get("title") or "任务"
+    if first.get("status") == "queued":
+        return f"这门课的「{title}」正在排队中，请等待完成或先取消排队"
     return f"这门课正在运行「{title}」，结束后再试"
 
 
@@ -3700,6 +3826,7 @@ def _apply_script_edit(directory: Path, index: int, text: str) -> dict[str, Any]
 
     from lectio.pipeline import audit_pacing
 
+    pacing_mod.apply_page_kind_overrides(slides, directory)
     old = report.get("pacing") or _read_json(directory / "pacing.json") or {}
     sec_level = int(old.get("section_level") or pacing_mod.LEGACY_SECTION_LEVEL)
     audit = audit_pacing(
@@ -3776,8 +3903,8 @@ def _apply_note_edit(directory: Path, index: int, text: str) -> None:
             _atomic_write(cache_path, json.dumps(state, ensure_ascii=False, indent=2))
 
 
-#: 同步讲稿这一次调用最多花多少（元）。正常一页不到一分钱，上限只为兜住异常
-SYNC_BUDGET_CNY = 0.2
+#: 已取消单页同步讲稿 API 预算限制
+SYNC_BUDGET_CNY: float | None = None
 
 
 def _sync_client(course: str):
@@ -3789,7 +3916,7 @@ def _sync_client(course: str):
         return None, None
     run_id = "edit-" + time.strftime("%Y%m%d-%H%M%S")
     client = LLMClient(resolved.api_key, resolved.base_url, thinking=resolved.thinking,
-                       budget_cny=SYNC_BUDGET_CNY,
+                       budget_cny=None,
                        recorder=lambda call: store.record_call(call, run_id=run_id, course=course))
     return client, resolved
 
@@ -3823,6 +3950,7 @@ def _sync_script_from_notes(directory: Path, index: int) -> dict[str, Any]:
     fields = set(Slide.__dataclass_fields__)
     slides = [Slide(**{k: v for k, v in raw.items() if k in fields}) for raw in pages]
     source_text_mod.apply(slides, directory)
+    pacing_mod.apply_page_kind_overrides(slides, directory)
     target = next(s for s in slides if s.index == index)
     old_script = target.script
     target.script, target.script_clean, target.error = "", "", ""
@@ -3907,10 +4035,9 @@ def write_script(course_id: str, index: int):
 
 # ---------------------------------------------------------------- 习题
 
-#: 出一次题最多花多少（元）。正常都在几分钱以内
-EXERCISE_BUDGET_CNY = 1.0
-#: 给已有习题补一次知识点关联最多花多少（元）。只交题干和知识点清单，正常一两分钱
-EXERCISE_LINK_BUDGET_CNY = 0.3
+#: 已取消习题生成与关联 API 预算限制
+EXERCISE_BUDGET_CNY: float | None = None
+EXERCISE_LINK_BUDGET_CNY: float | None = None
 
 
 def _note_pages(directory: Path):
@@ -3995,7 +4122,7 @@ def settings_setup_done():
     return jsonify(providers_mod.set_setup_done(done))
 
 
-def _task_client(course: str, budget: float, prefix: str, provider_id: str = "", model: str = ""):
+def _task_client(course: str, budget: float | None, prefix: str, provider_id: str = "", model: str = ""):
     """出题（prefix=exercise）或 AI 助手用的客户端，支持临时切换服务商/模型。"""
     from lectio.llm import LLMClient
 
@@ -4007,12 +4134,13 @@ def _task_client(course: str, budget: float, prefix: str, provider_id: str = "",
         return None, None
     run_id = f"{prefix}-" + time.strftime("%Y%m%d-%H%M%S")
     thinking = providers_mod.task_thinking(prefix, resolved.thinking)
-    client = LLMClient(resolved.api_key, resolved.base_url, thinking=thinking, budget_cny=budget,
+    # 取消服务端 API 预算硬拦截（budget 参数仅保留签名字面兼容）
+    client = LLMClient(resolved.api_key, resolved.base_url, thinking=thinking, budget_cny=None,
                        recorder=lambda call: store.record_call(call, run_id=run_id, course=course))
     return client, resolved
 
 
-def _resolve_assistant_client(course: str, budget: float, prefix: str, body: dict[str, Any]):
+def _resolve_assistant_client(course: str, budget: float | None, prefix: str, body: dict[str, Any]):
     """从请求体解析可选的 `providerId` / `model` / `thinking`，返回 `(client, resolved)`，异常时统一转 HTTP 400/409。"""
     pid = str(body.get("providerId") or "").strip() if isinstance(body, dict) else ""
     mdl = str(body.get("model") or "").strip() if isinstance(body, dict) else ""
@@ -4255,8 +4383,7 @@ def exercises_generate(course_id: str):
         if not has_valid_kp:
             abort(400, description="所选知识点未找到或尚未关联讲义页码")
 
-        budget = max(EXERCISE_BUDGET_CNY, round(0.5 + total_wanted * 0.04, 2))
-        client, resolved = _task_client(title, budget, "exercise")
+        client, resolved = _task_client(title, EXERCISE_BUDGET_CNY, "exercise")
         if client is None:
             abort(409, description="尚未配置模型服务商")
         data = ex.load(directory)
@@ -4600,49 +4727,31 @@ def exercises_update(course_id: str, qid: str):
     return jsonify(_exercise_payload(directory))
 
 
-@app.post("/api/courses/<path:course_id>/exercises/<qid>/ai-edit")
-def exercises_ai_edit(course_id: str, qid: str):
-    """按教师的自然语言要求用 AI 修改一道已有习题（仅返回改写结果，不直接落盘）。"""
-    from lectio import exercises as ex
-    from lectio.llm import ApiError as LLMApiError
-    from lectio.llm import BudgetExceeded
-
-    directory = _course_dir_or_404(course_id)
-    body = request.get_json(silent=True) or {}
-    if not isinstance(body, dict):
-        abort(400, description="参数格式不对")
-    instruction = str(body.get("instruction") or "").strip()
-    if not instruction:
-        abort(400, description="请输入修改要求")
-    if len(instruction) > 600:
-        abort(400, description="修改要求最多 600 字")
-
-    data = ex.load(directory)
-    stored = next((q for q in data["questions"] if q.get("id") == qid), None)
-    if stored is None:
-        abort(404, description="没有这道题")
-
+def _ai_edit_one_question(
+    client: Any,
+    model: str,
+    ex: Any,
+    stored: dict[str, Any],
+    instruction: str,
+    valid_pages: set[int],
+    page_text_map: dict[int, str],
+    fallback_page_text: str = "",
+    current: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any] | None, str]:
+    """调用大模型按教师要求改写单道习题，返回 `(normalized_question, error_reason)`。"""
     kind = str(stored.get("type") or "single")
-    current = body.get("current") if isinstance(body.get("current"), dict) else {}
+    cur = current if isinstance(current, dict) else {}
     cur_q = {
         "type": kind,
-        "question": str(current.get("question") or stored.get("question") or "").strip(),
-        "options": current.get("options") if isinstance(current.get("options"), dict) else (stored.get("options") or {}),
-        "answer": current.get("answer") if current.get("answer") not in (None, "") else stored.get("answer"),
-        "explanation": str(current.get("explanation") or stored.get("explanation") or "").strip(),
-        "difficulty": ex._xuexitong_difficulty(current.get("difficulty") or stored.get("difficulty")) or "中",
-        "page": int(current.get("page") or stored.get("page") or 0),
+        "question": str(cur.get("question") or stored.get("question") or "").strip(),
+        "options": cur.get("options") if isinstance(cur.get("options"), dict) else (stored.get("options") or {}),
+        "answer": cur.get("answer") if cur.get("answer") not in (None, "") else stored.get("answer"),
+        "explanation": str(cur.get("explanation") or stored.get("explanation") or "").strip(),
+        "difficulty": ex._xuexitong_difficulty(cur.get("difficulty") or stored.get("difficulty")) or "中",
+        "page": int(cur.get("page") or stored.get("page") or 0),
         "knowledge_points": stored.get("knowledge_points") or [],
     }
-
-    _, pages = _note_pages(directory)
-    valid_pages = {p.index for p in pages}
-    page_text = next((p.text for p in pages if p.index == cur_q["page"]), "")
-    if not page_text and pages:
-        page_text = pages[0].text
-
-    client, resolved = _resolve_assistant_client(course_id, 0.3, "exercise_edit", body)
-    client.stage = "exercise_ai_edit"
+    page_text = page_text_map.get(cur_q["page"], "") or fallback_page_text
 
     kind_label = ex.TYPE_LABELS.get(kind, kind)
     fmt_hint = {
@@ -4669,16 +4778,178 @@ def exercises_ai_edit(course_id: str, qid: str):
         {"role": "user", "content": "\n\n".join(user_parts)},
     ]
 
+    raw_reply = client.chat(model, messages, temperature=0.4, max_tokens=1600)
+    parsed = ex._extract_json(raw_reply)
+    if isinstance(parsed, dict) and "question" not in parsed and isinstance(parsed.get("questions"), list) and parsed["questions"]:
+        parsed = parsed["questions"][0]
+    if isinstance(parsed, dict):
+        parsed.setdefault("page", cur_q["page"] or (min(valid_pages) if valid_pages else 1))
+        parsed.setdefault("knowledge_points", cur_q["knowledge_points"])
+        parsed.setdefault("difficulty", cur_q["difficulty"] or "中")
+    return ex.normalize_question(parsed, kind, valid_pages, strict_explanation=False)
+
+
+@app.post("/api/exercises/batch-ai-edit")
+def exercises_batch_ai_edit():
+    """批量用 AI 修改多道已有习题（支持跨章节 `items: [{chapterId, id}]`），校验通过的直接落盘。"""
+    from concurrent import futures
+
+    from lectio import exercises as ex
+    from lectio.llm import ApiError as LLMApiError
+
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body, dict):
+        abort(400, description="参数格式不对")
+    items = body.get("items")
+    if not isinstance(items, list) or not items:
+        abort(400, description="请先选择要修改的习题")
+    if len(items) > 30:
+        abort(400, description="单次批量 AI 编辑最多支持 30 道题，请分批操作")
+    instruction = str(body.get("instruction") or "").strip()
+    if not instruction:
+        abort(400, description="请输入修改要求")
+    if len(instruction) > 600:
+        abort(400, description="修改要求最多 600 字")
+
+    by_chapter: dict[str, list[str]] = {}
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        cid = str(it.get("chapterId") or "").strip()
+        qid = str(it.get("id") or "").strip()
+        if cid and qid:
+            qlist = by_chapter.setdefault(cid, [])
+            if qid not in qlist:
+                qlist.append(qid)
+    if not by_chapter:
+        abort(400, description="缺少有效的习题标识")
+
+    first_cid = next(iter(by_chapter))
+    client, resolved = _resolve_assistant_client(first_cid, None, "exercise_edit", body)
+    client.stage = "exercise_batch_ai_edit"
+
+    chapter_ctx: dict[str, tuple[Path, dict[str, Any], set[int], dict[int, str], str]] = {}
+    tasks: list[tuple[str, str, dict[str, Any]]] = []
+    for cid, qids in by_chapter.items():
+        directory = _course_dir_or_404(cid)
+        data = ex.load(directory)
+        _, pages = _note_pages(directory)
+        valid_pages = {p.index for p in pages}
+        page_text_map = {p.index: p.text for p in pages}
+        fallback_text = pages[0].text if pages else ""
+        chapter_ctx[cid] = (directory, data, valid_pages, page_text_map, fallback_text)
+        by_id = {str(q.get("id") or ""): q for q in data["questions"]}
+        for qid in qids:
+            stored = by_id.get(qid)
+            if stored is not None:
+                tasks.append((cid, qid, stored))
+
+    if not tasks:
+        abort(404, description="未找到所选习题")
+
+    def work(item: tuple[str, str, dict[str, Any]]) -> tuple[str, str, dict[str, Any] | None, str]:
+        cid, qid, stored = item
+        _, _, valid_pages, page_text_map, fallback_text = chapter_ctx[cid]
+        try:
+            normalized, reason = _ai_edit_one_question(
+                client,
+                resolved.text_model,
+                ex,
+                stored,
+                instruction,
+                valid_pages,
+                page_text_map,
+                fallback_text,
+            )
+            return cid, qid, normalized, reason or ""
+        except (LLMApiError, ValueError, Exception) as exc:  # noqa: BLE001
+            return cid, qid, None, _short(str(exc), 120)
+
+    updated = 0
+    failed = 0
+    errors: list[str] = []
+    dirty_chapters: set[str] = set()
+
+    with futures.ThreadPoolExecutor(max_workers=min(4, len(tasks))) as pool:
+        for cid, qid, normalized, reason in pool.map(work, tasks):
+            if normalized is None:
+                failed += 1
+                if reason and len(errors) < 5:
+                    errors.append(reason)
+                continue
+            _, data, valid_pages, _, _ = chapter_ctx[cid]
+            target = next((q for q in data["questions"] if str(q.get("id") or "") == qid), None)
+            if target is None:
+                failed += 1
+                continue
+            patch_body = {
+                "question": normalized["question"],
+                "options": normalized.get("options") or {},
+                "answer": normalized["answer"],
+                "explanation": normalized.get("explanation") or "",
+                "difficulty": normalized.get("difficulty") or target.get("difficulty") or "中",
+            }
+            err = ex.apply_edit(target, patch_body, valid_pages)
+            if err:
+                failed += 1
+                if len(errors) < 5:
+                    errors.append(err)
+                continue
+            updated += 1
+            dirty_chapters.add(cid)
+
+    for cid in dirty_chapters:
+        directory, data, _, _, _ = chapter_ctx[cid]
+        ex.save(directory, data)
+
+    if updated == 0 and failed > 0:
+        abort(502, description=f"批量 AI 修改失败：{errors[0] if errors else '请重试'}")
+
+    return jsonify({"ok": True, "updated": updated, "failed": failed, "errors": errors})
+
+
+@app.post("/api/courses/<path:course_id>/exercises/<qid>/ai-edit")
+def exercises_ai_edit(course_id: str, qid: str):
+    """按教师的自然语言要求用 AI 修改一道已有习题（仅返回改写结果，不直接落盘）。"""
+    from lectio import exercises as ex
+    from lectio.llm import ApiError as LLMApiError
+    from lectio.llm import BudgetExceeded
+
+    directory = _course_dir_or_404(course_id)
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body, dict):
+        abort(400, description="参数格式不对")
+    instruction = str(body.get("instruction") or "").strip()
+    if not instruction:
+        abort(400, description="请输入修改要求")
+    if len(instruction) > 600:
+        abort(400, description="修改要求最多 600 字")
+
+    data = ex.load(directory)
+    stored = next((q for q in data["questions"] if q.get("id") == qid), None)
+    if stored is None:
+        abort(404, description="没有这道题")
+
+    _, pages = _note_pages(directory)
+    valid_pages = {p.index for p in pages}
+    page_text_map = {p.index: p.text for p in pages}
+    fallback_text = pages[0].text if pages else ""
+
+    client, resolved = _resolve_assistant_client(course_id, None, "exercise_edit", body)
+    client.stage = "exercise_ai_edit"
+
     try:
-        raw_reply = client.chat(resolved.text_model, messages, temperature=0.4, max_tokens=1600)
-        parsed = ex._extract_json(raw_reply)
-        if isinstance(parsed, dict) and "question" not in parsed and isinstance(parsed.get("questions"), list) and parsed["questions"]:
-            parsed = parsed["questions"][0]
-        if isinstance(parsed, dict):
-            parsed.setdefault("page", cur_q["page"] or (min(valid_pages) if valid_pages else 1))
-            parsed.setdefault("knowledge_points", cur_q["knowledge_points"])
-            parsed.setdefault("difficulty", cur_q["difficulty"] or "中")
-        normalized, reason = ex.normalize_question(parsed, kind, valid_pages, strict_explanation=False)
+        normalized, reason = _ai_edit_one_question(
+            client,
+            resolved.text_model,
+            ex,
+            stored,
+            instruction,
+            valid_pages,
+            page_text_map,
+            fallback_text,
+            current=body.get("current") if isinstance(body.get("current"), dict) else None,
+        )
     except BudgetExceeded:
         abort(429, description="本次改题触发安全预算上限")
     except LLMApiError as exc:
@@ -4845,8 +5116,7 @@ def course_exams_fill_gaps(group_id: str):
         })
 
     total_need = min(120, int(gaps["totalShortage"]))
-    budget = max(EXERCISE_BUDGET_CNY, round(0.6 + total_need * 0.05, 2))
-    client, resolved = _task_client(course_name, budget, "exercise")
+    client, resolved = _task_client(course_name, EXERCISE_BUDGET_CNY, "exercise")
     if client is None:
         abort(409, description="尚未配置模型服务商")
 
@@ -5006,11 +5276,11 @@ def course_exam_export(group_id: str, exam_id: str):
 # ---------------------------------------------------------------- AI 备课共创助手（@ 引用上下文）
 
 
-ASSISTANT_CHAT_BUDGET_CNY = 1.0
-ASSISTANT_EXERCISE_BUDGET_CNY = 1.8
-ASSISTANT_REWRITE_BUDGET_CNY = 1.5
-ASSISTANT_INLINE_BUDGET_CNY = 0.5
-ASSISTANT_GRAPH_BUDGET_CNY = 0.8
+ASSISTANT_CHAT_BUDGET_CNY: float | None = None
+ASSISTANT_EXERCISE_BUDGET_CNY: float | None = None
+ASSISTANT_REWRITE_BUDGET_CNY: float | None = None
+ASSISTANT_INLINE_BUDGET_CNY: float | None = None
+ASSISTANT_GRAPH_BUDGET_CNY: float | None = None
 
 
 def _assistant_chapter_dirs(group_id: str, chapter_id: str) -> tuple[str, list[tuple[str, Path]]]:

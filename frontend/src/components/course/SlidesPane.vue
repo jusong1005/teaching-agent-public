@@ -631,7 +631,9 @@ const autoTextPanel = ref(false)
 const ready = computed(() => (page.value?.index === index.value ? page.value : null))
 
 /** 这一章有任务在跑（同一章同时只能跑一个） */
-const chapterJob = computed(() => live.jobs.find((j) => j.status === 'running' && j.courseId === chapterId.value) ?? null)
+const chapterJob = computed(
+  () => live.jobs.find((j) => (j.status === 'running' || j.status === 'queued') && j.courseId === chapterId.value) ?? null,
+)
 const rendering = computed(() => chapterJob.value?.kind === 'render')
 /** 正在自动渲染或排队渲染画面中（导入完自动触发，无需手动点按钮） */
 const autoRendering = computed(() => rendering.value || live.isRenderPending(chapterId.value))

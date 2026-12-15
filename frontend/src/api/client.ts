@@ -444,6 +444,7 @@ export interface CoursePageRow {
   section: string
   pageKind?: SlidePageKind
   pageKindLabel?: string
+  pageKindEdited?: boolean
   topic: string
   chars: number
   budget: number
@@ -622,6 +623,9 @@ export interface PageDetail {
   index: number
   courseId: string
   section: string
+  pageKind?: SlidePageKind
+  pageKindLabel?: string
+  pageKindEdited?: boolean
   topic: string
   rawText: string
   /** 课件原文从哪来：vision = 读图模型识别的，layer = 程序从课件文字层抽的（老的后端没有这个字段） */
@@ -764,7 +768,7 @@ export interface JobInfo {
   title: string
   paid: boolean
   courseId: string
-  status: 'running' | 'done' | 'failed' | 'stopped' | 'cost-capped' | 'interrupted'
+  status: 'queued' | 'running' | 'done' | 'failed' | 'stopped' | 'cost-capped' | 'interrupted'
   returncode: number | null
   startedAt: string
   elapsedSeconds: number
@@ -1292,6 +1296,18 @@ export const api = {
     ),
   saveScript: (id: string, index: number, payload: { text?: string; restore?: string }) =>
     post<ScriptWriteResult>(`/api/courses/${encodeURIComponent(id)}/pages/${index}/script`, payload),
+  setPageKind: (id: string, index: number, pageKind: SlidePageKind | '') =>
+    post<{
+      ok: boolean
+      index: number
+      pageKind: SlidePageKind
+      pageKindLabel: string
+      pageKindEdited: boolean
+      budget: number
+      over: boolean
+      severe: boolean
+      under: boolean
+    }>(`/api/courses/${encodeURIComponent(id)}/pages/${index}/kind`, { pageKind }),
   scriptHistory: (id: string, index: number) =>
     get<NotesHistory>(`/api/courses/${encodeURIComponent(id)}/pages/${index}/script/history`),
   markReview: (id: string, flagId: string, resolved: boolean) =>
@@ -1601,6 +1617,11 @@ export const api = {
     post<{ ok: boolean; deleted: number }>('/api/assistant/messages/delete', { ids }),
   exercisesBatchDelete: (items: Array<{ chapterId: string; id: string }>) =>
     post<{ ok: boolean; deleted: number }>('/api/exercises/batch-delete', { items }),
+  exercisesBatchAiEdit: (items: Array<{ chapterId: string; id: string }>, instruction: string) =>
+    post<{ ok: boolean; updated: number; failed: number; errors: string[] }>('/api/exercises/batch-ai-edit', {
+      items,
+      instruction,
+    }),
   assistantHistory: (scope: string) =>
     get<{ scope: string; messages: AssistantMessage[] }>(`/api/assistant/history?scope=${encodeURIComponent(scope)}`),
   assistantClearHistory: (scope: string) =>

@@ -54,7 +54,19 @@ watch(
   },
 )
 
-watch(selectedChapterId, () => {
+watch(
+  () => live.currentId,
+  (cid) => {
+    if (cid && cid !== selectedChapterId.value && chapters.value.some((c) => c.id === cid)) {
+      selectedChapterId.value = cid
+    }
+  },
+)
+
+watch(selectedChapterId, (cid) => {
+  if (cid && cid !== live.currentId && chapters.value.some((c) => c.id === cid)) {
+    void live.selectCourse(cid)
+  }
   manageMode.value = false
   pickedScopes.value = []
   activeScope.value = ''

@@ -413,10 +413,10 @@ class TestPointQuotasApi(ServerTestCase):
                 {"title": "目录空概念", "section": "1.2", "single": 1, "multiple": 0, "judge": 0},
             ]
         }
-        # total_wanted = 3 + 3 + 1 = 7 -> budget = max(1.0, round(0.5 + 7*0.04, 2)) = 1.0
+        # 服务端已取消 API 预算硬限制，传入 _task_client 的 budget 应为 None
         resp, budgets = self.post_gen(fake, body)
         self.assertEqual(resp.status_code, 200, resp.data)
-        self.assertEqual(budgets, [1.0])
+        self.assertEqual(budgets, [None])
 
         data = resp.get_json()
         self.assertEqual(data["added"], 6)
@@ -429,7 +429,7 @@ class TestPointQuotasApi(ServerTestCase):
         saved = ex.load(self.course)
         self.assertEqual(len(saved["questions"]), 6)
 
-        # 测试大题量动态预算：total_wanted = 30 -> round(0.5 + 30 * 0.04, 2) = 1.7 > 1.0
+        # 大题量同样不受预算硬上限限制
         fake_large = QuotaAwareFakeClient(spent_cny=0.25)
         resp2, budgets2 = self.post_gen(
             fake_large,
@@ -441,7 +441,7 @@ class TestPointQuotasApi(ServerTestCase):
             },
         )
         self.assertEqual(resp2.status_code, 200, resp2.data)
-        self.assertEqual(budgets2, [1.7])
+        self.assertEqual(budgets2, [None])
         self.assertEqual(resp2.get_json()["added"], 30)
 
     def test_point_quotas_validation_errors_return_400(self):

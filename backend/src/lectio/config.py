@@ -49,7 +49,7 @@ def needs_vision(text_len: int, has_figure: bool = False) -> bool:
 
 # ---------------------------------------------------------------- 网络
 
-DEFAULT_TIMEOUT = 180
+DEFAULT_TIMEOUT = 90
 DEFAULT_MAX_RETRIES = 3
 DEFAULT_WORKERS = 4
 

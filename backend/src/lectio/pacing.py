@@ -162,6 +162,92 @@ PAGE_KIND_MAX_CHARS: dict[str, int] = {
     "ending": 65,
 }
 
+#: 教师人工编辑过的页面分类覆写文件（存放在章产物目录，形如 `{"16": "content"}`）
+PAGE_KINDS_FILE = "page-kinds.json"
+
+
+def load_page_kind_overrides(directory: Any) -> dict[int, str]:
+    """读取本章被教师手动修改过的页面分类映射 `{页码: 'cover'|'toc'|'content'|'ending'}`。"""
+    import json
+    from pathlib import Path
+
+    if not directory:
+        return {}
+    path = Path(directory) / PAGE_KINDS_FILE
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[int, str] = {}
+    for k, v in raw.items():
+        try:
+            pg = int(k)
+        except (TypeError, ValueError):
+            continue
+        kind = str(v or "").strip()
+        if pg > 0 and kind in PAGE_KIND_LABELS:
+            out[pg] = kind
+    return out
+
+
+def save_page_kind_override(directory: Any, page: int, kind: str) -> dict[int, str]:
+    """写入或清除某一页的人工页面分类；空串表示恢复自动识别。"""
+    import json
+    import os
+    from pathlib import Path
+
+    d = Path(directory)
+    d.mkdir(parents=True, exist_ok=True)
+    kind_clean = str(kind or "").strip()
+    if kind_clean and kind_clean not in PAGE_KIND_LABELS:
+        raise ValueError(f"不支持的页面分类：{kind_clean}")
+    overrides = load_page_kind_overrides(d)
+    if kind_clean:
+        overrides[int(page)] = kind_clean
+    else:
+        overrides.pop(int(page), None)
+    target = d / PAGE_KINDS_FILE
+    if not overrides:
+        target.unlink(missing_ok=True)
+        return {}
+    tmp = target.with_name(target.name + ".tmp")
+    payload = {str(k): v for k, v in sorted(overrides.items())}
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, target)
+    return overrides
+
+
+def coarse_kind_to_category(kind: str, raw_text: str = "", *, has_figure: bool = False) -> str:
+    """将 4 类粗粒度页面分类映射为 6 类细粒度 `page_type`（供提示词与控时使用）。"""
+    k = str(kind or "").strip()
+    if k in ("cover", "toc", "ending"):
+        return k
+    from .config import VISION_REQUIRED_CHARS
+
+    if len((raw_text or "").strip()) < VISION_REQUIRED_CHARS:
+        return "body_image"
+    return "body_mixed" if has_figure else "body_text"
+
+
+def apply_page_kind_overrides(slides: Sequence[Any], directory: Any) -> dict[int, str]:
+    """把目录中持久化的人工页面分类覆写应用到 Slide 列表的 `page_type` 上。"""
+    overrides = load_page_kind_overrides(directory)
+    if not overrides:
+        return {}
+    for s in slides:
+        idx = int(getattr(s, "index", 0) or 0)
+        kind = overrides.get(idx)
+        if not kind:
+            continue
+        raw_text = str(getattr(s, "raw_text", "") or "")
+        has_figure = bool(getattr(s, "has_figure", False))
+        s.page_type = coarse_kind_to_category(kind, raw_text, has_figure=has_figure)
+    return overrides
+
 #: 整份课件一个节号都认不出来时，按每 N 页一组兜底，保住「10 分钟一节」的约束。
 FALLBACK_BLOCK_PAGES = 10
 
@@ -550,6 +636,31 @@ _ENDING_THANKS_RE = re.compile(r"谢谢观看|感谢聆听|谢谢大家|感谢�
 _CHAPTER_ENUM_COUNT_RE = re.compile(r"第[一二三四五六七八九十百\d]+[章讲]")
 
 
+_MATH_EXPR_RE = re.compile(r"[=∑∏√∫≈≠≤≥±÷×^]|(?:\|\s*[a-zA-Z0-9])")
+_BARE_NUM_LINE_RE = re.compile(r"^[ \t]*[\(\[（【]?\s*-?\d+(?:\.\d+)?(?:\s*[,，;；\s]\s*-?\d+(?:\.\d+)?)*\s*[\)\]）】]?[ \t]*$")
+
+
+def _is_heading_like_sec_match(raw: str, match: re.Match[str]) -> bool:
+    """过滤掉数学坐标/表格里的裸小数（如独占一行的 `1.5`、`2.3`），仅保留真实节号标题。"""
+    line_end = raw.find("\n", match.end())
+    rest = (raw[match.end():] if line_end < 0 else raw[match.end():line_end]).strip()
+    if rest:
+        if rest[0] in "=+-*/×÷<>≤≥,，;)）】]}":
+            return False
+        return bool(re.search(r"[\u3400-\u4dbf\u4e00-\u9fffA-Za-z]", rest))
+    # 编号独占一行（竖排标题）：看下一条非空行是否为短标题而非纯数字/算式
+    if line_end < 0:
+        return False
+    for nxt in raw[line_end + 1:].splitlines():
+        nxt = nxt.strip()
+        if not nxt:
+            continue
+        if _BARE_NUM_LINE_RE.match(nxt) or _MATH_EXPR_RE.search(nxt):
+            return False
+        return len(nxt) <= 28 and bool(re.search(r"[\u3400-\u4dbf\u4e00-\u9fffA-Za-z]", nxt))
+    return False
+
+
 def classify_slide(index: int, total_pages: int, raw_text: str, note_text: str = "") -> str:
     """将单页 PPT 分为 4 类：`cover`（封面页）、`toc`（目录/过渡页）、`ending`（小结/致谢页）、`content`（正文页）。"""
     raw = (raw_text or "").strip()
@@ -565,19 +676,23 @@ def classify_slide(index: int, total_pages: int, raw_text: str, note_text: str =
         return "ending"
 
     # 2. 目录 / 节过渡页（合并为一类）
-    sec_matches = [m for m in _SECTION_RE.finditer(raw) if _valid_section(m.group(1))]
+    sec_matches = [
+        m for m in _SECTION_RE.finditer(raw)
+        if _valid_section(m.group(1)) and _is_heading_like_sec_match(raw, m)
+    ]
     level2 = {".".join(m.group(1).split(".")[:2]) for m in sec_matches if m.group(1).count(".") == 1}
     level3 = {".".join(m.group(1).split(".")[:3]) for m in sec_matches if m.group(1).count(".") >= 2}
     if _TOC_HEADER_RE.search(raw):
         return "toc"
-    if len(level2) >= 2:
+    has_math_expr = bool(_MATH_EXPR_RE.search(raw))
+    if len(level2) >= 2 and len(compact) <= 320 and not has_math_expr:
         return "toc"
-    if len(set(_CHAPTER_ENUM_COUNT_RE.findall(raw))) >= 3 and len(compact) <= 260:
+    if len(set(_CHAPTER_ENUM_COUNT_RE.findall(raw))) >= 3 and len(compact) <= 260 and not has_math_expr:
         return "toc"
-    if len(level3) >= 3 and len(compact) <= 220:
+    if len(level3) >= 3 and len(compact) <= 220 and not has_math_expr:
         return "toc"
     # 纯二级节过渡页：仅有单个二级节标题（不含三级小节、无长正文展开）
-    if len(level2) == 1 and not level3 and len(compact) <= 45 and note_chars < 180:
+    if len(level2) == 1 and not level3 and len(compact) <= 45 and note_chars < 180 and not has_math_expr:
         lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
         non_head = [
             ln for ln in lines

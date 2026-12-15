@@ -140,6 +140,9 @@ DEEPSEEK_VOICES = ("stella", "tide")
 
 #: 会花钱的任务：按任务编号记账、带上费用上限（`--run-id` / `--budget-cny`）
 COSTED_KINDS = ("notes", "full", "media", "tts", "page")
+#: 耗资源/高并发的重型任务：限制同时执行的章数，超出后自动排队，避免多章同时拉起抢占渲染与打爆 API 限流
+HEAVY_KINDS = ("notes", "full", "media", "tts", "video")
+MAX_CONCURRENT_JOBS = 2
 _VOICE_RE = re.compile(r"^[a-z]{2,3}-[A-Z]{2}(-[A-Za-z]+)?-[A-Za-z]+Neural$")
 _OPENAI_VOICE_RE = re.compile(r"^openai:[A-Za-z0-9_.:/@-]{1,120}$")
 _QWEN_CLONED_VOICE_RE = re.compile(
@@ -466,6 +469,8 @@ class Job:
 
     @property
     def elapsed(self) -> float:
+        if self.status == "queued":
+            return 0.0
         return (self.ended_at or time.time()) - self.started_at
 
     @property
@@ -538,9 +543,11 @@ class Job:
 class JobRunner:
     """内存里管着正在跑的任务。单进程、单用户（桌面端），不需要分布式那套。"""
 
-    def __init__(self) -> None:
+    def __init__(self, max_concurrent: int = MAX_CONCURRENT_JOBS) -> None:
         self._jobs: dict[str, Job] = {}
+        self._queue: list[Job] = []
         self._lock = threading.Lock()
+        self.max_concurrent = max(1, int(max_concurrent))
         #: 是否把任务记录写进状态库。默认关：只有真正的服务进程才开（`server.main`），
         #: 测试与脚本里临时造的 runner 不该往库里写。
         self.persist = False
@@ -548,7 +555,7 @@ class JobRunner:
     def enable_persistence(self) -> int:
         """开启落库，并把上次留下的任务记录读回来。返回被改判成"已中断"的任务数。
 
-        上次还标着 running 的任务：进程随服务一起没了，改成 interrupted。
+        上次还标着 running / queued 的任务：进程随服务一起没了，改成 interrupted。
         不改的话任务中心会永远显示一个"正在跑"的幽灵任务。
         """
         self.persist = True
@@ -558,7 +565,7 @@ class JobRunner:
                 if row["id"] in self._jobs:
                     continue
                 job = Job.from_row(row)
-                if job.status == "running":
+                if job.status in ("running", "queued"):
                     job.status = "interrupted"
                     job.ended_at = job.ended_at or time.time()
                     job.note = "服务重启，任务已中断。已完成的页面保留在缓存中，重新运行将继续。"
@@ -617,6 +624,31 @@ class JobRunner:
                 argv += ["--budget-cny", _fmt(budget_cny)]
         job = Job(id=job_id, kind=kind, course_id=course_id, argv=argv, log_path=log_path, budget_cny=budget_cny)
 
+        should_queue = False
+        with self._lock:
+            job.seq = len(self._jobs) + 1
+            self._jobs[job_id] = job
+            if kind in HEAVY_KINDS:
+                running_heavy = sum(
+                    1 for j in self._jobs.values()
+                    if j is not job and j.kind in HEAVY_KINDS and j.status == "running"
+                )
+                if running_heavy >= self.max_concurrent:
+                    should_queue = True
+                    job.status = "queued"
+                    job.note = "排队中，等待前序任务完成…"
+                    job.progress = {"stage": "排队中"}
+                    self._queue.append(job)
+
+        if should_queue:
+            self._save(job)
+            return job
+
+        self._launch(job)
+        return job
+
+    def _launch(self, job: Job) -> None:
+        """真正拉起子进程并启动监控线程。"""
         cwd = cli_cwd()
         popen_kw: dict[str, Any] = {
             "cwd": str(cwd),
@@ -627,24 +659,46 @@ class JobRunner:
         }
         if sys.platform != "win32":
             popen_kw["start_new_session"] = True
-        with log_path.open("w", encoding="utf-8", errors="ignore") as handle:
+        with job.log_path.open("w", encoding="utf-8", errors="ignore") as handle:
             safe_cmd = [
-                "***" if i > 0 and argv[i - 1] == "--api-key" else arg
-                for i, arg in enumerate(argv)
+                "***" if i > 0 and job.argv[i - 1] == "--api-key" else arg
+                for i, arg in enumerate(job.argv)
             ]
             handle.write(f"$ {' '.join(safe_cmd)}\n\n")
             handle.flush()
             popen_kw["stdout"] = handle
-            process = subprocess.Popen(argv, **popen_kw)  # noqa: S603 - argv 由白名单拼出来，不是 shell
+            process = subprocess.Popen(job.argv, **popen_kw)  # noqa: S603 - argv 由白名单拼出来，不是 shell
         job._process = process
-
-        with self._lock:
-            job.seq = len(self._jobs) + 1
-            self._jobs[job_id] = job
         self._save(job)
-
         threading.Thread(target=self._monitor, args=(job,), daemon=True).start()
-        return job
+
+    def _dispatch_next(self) -> None:
+        """若有空槽且队列里还有等待中的重型任务，按先来后到拉起下一个。"""
+        to_launch: list[Job] = []
+        with self._lock:
+            while self._queue:
+                running_heavy = sum(
+                    1 for j in self._jobs.values()
+                    if j.kind in HEAVY_KINDS and j.status == "running"
+                )
+                if running_heavy >= self.max_concurrent:
+                    break
+                nxt = self._queue.pop(0)
+                if nxt.status != "queued":
+                    continue
+                nxt.status = "running"
+                nxt.started_at = time.time()
+                nxt.note = ""
+                nxt.progress = {}
+                to_launch.append(nxt)
+        for nxt in to_launch:
+            try:
+                self._launch(nxt)
+            except Exception as exc:  # noqa: BLE001
+                nxt.status = "failed"
+                nxt.ended_at = time.time()
+                nxt.note = f"排队任务启动失败：{exc}"
+                self._save(nxt)
 
     # ---------------------------------------------------------------- 监控
 
@@ -746,6 +800,7 @@ class JobRunner:
             job.ended_at = job.ended_at or time.time()
         finally:
             self._save(job)
+            self._dispatch_next()
 
     def _terminate(self, job: Job) -> None:
         """结束任务进程，连同它起的子进程。
@@ -805,7 +860,16 @@ class JobRunner:
 
     def stop(self, job_id: str, reason: str = "manual") -> Job | None:
         job = self._jobs.get(job_id)
-        if not job or job.status != "running":
+        if not job or job.status not in ("running", "queued"):
+            return job
+        if job.status == "queued":
+            with self._lock:
+                self._queue = [j for j in self._queue if j.id != job_id]
+                job.status = "stopped"
+                job._stop_reason = reason
+                job.ended_at = time.time()
+                job.note = "已取消排队。"
+            self._save(job)
             return job
         job.status = "stopped"
         job._stop_reason = reason
@@ -814,6 +878,7 @@ class JobRunner:
         )
         self._terminate(job)
         self._save(job)
+        self._dispatch_next()
         return job
 
     def tail_log(self, job_id: str, lines: int = 40) -> list[str]:

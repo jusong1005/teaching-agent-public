@@ -9,7 +9,7 @@ import os
 import ssl
 import sys
 
-__version__ = "0.3.15"
+__version__ = "0.3.16"
 
 
 def _find_ca_bundle() -> str | None:

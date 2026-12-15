@@ -169,11 +169,24 @@ async function attachDesktopDrop() {
   stopDesktopDrop = stop
 }
 
+function compareChapterName(a: string, b: string): number {
+  const na = chapterNumberOf(a)
+  const nb = chapterNumberOf(b)
+  if (na !== null && nb !== null && na !== nb) return na - nb
+  if (na !== null && nb === null) return -1
+  if (na === null && nb !== null) return 1
+  return a.localeCompare(b, 'zh-CN', { numeric: true })
+}
+
+function fileBaseName(pathOrName: string): string {
+  return pathOrName.split(/[\\/]/).pop() || pathOrName
+}
+
 async function handleDesktopDrop(paths: string[]) {
   dragOver.value = false
   if (uploading.value || result.value || !paths.length) return
-  const files = paths.filter((p) => ACCEPT_RE.test(p))
-  const images = paths.filter((p) => IMAGE_RE.test(p))
+  const files = paths.filter((p) => ACCEPT_RE.test(p)).sort((a, b) => compareChapterName(fileBaseName(a), fileBaseName(b)))
+  const images = paths.filter((p) => IMAGE_RE.test(p)).sort((a, b) => compareChapterName(fileBaseName(a), fileBaseName(b)))
   if (!files.length && !images.length) {
     error.value = '仅支持 .ppt、.pptx、.pdf、幻灯片图片（.png / .jpg / .webp），或课件压缩包'
     return
@@ -269,7 +282,7 @@ function applyFiles(list: FileList | File[] | null | undefined) {
   error.value = ''
   if (!files.length) return
 
-  const imgs = files.filter((f) => IMAGE_RE.test(f.name))
+  const imgs = files.filter((f) => IMAGE_RE.test(f.name)).sort((a, b) => compareChapterName(a.name, b.name))
   if (imgs.length > 0 && imgs.length === files.length) {
     pickedImages.value = imgs
     const firstStem = imgs[0].name.replace(IMAGE_RE, '')
@@ -287,7 +300,7 @@ function applyFiles(list: FileList | File[] | null | undefined) {
     error.value = '仅支持 .ppt、.pptx、.pdf、幻灯片图片（.png / .jpg / .webp），或课件压缩包'
     return
   }
-  pickedFiles.value = files
+  pickedFiles.value = [...files].sort((a, b) => compareChapterName(a.name, b.name))
   // 单个压缩包：没指定课程时按包名新建一门
   if (files.length === 1 && ARCHIVE_RE.test(files[0].name) && !props.course) {
     dest.value = NEW_COURSE

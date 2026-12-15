@@ -195,22 +195,22 @@ export const useLiveStore = defineStore('live', {
       const chapters = state.source?.chapters ?? []
       return (title: string) => chapters.find((c) => bare(c.name) === title.trim())?.name ?? title
     },
-    /** 所有正在跑的任务（不同课程的任务可以同时跑；同一门课同时只跑一个，后端会拒绝第二个） */
+    /** 所有进行中或排队中的任务 */
     runningJobs(state): JobInfo[] {
-      return state.jobs.filter((j) => j.status === 'running')
+      return state.jobs.filter((j) => j.status === 'running' || j.status === 'queued')
     },
     /**
-     * **当前这门课**正在跑的任务（有的话界面显示进度条与停止按钮、禁用生成按钮）。
+     * **当前这门课**正在跑（或排队中）的任务（有的话界面显示进度条与停止按钮、禁用生成按钮）。
      *
      * 以前是「任何一个在跑的任务」：第 1 章在合成音频，打开第 5 章也显示第 1 章的进度条，
      * 第 5 章的生成按钮全灰——老师以为不能同时做两门课。
      */
     activeJob(state): JobInfo | undefined {
-      return state.jobs.find((j) => j.status === 'running' && j.courseId === state.currentId)
+      return state.jobs.find((j) => (j.status === 'running' || j.status === 'queued') && j.courseId === state.currentId)
     },
-    /** 其他课程正在跑的任务（只做提示，不挡当前这门课） */
+    /** 其他课程正在跑或排队中的任务（只做提示，不挡当前这门课） */
     otherJobs(state): JobInfo[] {
-      return state.jobs.filter((j) => j.status === 'running' && j.courseId !== state.currentId)
+      return state.jobs.filter((j) => (j.status === 'running' || j.status === 'queued') && j.courseId !== state.currentId)
     },
     /** 某章是否正处于自动渲染或排队渲染画面中 */
     isRenderPending(state): (courseId: string) => boolean {
@@ -262,7 +262,11 @@ export const useLiveStore = defineStore('live', {
     watchJobs() {
       if (this.jobTimer || typeof window === 'undefined') return
       this.jobTimer = window.setInterval(() => {
-        if (this.pendingRenders > 0 || this.pendingRenderCourses.length > 0 || this.jobs.some((job) => job.status === 'running')) {
+        if (
+          this.pendingRenders > 0 ||
+          this.pendingRenderCourses.length > 0 ||
+          this.jobs.some((job) => job.status === 'running' || job.status === 'queued')
+        ) {
           void this.loadJobs()
         }
       }, 1200)
@@ -390,15 +394,17 @@ export const useLiveStore = defineStore('live', {
       if (jobsInFlight) return jobsInFlight
       jobsInFlight = (async () => {
         try {
-          const wasRunning = new Set(this.jobs.filter((job) => job.status === 'running').map((job) => job.id))
-          const prevDone = new Set(this.jobs.filter((job) => job.status !== 'running').map((job) => job.id))
+          const wasRunning = new Set(this.jobs.filter((job) => job.status === 'running' || job.status === 'queued').map((job) => job.id))
+          const prevDone = new Set(this.jobs.filter((job) => job.status !== 'running' && job.status !== 'queued').map((job) => job.id))
           const wasPending = this.pendingRenders
           const wasPendingCourses = new Set(this.pendingRenderCourses)
           const data = await api.jobs()
           this.jobs = data.jobs
           this.pendingRenders = data.pendingRenders ?? 0
           this.pendingRenderCourses = data.pendingRenderCourses ?? []
-          const finishedRunning = this.jobs.some((job) => wasRunning.has(job.id) && job.status !== 'running')
+          const finishedRunning = this.jobs.some(
+            (job) => wasRunning.has(job.id) && job.status !== 'running' && job.status !== 'queued',
+          )
           // 极快渲染（如 PDF / 少页 PPT）可能在两次轮询之间起跑并结束，wasRunning 没抓到也要触发刷新
           const renderDropped =
             (wasPending > 0 && this.pendingRenders < wasPending) ||

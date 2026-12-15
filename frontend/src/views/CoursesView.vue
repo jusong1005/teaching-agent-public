@@ -83,7 +83,8 @@ function setTab(next: Tab) {
     /* 存不了不影响使用 */
   }
   const { play: _play, focus: _focus, ...rest } = route.query
-  void router.replace({ query: { ...rest, tab: next } })
+  if (tab.value === next) return
+  void router.push({ query: { ...rest, tab: next } })
 }
 
 /* ------------------------------------------------------------ 选中的章 */
@@ -264,7 +265,9 @@ async function removePending(chapter: ChapterItem) {
 
 /** 未生成的章正在跑任务（解析并渲染画面、生成讲义）：显示进度 */
 const pendingJob = computed(() =>
-  pending.value ? live.jobs.find((j) => j.status === 'running' && j.courseId === pending.value?.id) : undefined,
+  pending.value
+    ? live.jobs.find((j) => (j.status === 'running' || j.status === 'queued') && j.courseId === pending.value?.id)
+    : undefined,
 )
 const pendingRenderQueued = computed(() => Boolean(pending.value && live.isRenderPending(pending.value.id)))
 

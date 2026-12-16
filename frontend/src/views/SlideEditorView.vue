@@ -1610,6 +1610,7 @@ async function stop() {
     <div
       ref="editorPageEl"
       class="editor-page"
+    data-scroll-key="editor-page"
       :class="{
         dragging: Boolean(activeSplitter),
         'dragging-y': activeSplitter === 'bottom',
@@ -1660,7 +1661,7 @@ async function stop() {
             <AppIcon name="x" :size="14" />
           </button>
         </div>
-        <div class="thumbs" :class="{ 'thumbs--gallery': maximizedPanel === 'pages' }">
+        <div class="thumbs" data-scroll-key="editor-thumbs" :class="{ 'thumbs--gallery': maximizedPanel === 'pages' }">
           <p v-if="!total" class="rail-empty muted">暂无页面</p>
           <section v-for="(g, gi) in groups" :key="`${gi}-${g.section}`" class="thumb-sec">
             <div v-if="g.section" class="group" :title="g.section">{{ g.section }}</div>

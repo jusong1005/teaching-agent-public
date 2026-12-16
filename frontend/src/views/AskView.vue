@@ -304,7 +304,7 @@ function formatTime(ts: number): string {
         </el-button>
       </div>
 
-      <div class="hist-list">
+      <div class="hist-list" data-scroll-key="ask-hist">
         <p v-if="!assistant.sessions.length" class="hist-empty">
           当前课件暂无提问记录，在右侧输入问题即可开始
         </p>

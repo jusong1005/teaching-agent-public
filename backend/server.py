@@ -81,7 +81,7 @@ from jobs import _load_sources as _job_sources  # noqa: E402
 # ---------------------------------------------------------------- 常量
 
 #: 与 pyproject.toml 的 version 保持一致（桌面壳用它判断要不要提示"后端要重启"）
-__version__ = "0.3.17"
+__version__ = "0.3.18"
 SERVICE = "lectio"
 DEFAULT_PORT = 8765
 STARTED_AT = time.time()
@@ -2919,10 +2919,9 @@ def _run_source(course_id: str, sources_map: dict[str, str] | None = None) -> st
     return str(found) if found else None
 
 
-def _imported_source(course_id: str, sources_map: dict[str, str] | None = None) -> Path | None:
-    """这门课是不是从「导入本地课件」来的；是的话返回 `data/imported/` 里那份源文件。
+def _imported_sources(course_id: str, sources_map: dict[str, str] | None = None) -> list[Path]:
+    """返回这门课在 `data/imported/` 下对应的全部源课件文件（含同名 `.pptx`/`.ppt`/`.pdf` 伴生文件）。
 
-    先看起任务时记下的源文件；没记（比如在命令行里跑的）就按「文件名 = 课程名」找。
     只认 `data/imported/` 里的文件——`data/ppt.zip` 这类原始课件包永远不碰。
     """
     root = IMPORT_DIR.resolve()
@@ -2936,6 +2935,16 @@ def _imported_source(course_id: str, sources_map: dict[str, str] | None = None) 
         path = Path(source)
         candidates.append(path if path.is_absolute() else paths.REPO_ROOT / path)
     candidates += [IMPORT_DIR / f"{course_id}{ext}" for ext in (".pptx", ".ppt", ".pdf")]
+    # 兼容大小写后缀（如 .PPTX / .PDF）
+    if IMPORT_DIR.is_dir():
+        try:
+            for item in IMPORT_DIR.iterdir():
+                if item.is_file() and item.stem == course_id and item.suffix.lower() in (".pptx", ".ppt", ".pdf"):
+                    candidates.append(item)
+        except OSError:
+            pass
+    out: list[Path] = []
+    seen: set[str] = set()
     for path in candidates:
         try:
             resolved = path.resolve()
@@ -2943,8 +2952,17 @@ def _imported_source(course_id: str, sources_map: dict[str, str] | None = None) 
         except (OSError, ValueError):
             continue
         if resolved.is_file() and resolved.parent == root:
-            return resolved
-    return None
+            key = os.path.normcase(str(resolved))
+            if key not in seen:
+                seen.add(key)
+                out.append(resolved)
+    return out
+
+
+def _imported_source(course_id: str, sources_map: dict[str, str] | None = None) -> Path | None:
+    """这门课是不是从「导入本地课件」来的；是的话返回 `data/imported/` 里那份主源文件。"""
+    found = _imported_sources(course_id, sources_map)
+    return found[0] if found else None
 
 
 # ---------------------------------------------------------------- 生成参数（每门课记住）
@@ -3265,20 +3283,25 @@ def delete_course(course_id: str):
     directory = _course_dir_or_404(course_id)
     if _course_busy(directory.name):
         abort(409, description="这门课有任务正在运行，结束后再删除")
-    source = _imported_source(directory.name)
+    sources = _imported_sources(directory.name)
     target = _trash_target(directory.name)
     try:
         shutil.move(str(directory), str(target))
     except OSError as e:
         abort(409, description=f"删除失败，文件可能正被占用：{_short(str(e), 100)}")
-    removed_source = None
-    if source is not None:
+    removed_sources: list[str] = []
+    if sources:
         try:
             (target / IMPORTED_SOURCE_DIR).mkdir(exist_ok=True)
-            shutil.move(str(source), str(target / IMPORTED_SOURCE_DIR / source.name))
-            removed_source = source.name
         except OSError:
-            pass                    # 源文件正被占用：课程已经删了，源文件留着下次再说
+            pass
+        for source in sources:
+            try:
+                shutil.move(str(source), str(target / IMPORTED_SOURCE_DIR / source.name))
+                removed_sources.append(source.name)
+            except OSError:
+                pass                # 源文件正被占用：课程已经删了，源文件留着下次再说
+    removed_source = removed_sources[0] if removed_sources else None
     forget_source(directory.name)
     if directory.name not in _chapter_ids():
         catalog.forget_chapter(directory.name)
@@ -3286,7 +3309,13 @@ def delete_course(course_id: str):
         store.set_setting(_run_settings_key(directory.name), {})   # 同名的课以后重新生成，从默认值开始
     except Exception:
         pass
-    return jsonify({"ok": True, "id": directory.name, "movedTo": str(target), "removedSource": removed_source})
+    return jsonify({
+        "ok": True,
+        "id": directory.name,
+        "movedTo": str(target),
+        "removedSource": removed_source,
+        "removedSources": removed_sources,
+    })
 
 
 #: 删课时一起移走的导入源文件放在回收目录的这个子目录里
@@ -3307,16 +3336,32 @@ def delete_imported():
         abort(409, description="这份课件有任务正在运行，结束后再移除")
     target = _trash_target(source.stem)
     target.mkdir(parents=True)
+    # 同一章节同时导入了同名 `.pptx` 与 `.pdf` 时，前端按章名去重展示为 1 项；移除时一并移走同名伴生文件，避免删完又冒出来
+    siblings = [source]
+    seen_paths = {os.path.normcase(str(source.resolve()))}
+    for sib in _imported_sources(source.stem):
+        key = os.path.normcase(str(sib.resolve()))
+        if key not in seen_paths:
+            seen_paths.add(key)
+            siblings.append(sib)
+    removed_names: list[str] = []
     try:
         shutil.move(str(source), str(target / source.name))
+        removed_names.append(source.name)
     except OSError as e:
         abort(409, description=f"移除失败，文件可能正被占用：{_short(str(e), 100)}")
+    for sib in siblings[1:]:
+        try:
+            shutil.move(str(sib), str(target / sib.name))
+            removed_names.append(sib.name)
+        except OSError:
+            pass
     # 同名的课已经不在了（比如删课时还没有「源文件一起移走」这一步）：旧记录也一起清掉
     if known_source(source.stem) and not (paths.DEFAULT_OUT_DIR / source.stem).exists():
         forget_source(source.stem)
     if source.stem not in _chapter_ids():
         catalog.forget_chapter(source.stem)
-    return jsonify({"ok": True, "name": name, "movedTo": str(target)})
+    return jsonify({"ok": True, "name": name, "removedNames": removed_names, "movedTo": str(target)})
 
 
 @app.post("/api/imported/render")

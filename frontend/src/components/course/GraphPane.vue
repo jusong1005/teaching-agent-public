@@ -18,6 +18,7 @@ import EmptyState from '@/components/EmptyState.vue'
 import { focusExercise } from '@/components/course/ExercisesPane.vue'
 import KnowledgeDialog from '@/components/course/KnowledgeDialog.vue'
 import PagePreview from '@/components/course/PagePreview.vue'
+import { consumePendingViewState, registerViewStateHook } from '@/lib/navHistory'
 import {
   ApiError,
   api,
@@ -342,9 +343,11 @@ watch(
   },
 )
 
+let suppressScopeReset = false
 watch(
   () => scope.value,
   () => {
+    if (suppressScopeReset) return
     radialPath.value = []
     selectedId.value = ''
     hoveredId.value = ''
@@ -2069,6 +2072,8 @@ const box = reactive({ x: 0, y: 0, w: 100, h: 100 })
 let fitAnimId = 0
 let fitReady = false
 let pendingAnimateFit = false
+let restoredBoxUntil = 0
+let restoredBoxSnapshot: { x: number; y: number; w: number; h: number } | null = null
 
 function cancelFitAnim() {
   if (fitAnimId) {
@@ -2096,6 +2101,17 @@ function computeFitBox() {
 }
 
 function fit(animate = false) {
+  if (restoredBoxSnapshot && Date.now() < restoredBoxUntil) {
+    const snap = restoredBoxSnapshot
+    cancelFitAnim()
+    box.x = snap.x
+    box.y = snap.y
+    box.w = snap.w
+    box.h = snap.h
+    fitReady = true
+    return
+  }
+  restoredBoxSnapshot = null
   const target = computeFitBox()
   if (!target) return
   cancelFitAnim()
@@ -2140,6 +2156,17 @@ function zoomBy(factor: number) {
 watch(
   () => [root.value, view.value, layout.value.width, layout.value.height, layout.value.minX, layout.value.minY],
   () => {
+    if (restoredBoxSnapshot && Date.now() < restoredBoxUntil) {
+      const snap = restoredBoxSnapshot
+      cancelFitAnim()
+      box.x = snap.x
+      box.y = snap.y
+      box.w = snap.w
+      box.h = snap.h
+      fitReady = true
+      return
+    }
+    restoredBoxSnapshot = null
     const animate = pendingAnimateFit
     pendingAnimateFit = false
     requestAnimationFrame(() => fit(animate))
@@ -2597,7 +2624,7 @@ function formatAnswer(q: Question): string {
 async function locateExercise(chapterId: string, qid: string) {
   focusExercise(chapterId, qid)
   if (live.currentId !== chapterId) await live.selectCourse(chapterId)
-  await router.replace({ path: '/courses', query: { ...route.query, tab: 'exercises' } })
+  await router.push({ path: '/courses', query: { ...route.query, tab: 'exercises' } })
 }
 
 const squeeze = (s: string) => s.replace(/[\s，,。.；;：:、（）()《》“”"'‘’\-—·]+/g, '').toLowerCase()
@@ -2654,7 +2681,44 @@ watch(svgEl, (el, prev) => {
   }
 })
 let themeObserver: MutationObserver | null = null
+let unregisterGraphState: () => void = () => {}
 onMounted(() => {
+  const saved = consumePendingViewState<{
+    scope?: string
+    view?: 'radial' | 'tree'
+    radialMode?: 'progressive' | 'all'
+    radialPath?: string[]
+    selectedId?: string
+    box?: { x: number; y: number; w: number; h: number }
+  }>('graph')
+  if (saved) {
+    suppressScopeReset = true
+    if (saved.view === 'radial' || saved.view === 'tree') view.value = saved.view
+    if (saved.radialMode === 'progressive' || saved.radialMode === 'all') radialMode.value = saved.radialMode
+    if (typeof saved.scope === 'string' && saved.scope) scope.value = saved.scope
+    if (Array.isArray(saved.radialPath)) radialPath.value = [...saved.radialPath]
+    if (typeof saved.selectedId === 'string') selectedId.value = saved.selectedId
+    window.setTimeout(() => {
+      suppressScopeReset = false
+    }, 0)
+    if (saved.box && saved.box.w > 0 && saved.box.h > 0) {
+      restoredBoxSnapshot = { ...saved.box }
+      restoredBoxUntil = Date.now() + 900
+      box.x = saved.box.x
+      box.y = saved.box.y
+      box.w = saved.box.w
+      box.h = saved.box.h
+      fitReady = true
+    }
+  }
+  unregisterGraphState = registerViewStateHook('graph', () => ({
+    scope: scope.value,
+    view: view.value,
+    radialMode: radialMode.value,
+    radialPath: [...radialPath.value],
+    selectedId: selectedId.value,
+    box: { x: box.x, y: box.y, w: box.w, h: box.h },
+  }))
   if (svgEl.value) resizeObserver?.observe(svgEl.value)
   window.addEventListener('pointerup', onPointerUp)
   if (typeof document !== 'undefined') {
@@ -2674,6 +2738,7 @@ onMounted(() => {
   }
 })
 onBeforeUnmount(() => {
+  unregisterGraphState()
   cancelFitAnim()
   resizeObserver?.disconnect()
   themeObserver?.disconnect()
@@ -3255,7 +3320,7 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <aside v-if="panelOpen" class="panel">
+    <aside v-if="panelOpen" class="panel" data-scroll-key="graph-panel">
       <!-- 选中的知识点 -->
       <template v-if="selected && selected.kind === 'point'">
         <div class="p-card p-head">

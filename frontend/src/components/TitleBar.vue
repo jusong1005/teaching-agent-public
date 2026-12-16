@@ -13,6 +13,7 @@ import {
   watchFullscreen,
   watchMaximized,
 } from '@/lib/desktop'
+import { markPopNavigation } from '@/lib/navHistory'
 import { useLiveStore } from '@/stores/live'
 import { useUiStore, type ThemeMode } from '@/stores/ui'
 import { useUpdaterStore } from '@/stores/updater'
@@ -36,11 +37,13 @@ function syncHistoryState() {
 
 function goBack() {
   if (!canBack.value) return
+  markPopNavigation()
   router.back()
 }
 
 function goForward() {
   if (!canForward.value) return
+  markPopNavigation()
   router.forward()
 }
 
@@ -51,9 +54,11 @@ function onHistoryKeydown(event: KeyboardEvent) {
   const fwdHit = (event.altKey && !event.ctrlKey && !event.metaKey && event.key === 'ArrowRight') || (isMac && event.metaKey && !event.altKey && event.key === ']')
   if (backHit && canBack.value) {
     event.preventDefault()
+    markPopNavigation()
     router.back()
   } else if (fwdHit && canForward.value) {
     event.preventDefault()
+    markPopNavigation()
     router.forward()
   }
 }

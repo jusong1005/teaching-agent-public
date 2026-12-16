@@ -817,7 +817,7 @@ defineExpose({ scrollToGenerate })
 
 <template>
   <div v-if="course" class="editorial-wrap">
-    <div ref="scrollEl" class="editorial-scroll" @scroll.passive="onEditorialScroll">
+    <div ref="scrollEl" class="editorial-scroll" data-scroll-key="overview-scroll" @scroll.passive="onEditorialScroll">
       <article class="editorial-doc">
         <!-- 1. 杂志式章节封面头 + 纯排版指标带（零卡片套框） -->
         <header id="sec-head" class="course-head">

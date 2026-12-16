@@ -40,7 +40,7 @@ withDefaults(
       </aside>
 
       <div class="page-body-wrap">
-        <div class="page-body" :class="{ flush: flush || Boolean($slots.side) }">
+        <div class="page-body" data-scroll-key="shell-body" :class="{ flush: flush || Boolean($slots.side) }">
           <slot />
         </div>
 

@@ -464,7 +464,7 @@ const editorShortcuts = [
         <AppIcon name="settings" :size="15" />
         <b>设置</b>
       </div>
-      <div class="rail-body">
+      <div class="rail-body" data-scroll-key="settings-rail">
         <template v-for="[group, list] in grouped" :key="group">
           <p class="panel-label">{{ group }}</p>
           <button
@@ -485,7 +485,7 @@ const editorShortcuts = [
     <!-- ② 列表 -->
     <aside v-if="(currentCategory?.items.length ?? 0) > 1" class="list">
       <div class="list-head">{{ currentCategory?.label }}</div>
-      <div class="list-scroll">
+      <div class="list-scroll" data-scroll-key="settings-list">
         <button
           v-for="it in currentCategory?.items ?? []"
           :key="it.id"

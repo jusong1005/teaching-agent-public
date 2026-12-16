@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "目标 Release 标签（如 v0.3.13；留空则仅构建产物不上传 Release）"
+        description: "目标 Release 标签（如 v0.3.18；留空则仅构建产物不上传 Release）"
         required: false
-        default: "v0.3.13"
+        default: ""
 
 permissions:
   contents: read
@@ -124,7 +124,7 @@ jobs:
     permissions:
       contents: write
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
+    if: always() && needs.build-macos.result != 'cancelled' && (startsWith(github.ref, 'refs/tags/v') || inputs.tag != '')
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -133,6 +133,7 @@ jobs:
 
       - name: Download macOS build artifacts
         uses: actions/download-artifact@v4
+        continue-on-error: true
         with:
           path: artifacts
 
@@ -142,15 +143,22 @@ jobs:
           INPUT_TAG: ${{ inputs.tag }}
           REF_NAME: ${{ github.ref_name }}
           REPO: ${{ github.repository }}
+          BUILD_RESULT: ${{ needs.build-macos.result }}
         run: |
           TAG="${INPUT_TAG}"
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             TAG="${REF_NAME}"
           fi
-          echo "Publishing macOS assets to Release: ${TAG}"
+          echo "Publishing macOS assets to Release: ${TAG} (build result: ${BUILD_RESULT})"
 
           mkdir -p upload-staging
-          find artifacts -type f \( -name "*.pkg" -o -name "*.dmg" -o -name "*.app.tar.gz" \) -exec cp -v {} upload-staging/ \;
+          if [ -d artifacts ]; then
+            find artifacts -type f \( -name "*.pkg" -o -name "*.dmg" -o -name "*.app.tar.gz" \) -exec cp -v {} upload-staging/ \;
+          fi
+          if [ -z "$(ls -A upload-staging 2>/dev/null)" ]; then
+            echo "::error::No macOS build artifacts were produced."
+            exit 1
+          fi
 
           if ! gh release view "${TAG}" -R "${REPO}" >/dev/null 2>&1; then
             VER="${TAG#v}"
@@ -217,3 +225,7 @@ jobs:
           PY
 
           gh release upload "${TAG}" upload-staging/* -R "${REPO}" --clobber
+          if [ "${BUILD_RESULT}" != "success" ]; then
+            echo "::error::One of the macOS build jobs failed (build result: ${BUILD_RESULT}). Uploaded available artifacts; please re-run failed jobs."
+            exit 1
+          fi

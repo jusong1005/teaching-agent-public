@@ -146,15 +146,144 @@ interface ChapterPointOption {
 
 interface TotalQuotaPreset {
   id: string
-  label: string
+  name: string
   counts: QuotaCounts
 }
 
-const TOTAL_QUOTA_PRESETS: TotalQuotaPreset[] = [
-  { id: 'quiz', label: '随堂测 10题', counts: { single: 6, multiple: 2, judge: 2, blank: 0, short: 0 } },
-  { id: 'homework', label: '作业 20题', counts: { single: 10, multiple: 4, judge: 6, blank: 0, short: 0 } },
-  { id: 'bank', label: '题库 40题', counts: { single: 18, multiple: 8, judge: 8, blank: 4, short: 2 } },
+const TOTAL_PRESETS_KEY = 'ta.exerciseTotalPresets'
+const DEFAULT_TOTAL_QUOTA_PRESETS: TotalQuotaPreset[] = [
+  { id: 'quiz', name: '随堂测', counts: { single: 6, multiple: 2, judge: 2, blank: 0, short: 0 } },
+  { id: 'homework', name: '作业', counts: { single: 10, multiple: 4, judge: 6, blank: 0, short: 0 } },
+  { id: 'bank', name: '题库', counts: { single: 18, multiple: 8, judge: 8, blank: 4, short: 2 } },
 ]
+
+function presetCountsTotal(c: QuotaCounts): number {
+  return c.single + c.multiple + c.judge + c.blank + c.short
+}
+
+function clonePreset(p: TotalQuotaPreset): TotalQuotaPreset {
+  return { id: p.id, name: p.name, counts: { ...p.counts } }
+}
+
+function loadTotalQuotaPresets(): TotalQuotaPreset[] {
+  try {
+    const raw = localStorage.getItem(TOTAL_PRESETS_KEY)
+    if (!raw) return DEFAULT_TOTAL_QUOTA_PRESETS.map(clonePreset)
+    const parsed = JSON.parse(raw)
+    if (!Array.isArray(parsed) || !parsed.length) return DEFAULT_TOTAL_QUOTA_PRESETS.map(clonePreset)
+    const out: TotalQuotaPreset[] = []
+    for (let i = 0; i < parsed.length && out.length < 10; i++) {
+      const item = parsed[i]
+      if (!item || typeof item !== 'object') continue
+      const name = String(item.name ?? '').trim().slice(0, 12)
+      const c = item.counts ?? {}
+      if (!name) continue
+      const counts: QuotaCounts = {
+        single: Math.min(60, Math.max(0, Math.round(Number(c.single) || 0))),
+        multiple: Math.min(60, Math.max(0, Math.round(Number(c.multiple) || 0))),
+        judge: Math.min(60, Math.max(0, Math.round(Number(c.judge) || 0))),
+        blank: Math.min(60, Math.max(0, Math.round(Number(c.blank) || 0))),
+        short: Math.min(60, Math.max(0, Math.round(Number(c.short) || 0))),
+      }
+      if (presetCountsTotal(counts) <= 0) continue
+      out.push({ id: String(item.id || `custom-${i + 1}`), name, counts })
+    }
+    return out.length ? out : DEFAULT_TOTAL_QUOTA_PRESETS.map(clonePreset)
+  } catch {
+    return DEFAULT_TOTAL_QUOTA_PRESETS.map(clonePreset)
+  }
+}
+
+function saveTotalQuotaPresets(list: TotalQuotaPreset[]) {
+  try {
+    localStorage.setItem(TOTAL_PRESETS_KEY, JSON.stringify(list))
+  } catch {
+    /* 忽略本地存储受限 */
+  }
+}
+
+const totalQuotaPresets = ref<TotalQuotaPreset[]>(loadTotalQuotaPresets())
+const presetEditorOpen = ref(false)
+const presetDrafts = ref<TotalQuotaPreset[]>([])
+
+function openPresetEditor(appendCurrent = false) {
+  const list = totalQuotaPresets.value.map(clonePreset)
+  if (appendCurrent && list.length < 10) {
+    list.push({
+      id: `custom-${Date.now()}`,
+      name: '自定义',
+      counts: {
+        single: clampQuota(totalTargetQuota.single, 60),
+        multiple: clampQuota(totalTargetQuota.multiple, 60),
+        judge: clampQuota(totalTargetQuota.judge, 60),
+        blank: clampQuota(totalTargetQuota.blank, 60),
+        short: clampQuota(totalTargetQuota.short, 60),
+      },
+    })
+  }
+  presetDrafts.value = list
+  presetEditorOpen.value = true
+}
+
+function addPresetDraft() {
+  if (presetDrafts.value.length >= 10) return
+  presetDrafts.value.push({
+    id: `custom-${Date.now()}-${presetDrafts.value.length}`,
+    name: `方案${presetDrafts.value.length + 1}`,
+    counts: {
+      single: clampQuota(totalTargetQuota.single, 60),
+      multiple: clampQuota(totalTargetQuota.multiple, 60),
+      judge: clampQuota(totalTargetQuota.judge, 60),
+      blank: clampQuota(totalTargetQuota.blank, 60),
+      short: clampQuota(totalTargetQuota.short, 60),
+    },
+  })
+}
+
+function removePresetDraft(idx: number) {
+  if (presetDrafts.value.length <= 1) return
+  presetDrafts.value.splice(idx, 1)
+}
+
+function resetPresetDrafts() {
+  presetDrafts.value = DEFAULT_TOTAL_QUOTA_PRESETS.map(clonePreset)
+}
+
+function savePresetDrafts() {
+  const prevActiveId = activeTotalPresetId.value
+  const cleaned: TotalQuotaPreset[] = []
+  for (let i = 0; i < presetDrafts.value.length; i++) {
+    const d = presetDrafts.value[i]
+    const name = d.name.trim().slice(0, 12)
+    if (!name) {
+      ElMessage.warning(`第 ${i + 1} 个预设名称不能为空`)
+      return
+    }
+    const counts: QuotaCounts = {
+      single: clampQuota(d.counts.single, 60),
+      multiple: clampQuota(d.counts.multiple, 60),
+      judge: clampQuota(d.counts.judge, 60),
+      blank: clampQuota(d.counts.blank, 60),
+      short: clampQuota(d.counts.short, 60),
+    }
+    const tot = presetCountsTotal(counts)
+    if (tot <= 0 || tot > 120) {
+      ElMessage.warning(`「${name}」总题量需在 1～120 道之间`)
+      return
+    }
+    cleaned.push({ id: d.id || `custom-${i + 1}`, name, counts })
+  }
+  if (!cleaned.length) return
+  totalQuotaPresets.value = cleaned
+  saveTotalQuotaPresets(cleaned)
+  presetEditorOpen.value = false
+  // 若修改的是当前正在用的预设，立即把新数量同步到本章并重新均摊
+  const updatedActive = prevActiveId ? cleaned.find((p) => p.id === prevActiveId) : null
+  if (updatedActive) {
+    applyTotalPreset(updatedActive)
+  }
+  ElMessage.success('已保存题量预设')
+}
 
 interface QuotaCounts {
   single: number
@@ -514,7 +643,7 @@ const quotaDriftedFromTarget = computed(() => {
 })
 const activeTotalPresetId = computed(() => {
   if (quotaPlanMode.value !== 'total') return ''
-  const hit = TOTAL_QUOTA_PRESETS.find(
+  const hit = totalQuotaPresets.value.find(
     (p) =>
       p.counts.single === totalTargetQuota.single &&
       p.counts.multiple === totalTargetQuota.multiple &&
@@ -524,6 +653,7 @@ const activeTotalPresetId = computed(() => {
   )
   return hit?.id ?? ''
 })
+const totalTargetSum = computed(() => presetCountsTotal(totalTargetQuota))
 
 const formTotal = computed(() => form.single + form.multiple + form.judge + form.blank + form.short)
 
@@ -1673,7 +1803,7 @@ void load()
         </div>
       </div>
 
-      <div ref="scrollEl" class="scroll">
+      <div ref="scrollEl" class="scroll" data-scroll-key="exercises-scroll">
         <EmptyState v-if="!loading && !hasNotes" icon="list-tree" title="暂无讲稿">
           <el-button size="small" type="primary" @click="router.push('/courses?tab=overview&focus=generate')">前往生成</el-button>
         </EmptyState>
@@ -1787,14 +1917,23 @@ void load()
 
                       <div v-if="quotaPlanMode === 'total'" class="qp-presets" aria-label="题量预设">
                         <button
-                          v-for="preset in TOTAL_QUOTA_PRESETS"
+                          v-for="preset in totalQuotaPresets"
                           :key="preset.id"
                           type="button"
                           class="qp-preset-pill"
                           :class="{ on: activeTotalPresetId === preset.id }"
+                          :title="`${preset.name}（${formatTypeBrief(preset.counts)}）`"
                           @click="applyTotalPreset(preset)"
                         >
-                          {{ preset.label }}
+                          {{ preset.name }} {{ presetCountsTotal(preset.counts) }}题
+                        </button>
+                        <button
+                          type="button"
+                          class="qp-preset-edit-btn"
+                          title="自定义各预设的题型数量或新增预设"
+                          @click="openPresetEditor(false)"
+                        >
+                          <AppIcon name="pencil" :size="11" /> 自定义
                         </button>
                       </div>
 
@@ -1906,6 +2045,15 @@ void load()
                           />
                         </label>
                         <span class="qp-auto-hint">按课件篇幅与重难点自动均摊</span>
+                        <el-button
+                          v-if="!activeTotalPresetId && totalTargetSum > 0 && totalTargetSum <= 120"
+                          size="small"
+                          text
+                          type="primary"
+                          @click="openPresetEditor(true)"
+                        >
+                          存为预设
+                        </el-button>
                         <el-button
                           v-if="quotaDriftedFromTarget"
                           size="small"
@@ -2593,6 +2741,125 @@ void load()
         >
           {{ batchAiEditing ? `正在修改 ${pickedKeys.length} 道题…` : `开始批量修改（${pickedKeys.length} 道）` }}
         </el-button>
+      </template>
+    </el-dialog>
+
+    <el-dialog
+      v-model="presetEditorOpen"
+      title="自定义题量预设"
+      width="min(680px, 94vw)"
+      append-to-body
+    >
+      <div class="preset-ed">
+        <p class="preset-ed-tip">修改后会自动保存在本机，下次打开「按总题量分配」直接复用（每套预设合计 1～120 题）。</p>
+        <div class="preset-ed-rows">
+          <div v-for="(item, idx) in presetDrafts" :key="item.id" class="preset-ed-row">
+            <el-input
+              v-model="item.name"
+              size="small"
+              maxlength="12"
+              placeholder="预设名"
+              class="preset-ed-name"
+            />
+            <div class="preset-ed-nums">
+              <label class="qp-cell">
+                <span>单选</span>
+                <el-input-number
+                  :model-value="item.counts.single"
+                  :min="0"
+                  :max="60"
+                  :step="1"
+                  :precision="0"
+                  :value-on-clear="0"
+                  size="small"
+                  controls-position="right"
+                  @update:model-value="(v: number | null | undefined) => { item.counts.single = clampQuota(v, 60) }"
+                />
+              </label>
+              <label class="qp-cell">
+                <span>多选</span>
+                <el-input-number
+                  :model-value="item.counts.multiple"
+                  :min="0"
+                  :max="60"
+                  :step="1"
+                  :precision="0"
+                  :value-on-clear="0"
+                  size="small"
+                  controls-position="right"
+                  @update:model-value="(v: number | null | undefined) => { item.counts.multiple = clampQuota(v, 60) }"
+                />
+              </label>
+              <label class="qp-cell">
+                <span>判断</span>
+                <el-input-number
+                  :model-value="item.counts.judge"
+                  :min="0"
+                  :max="60"
+                  :step="1"
+                  :precision="0"
+                  :value-on-clear="0"
+                  size="small"
+                  controls-position="right"
+                  @update:model-value="(v: number | null | undefined) => { item.counts.judge = clampQuota(v, 60) }"
+                />
+              </label>
+              <label class="qp-cell">
+                <span>填空</span>
+                <el-input-number
+                  :model-value="item.counts.blank"
+                  :min="0"
+                  :max="60"
+                  :step="1"
+                  :precision="0"
+                  :value-on-clear="0"
+                  size="small"
+                  controls-position="right"
+                  @update:model-value="(v: number | null | undefined) => { item.counts.blank = clampQuota(v, 60) }"
+                />
+              </label>
+              <label class="qp-cell">
+                <span>简答</span>
+                <el-input-number
+                  :model-value="item.counts.short"
+                  :min="0"
+                  :max="60"
+                  :step="1"
+                  :precision="0"
+                  :value-on-clear="0"
+                  size="small"
+                  controls-position="right"
+                  @update:model-value="(v: number | null | undefined) => { item.counts.short = clampQuota(v, 60) }"
+                />
+              </label>
+            </div>
+            <span
+              class="preset-ed-tot num"
+              :class="{ invalid: presetCountsTotal(item.counts) <= 0 || presetCountsTotal(item.counts) > 120 }"
+            >
+              {{ presetCountsTotal(item.counts) }} 题
+            </span>
+            <button
+              type="button"
+              class="qp-remove"
+              :disabled="presetDrafts.length <= 1"
+              title="删除该预设"
+              @click="removePresetDraft(idx)"
+            >
+              ×
+            </button>
+          </div>
+        </div>
+        <div class="preset-ed-add">
+          <el-button size="small" :disabled="presetDrafts.length >= 10" @click="addPresetDraft">
+            + 新增预设
+          </el-button>
+          <el-button size="small" text @click="resetPresetDrafts">恢复默认</el-button>
+        </div>
+      </div>
+      <template #footer>
+        <el-button @click="presetEditorOpen = false">取消</el-button>
+        <el-button type="primary" @click="savePresetDrafts">保存预设</el-button>
       </template>
     </el-dialog>
   </div>
@@ -3363,9 +3630,9 @@ void load()
 }
 
 .gen-style-pill {
-  padding: 3px 10px;
+  padding: 3px 11px;
   border: 1px solid var(--btn-border);
-  border-radius: var(--r-btn);
+  border-radius: var(--r-pill);
   background: var(--btn-bg);
   color: var(--text-2);
   font-size: var(--fs-xs);
@@ -3404,9 +3671,9 @@ void load()
 }
 
 .gen-prompt-chip {
-  padding: 2px 8px;
+  padding: 3px 10px;
   border: 1px solid var(--border);
-  border-radius: var(--r-chip);
+  border-radius: var(--r-pill);
   background: var(--bg-surface);
   color: var(--text-2);
   font-size: var(--fs-xs);
@@ -3536,9 +3803,9 @@ void load()
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 9px 11px;
+  padding: 10px 12px;
   border: 1px solid var(--border);
-  border-radius: var(--r-btn);
+  border-radius: 14px;
   background: var(--bg-surface);
 }
 
@@ -3553,16 +3820,16 @@ void load()
 .qp-mode-seg {
   display: inline-flex;
   align-items: center;
-  padding: 2px;
+  padding: 3px;
   border: 1px solid var(--border);
-  border-radius: var(--r-btn);
+  border-radius: var(--r-pill);
   background: var(--bg-app);
 }
 
 .qp-mode-btn {
-  padding: 3px 10px;
+  padding: 3px 11px;
   border: 0;
-  border-radius: calc(var(--r-btn) - 2px);
+  border-radius: var(--r-pill);
   background: transparent;
   color: var(--text-2);
   font-size: var(--fs-xs);
@@ -3617,6 +3884,88 @@ void load()
   font-weight: 600;
 }
 
+.qp-preset-edit-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px 8px;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--r-pill);
+  background: transparent;
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+  line-height: 18px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color var(--dur-fast), color var(--dur-fast), background-color var(--dur-fast);
+}
+
+.qp-preset-edit-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-weak);
+}
+
+.preset-ed {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.preset-ed-tip {
+  margin: 0;
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+}
+
+.preset-ed-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.preset-ed-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--bg-elevated);
+}
+
+.preset-ed-name {
+  width: 96px;
+  flex: 0 0 auto;
+}
+
+.preset-ed-nums {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 auto;
+}
+
+.preset-ed-tot {
+  min-width: 44px;
+  text-align: right;
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.preset-ed-tot.invalid {
+  color: var(--danger);
+}
+
+.preset-ed-add {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
 .qp-batch-fields {
   display: flex;
   flex-wrap: wrap;
@@ -3652,7 +4001,23 @@ void load()
 }
 
 .qp-mini-field :deep(.el-input-number) {
-  width: 68px;
+  width: 70px;
+}
+
+.qp-mini-field :deep(.el-input__wrapper),
+.qp-cell :deep(.el-input__wrapper),
+.preset-ed-name :deep(.el-input__wrapper) {
+  border-radius: 10px;
+}
+
+.qp-mini-field :deep(.el-input-number__increase),
+.qp-cell :deep(.el-input-number__increase) {
+  border-top-right-radius: 10px;
+}
+
+.qp-mini-field :deep(.el-input-number__decrease),
+.qp-cell :deep(.el-input-number__decrease) {
+  border-bottom-right-radius: 10px;
 }
 
 .qp-dot {
@@ -3668,6 +4033,10 @@ void load()
   margin-left: auto;
 }
 
+.qp-batch-ops :deep(.el-button) {
+  border-radius: var(--r-pill);
+}
+
 .qp-batch-ops :deep(.el-button + .el-button) {
   margin-left: 0;
 }
@@ -3678,9 +4047,9 @@ void load()
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 9px 10px;
+  padding: 10px 12px;
   border: 1px solid var(--border);
-  border-radius: var(--r-btn);
+  border-radius: 14px;
   background: var(--bg-surface);
 }
 
@@ -3724,9 +4093,9 @@ void load()
 .qp-sec-toggle {
   flex: 0 0 auto;
   margin-left: auto;
-  padding: 1px 7px;
+  padding: 2px 9px;
   border: 1px solid transparent;
-  border-radius: var(--r-chip);
+  border-radius: var(--r-pill);
   background: transparent;
   color: var(--accent);
   font-size: 11px;
@@ -3754,9 +4123,9 @@ void load()
   gap: 4px;
   max-width: 100%;
   min-width: 0;
-  padding: 3px 9px;
+  padding: 4px 11px;
   border: 1px solid var(--border);
-  border-radius: var(--r-chip);
+  border-radius: var(--r-pill);
   background: var(--bg-elevated);
   color: var(--text-2);
   font-size: var(--fs-xs);
@@ -3833,7 +4202,7 @@ void load()
   display: flex;
   flex-direction: column;
   border: 1px solid var(--border);
-  border-radius: var(--r-btn);
+  border-radius: 14px;
   background: var(--bg-surface);
   overflow: hidden;
 }

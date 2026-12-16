@@ -138,6 +138,42 @@ class TestJobQueueConcurrency(unittest.TestCase):
         runner.stop(j4.id)
         runner.stop(j5.id)
 
+    def test_promoted_queued_job_persists_real_started_at_without_queue_wait(self):
+        from lectio import store
+
+        runner = jobs.JobRunner(max_concurrent=1)
+        runner.enable_persistence()
+        before = set(threading.enumerate())
+        j1 = runner.start("notes", {"ppt": "first.pptx"})
+        j2 = runner.start("notes", {"ppt": "second.pptx"})
+        self._monitors += [t for t in threading.enumerate() if t not in before]
+        self.assertEqual(j2.status, "queued")
+
+        # 模拟 j2 在队列里等了 200 秒后再被拉起
+        old_enqueue_ts = time.time() - 200.0
+        j2.started_at = old_enqueue_ts
+        store.save_job(j2.as_row())
+
+        before2 = set(threading.enumerate())
+        self.processes[0].finish(0)
+        deadline = time.time() + 4
+        while (j2.status != "running" or len(self.processes) < 2) and time.time() < deadline:
+            time.sleep(0.05)
+        self._monitors += [t for t in threading.enumerate() if t not in before2]
+
+        self.processes[1].finish(0)
+        deadline = time.time() + 4
+        while j2.status != "done" and time.time() < deadline:
+            time.sleep(0.05)
+
+        # 模拟重启后从 SQLite 重载任务记录，耗时不应包含 200 秒排队等待
+        reloaded = jobs.JobRunner(max_concurrent=1)
+        reloaded.enable_persistence()
+        loaded_j2 = reloaded.get(j2.id)
+        self.assertIsNotNone(loaded_j2)
+        self.assertGreater(loaded_j2.started_at, old_enqueue_ts + 100.0)
+        self.assertLess(loaded_j2.elapsed, 30.0)
+
 
 class TestPageKindClassificationAndOverride(unittest.TestCase):
     def test_math_distance_slides_not_classified_as_toc(self):
@@ -502,6 +538,45 @@ class TestBatchAiEditAndNoBudgetCap(unittest.TestCase):
                 ("3.1", "PCA实现", [15, 16]),
             ],
         )
+
+    def test_delete_chapter_and_imported_removes_same_stem_pptx_and_pdf_together(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            imported = root / "data" / "imported"
+            out_dir = root / "output"
+            work_dir = root / ".work"
+            imported.mkdir(parents=True)
+            out_dir.mkdir(parents=True)
+            work_dir.mkdir(parents=True)
+
+            # 1. 未生成章节同时存在同名 .pptx 和 .pdf：删一次应一并移进回收站
+            (imported / "第1讲 机器学习.pptx").write_bytes(b"pptx-data")
+            (imported / "第1讲 机器学习.pdf").write_bytes(b"%PDF-1.4\n")
+            # 2. 已生成章节同时存在同名 .pptx 和 .pdf：删课应把 output 和两份源文件一起移进回收站
+            (out_dir / "第2讲 K近邻法").mkdir(parents=True)
+            (out_dir / "第2讲 K近邻法" / "notes.md").write_text("# test", encoding="utf-8")
+            (imported / "第2讲 K近邻法.pptx").write_bytes(b"pptx-data-2")
+            (imported / "第2讲 K近邻法.pdf").write_bytes(b"%PDF-1.4\n2")
+
+            with (
+                mock.patch.object(paths, "REPO_ROOT", root),
+                mock.patch.object(paths, "DEFAULT_OUT_DIR", out_dir),
+                mock.patch.object(paths, "DEFAULT_WORK_DIR", work_dir),
+                mock.patch.object(server, "IMPORT_DIR", imported),
+                mock.patch.object(server, "TRASH_DIR", work_dir / "trash"),
+                mock.patch.object(server, "_course_busy", return_value=False),
+            ):
+                client = server.app.test_client()
+                r1 = client.post("/api/imported/delete", json={"name": "第1讲 机器学习.pptx"})
+                self.assertEqual(r1.status_code, 200, r1.data)
+                self.assertFalse((imported / "第1讲 机器学习.pptx").exists())
+                self.assertFalse((imported / "第1讲 机器学习.pdf").exists())
+
+                r2 = client.post("/api/courses/第2讲 K近邻法/delete")
+                self.assertEqual(r2.status_code, 200, r2.data)
+                self.assertFalse((out_dir / "第2讲 K近邻法").exists())
+                self.assertFalse((imported / "第2讲 K近邻法.pptx").exists())
+                self.assertFalse((imported / "第2讲 K近邻法.pdf").exists())
 
 
 if __name__ == "__main__":

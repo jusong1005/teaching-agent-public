@@ -423,7 +423,7 @@ async function confirmMove() {
     </el-input>
   </div>
 
-  <div ref="listEl" class="tree" role="tree" :aria-label="group?.name ?? '课程'" @keydown="onTreeKeydown">
+  <div ref="listEl" class="tree" data-scroll-key="course-tree" role="tree" :aria-label="group?.name ?? '课程'" @keydown="onTreeKeydown">
     <div
       v-for="c in chapters"
       :key="c.id"

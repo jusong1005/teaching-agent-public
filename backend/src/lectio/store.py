@@ -328,8 +328,8 @@ def save_job(row: dict[str, Any]) -> None:
             "VALUES(:id, :seq, :kind, :course_id, :argv, :status, :returncode, :started_at, "
             ":ended_at, :note, :budget_cny, :cost_cny, :progress, :log_path) "
             "ON CONFLICT(id) DO UPDATE SET status=excluded.status, returncode=excluded.returncode, "
-            "ended_at=excluded.ended_at, note=excluded.note, cost_cny=excluded.cost_cny, "
-            "progress=excluded.progress, course_id=excluded.course_id",
+            "started_at=excluded.started_at, ended_at=excluded.ended_at, note=excluded.note, "
+            "cost_cny=excluded.cost_cny, progress=excluded.progress, course_id=excluded.course_id",
             {**row, "argv": json.dumps(row.get("argv") or [], ensure_ascii=False),
              "progress": json.dumps(row.get("progress") or {}, ensure_ascii=False)})
 

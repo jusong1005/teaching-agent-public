@@ -14,7 +14,7 @@
 </p>
 
 <p>
-  <code>v0.3.17</code> &nbsp;·&nbsp;
+  <code>v0.3.18</code> &nbsp;·&nbsp;
   <code>Windows 10/11 &amp; macOS 11+</code> &nbsp;·&nbsp;
   <code>内置 Python &amp; FFmpeg · 开箱即用</code> &nbsp;·&nbsp;
   <code>本地优先 · 密钥加密</code> &nbsp;·&nbsp;
@@ -38,7 +38,7 @@
 
 <img src="frontend/screenshots/slides-pane.png" alt="Lectio 工作台全景" width="100%" />
 
-<sub><em>Lectio v0.3.17 课件与微课工作台：顶栏一键切换目录、页面、讲稿与 AI 助手，主画布沉浸播放带字幕微课视频与课件页图</em></sub>
+<sub><em>Lectio v0.3.18 课件与微课工作台：顶栏一键切换目录、页面、讲稿与 AI 助手，主画布沉浸播放带字幕微课视频与课件页图</em></sub>
 
 </div>
 
@@ -154,7 +154,7 @@ flowchart LR
     <td width="33.3%" align="center" valign="top">
       <code>STEP 01</code><br />
       <strong>安装并启动</strong><br /><br />
-      <sub>双击 <code>Lectio_0.3.17_x64-setup.exe</code> 安装到非系统盘，免装 Python 与 FFmpeg</sub>
+      <sub>双击 <code>Lectio_0.3.18_x64-setup.exe</code> 安装到非系统盘，免装 Python 与 FFmpeg</sub>
     </td>
     <td width="33.3%" align="center" valign="top">
       <code>STEP 02</code><br />
@@ -173,9 +173,9 @@ flowchart LR
 
 前往 [GitHub Releases](https://github.com/jusong1005/teaching-agent-public/releases/latest) 按电脑类型下载对应安装包（3 个版本均已内置 Python 运行时与 FFmpeg，免配环境）：
 
-- **Windows（64 位）**：下载 `Lectio_0.3.17_x64-setup.exe` 双击按简体中文向导安装（当前用户模式，无需管理员权限）。建议选在空间充裕的非系统盘（如 `D:\Lectio`），默认数据目录 `workspace\` 会随安装目录落盘，避免视频占满 C 盘。
-- **macOS（Apple Silicon M1/M2/M3/M4 芯片）**：推荐下载 `Lectio_0.3.17_aarch64.pkg`（双击按系统安装向导直接装入「应用程序」），或下载 `Lectio_0.3.17_aarch64.dmg`（打开后将左侧 `Lectio` 拖入右侧 `Applications`）。
-- **macOS（2020 年及更早 Intel 芯片）**：推荐下载 `Lectio_0.3.17_x64.pkg`（支持 macOS 11 Big Sur 及以上，双击按向导直接安装），或下载 `Lectio_0.3.17_x64.dmg` 拖入「应用程序」。
+- **Windows（64 位）**：下载 `Lectio_0.3.18_x64-setup.exe` 双击按简体中文向导安装（当前用户模式，无需管理员权限）。建议选在空间充裕的非系统盘（如 `D:\Lectio`），默认数据目录 `workspace\` 会随安装目录落盘，避免视频占满 C 盘。
+- **macOS（Apple Silicon M1/M2/M3/M4 芯片）**：推荐下载 `Lectio_0.3.18_aarch64.pkg`（双击按系统安装向导直接装入「应用程序」），或下载 `Lectio_0.3.18_aarch64.dmg`（打开后将左侧 `Lectio` 拖入右侧 `Applications`）。
+- **macOS（2020 年及更早 Intel 芯片）**：推荐下载 `Lectio_0.3.18_x64.pkg`（支持 macOS 11 Big Sur 及以上，双击按向导直接安装），或下载 `Lectio_0.3.18_x64.dmg` 拖入「应用程序」。
 
 > [!IMPORTANT]
 > **首次打开的系统安全放行提示**（当前安装包暂未附加商业签名证书）：
@@ -593,7 +593,12 @@ workspace/
 
 ### 版本记录
 
-- **`v0.3.17`**（当前版本）
+- **`v0.3.18`**（当前版本）
+  - **前进/后退精准恢复页面原位**：新增全站导航历史位置记忆，点击标题栏 `← / →`、`Alt+←/→` 或鼠标侧键返回时自动恢复原页面的滚动位置、所选课程/章节与知识图谱展开分支及缩放视角；
+  - **题量预设自由自定义与视觉圆角升级**：按总题量出题的「随堂测 / 作业 / 题库」预设支持自定义名称与各题型数量、新增/删除预设及「存为预设」持久化保存；统一调大定量出题面板、按钮、输入框与胶囊圆角；
+  - **任务耗时与同名双文件删除修复**：修复排队任务在重启读库后将等待时间误算进耗时的问题；修复同时存在同名 `.pptx` 与 `.pdf` 时删除章节只移走其中一份导致「未归类」反复出现的问题；
+  - **macOS 云端发布加固**：优化 macOS 发布工作流容错，单一架构失败时仍可先上传已成功架构并便于按失败项重跑。
+- **`v0.3.17`**
   - **智能配题与减负出题**：按知识点出题默认升级为「按总题量自动分配」（内置随堂测 10 题 / 作业 20 题 / 题库 40 题预设，按课件篇幅与重难点自动均摊），新增「全选本节 / 选未出题 / 仅选重难点」快捷勾选，逐点明细表默认折叠；
   - **知识图谱与页面分类精准修复**：归一化 PDF/PPT 康熙部首、修复 `K-means`/`K近邻` 被计量单位误拦、支持混合「第X部分 + X.Y」大纲并排除孤立小数与纯图公式页误判；渲染期自动执行轻量整份 AI 页面分类（无 Key 自动走增强规则兜底，人工锁定永不覆盖）；
   - **导入与自动更新修复**：修复 Windows 只读 `.zip` 导入报 HTTP 500、同文件重复导入误加 `-2` 后缀，以及自动更新顶部横幅进度条不可见问题；
@@ -680,7 +685,7 @@ workspace/
 
 如遇文档未涵盖的问题或有功能建议，欢迎联系项目维护团队或指导老师；反馈时请附上：
 
-1. **软件版本号**（在「设置 → 关于」查看，如 `v0.3.17`）；
+1. **软件版本号**（在「设置 → 关于」查看，如 `v0.3.18`）；
 2. **问题现象与报错截图**；
 3. 若涉及任务失败，请附带 `<数据目录>\.work\jobs\<任务ID>.log` 末尾日志。
 

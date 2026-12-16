@@ -629,7 +629,7 @@ async function saveMeta() {
 
   <!-- ① 新建试卷 / 组卷蓝图 -->
   <div v-else-if="showBuilder" class="builder-wrap">
-    <div class="builder-scroll">
+    <div class="builder-scroll" data-scroll-key="exams-builder">
       <div class="builder">
       <div class="b-head">
         <div>
@@ -972,7 +972,7 @@ async function saveMeta() {
       </div>
     </div>
 
-    <div class="paper-scroll">
+    <div class="paper-scroll" data-scroll-key="exams-paper">
       <div class="paper-sheet">
         <!-- 卷头 -->
         <header class="sheet-head">

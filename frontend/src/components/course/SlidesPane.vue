@@ -1039,7 +1039,7 @@ onBeforeUnmount(() => {
               <AppIcon name="x" :size="15" />
             </button>
           </header>
-          <div ref="pagesBodyEl" class="pages-body" role="listbox" aria-label="页面缩略图">
+          <div ref="pagesBodyEl" class="pages-body" data-scroll-key="slides-pages" role="listbox" aria-label="页面缩略图">
             <section v-for="g in pageGroups" :key="g.key" class="pg-group">
               <div class="pg-group-head" :class="{ active: g.active }">
                 <span class="pg-group-title" :title="g.title">{{ g.title }}</span>
@@ -1104,7 +1104,7 @@ onBeforeUnmount(() => {
               <el-button v-if="r.id" size="small" text :loading="markingReview === r.id" @click="resolveReview(r.id)">标记已复核</el-button>
             </li>
           </ul>
-          <div class="side-body" :class="{ dim: loading && !ready }">
+          <div class="side-body" data-scroll-key="slides-notes" :class="{ dim: loading && !ready }">
             <template v-if="ready">
               <p v-if="scriptText" class="pre">{{ scriptText }}</p>
               <div v-else class="side-empty-gen">

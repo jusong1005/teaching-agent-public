@@ -566,8 +566,11 @@ class JobRunner:
                     continue
                 job = Job.from_row(row)
                 if job.status in ("running", "queued"):
+                    was_queued = job.status == "queued"
                     job.status = "interrupted"
                     job.ended_at = job.ended_at or time.time()
+                    if was_queued:
+                        job.started_at = job.ended_at
                     job.note = "服务重启，任务已中断。已完成的页面保留在缓存中，重新运行将继续。"
                     interrupted += 1
                     store.save_job(job.as_row())
@@ -873,9 +876,11 @@ class JobRunner:
         if job.status == "queued":
             with self._lock:
                 self._queue = [j for j in self._queue if j.id != job_id]
+                now = time.time()
                 job.status = "stopped"
                 job._stop_reason = reason
-                job.ended_at = time.time()
+                job.started_at = now
+                job.ended_at = now
                 job.note = "已取消排队。"
             self._save(job)
             return job

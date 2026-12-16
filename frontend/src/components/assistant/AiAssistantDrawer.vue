@@ -968,7 +968,7 @@ function renderMarkdown(raw: string): string {
     </div>
 
     <!-- 消息流 -->
-    <div ref="scrollEl" class="ai-body">
+    <div ref="scrollEl" class="ai-body" data-scroll-key="ai-body">
       <div
         v-if="!assistant.messages.length && !assistant.streaming && !assistant.generatingExercises && !assistant.rewriting"
         class="ai-empty"

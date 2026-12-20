@@ -211,7 +211,14 @@ export interface Health {
   python: string
   platform: string
   repoRoot: string
-  roots: { output: string; work: string }
+  roots: { data?: string; output: string; work: string; state?: string }
+  workspace?: {
+    importedFiles: number
+    generatedChapters: number
+    sourceMappings: number
+    catalogCourses: number
+    catalogChapters: number
+  }
   engines: EngineInfo[]
   /** requested：auto 或指定的引擎（环境变量 LECTIO_RENDERER）；active：实际会用的，没有可用的为 null */
   renderer?: { requested: string; active: string | null }
@@ -823,6 +830,21 @@ export interface BatchJobResult {
   jobs: JobInfo[]
 }
 
+export interface CatalogDeleteCascadeResult {
+  ok: boolean
+  courseId: string
+  deleted: {
+    id: string
+    movedTo: string
+    movedOutput: boolean
+    removedSource: string | null
+    removedSources: string[]
+    protectedSources?: string[]
+  }[]
+  failed: { id: string; reason: string }[]
+  catalog: Catalog
+}
+
 export type JobRequest = StartJobPayload
 
 /** `POST /api/import` 的结果：文件落在本机哪里、多大、zip 里有哪些章 */
@@ -1396,6 +1418,9 @@ export const api = {
     post<Catalog>(`/api/catalog/courses/${encodeURIComponent(id)}`, { name }),
   /** 只删分组，里面的章回到未归类 */
   deleteCatalogCourse: (id: string) => post<Catalog>(`/api/catalog/courses/${encodeURIComponent(id)}/delete`, {}),
+  /** 删除课程分组、章节及其产物，文件会进入回收目录 */
+  deleteCatalogCourseCascade: (id: string) =>
+    post<CatalogDeleteCascadeResult>(`/api/catalog/courses/${encodeURIComponent(id)}/delete-cascade`, {}),
   /** 把章移进某门课程；courseId 为空 = 移到未归类 */
   assignChapters: (chapters: string[], courseId: string) =>
     post<Catalog>('/api/catalog/assign', { chapters, courseId }),

@@ -356,6 +356,37 @@ class TestCatalog(ImportTestCase):
         self.assertEqual(listing["unassigned"], ["第1章", "第2章"], "删课程只删分组，章还在")
         self.assertTrue((self.import_dir / "第2章.ppt").is_file())
 
+    def test_delete_catalog_course_cascade_moves_all_chapters_and_sources(self):
+        course = self.client.post("/api/catalog/courses", json={"name": "机器学习"}).get_json()["course"]
+        first = self.client.post(
+            "/api/import",
+            data={"file": (io.BytesIO(b"first"), "第1章.pptx"), "courseId": course["id"]},
+            content_type="multipart/form-data",
+        ).get_json()
+        second = self.client.post(
+            "/api/import",
+            data={"file": (io.BytesIO(b"second"), "第2章.pptx"), "courseId": course["id"]},
+            content_type="multipart/form-data",
+        ).get_json()
+        generated = self.root / "output" / first["chapterId"]
+        generated.mkdir(parents=True)
+        (generated / "report.json").write_text("{}", encoding="utf-8")
+
+        response = self.client.post(f"/api/catalog/courses/{course['id']}/delete-cascade")
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        payload = response.get_json()
+        self.assertTrue(payload["ok"])
+        self.assertEqual({item["id"] for item in payload["deleted"]}, {first["chapterId"], second["chapterId"]})
+        self.assertEqual(payload["catalog"]["courses"], [])
+        self.assertEqual(payload["catalog"]["unassigned"], [])
+        self.assertFalse(generated.exists())
+        self.assertFalse((self.import_dir / "第1章.pptx").exists())
+        self.assertFalse((self.import_dir / "第2章.pptx").exists())
+        for item in payload["deleted"]:
+            moved = Path(item["movedTo"])
+            self.assertTrue(moved.exists())
+            self.assertTrue((moved / server.IMPORTED_SOURCE_DIR).exists())
+
     def test_rejections(self):
         self.assertEqual(self.client.post("/api/catalog/courses", json={"name": " "}).status_code, 400)
         self.assertEqual(self.client.post("/api/catalog/courses/nope", json={"name": "x"}).status_code, 404)

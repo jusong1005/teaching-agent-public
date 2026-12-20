@@ -1559,6 +1559,42 @@ def _shell_pid() -> int | None:
     return int(raw) if raw.isdigit() else None
 
 
+def _workspace_diagnostics() -> dict[str, Any]:
+    """返回桌面端排查数据目录问题所需的轻量统计。"""
+    imported_files = 0
+    if IMPORT_DIR.is_dir():
+        try:
+            imported_files = sum(
+                1 for item in IMPORT_DIR.iterdir()
+                if item.is_file() and item.suffix.lower() in SLIDE_EXTS
+            )
+        except OSError:
+            imported_files = 0
+    generated_chapters = 0
+    try:
+        generated_chapters = len(_course_dirs())
+    except OSError:
+        pass
+    try:
+        source_mappings = len(_job_sources())
+    except Exception:
+        source_mappings = 0
+    try:
+        catalog_data = catalog.listing(_chapter_ids())
+        catalog_courses = len(catalog_data.get("courses") or [])
+        catalog_chapters = sum(len(item.get("chapters") or []) for item in catalog_data.get("courses") or [])
+    except Exception:
+        catalog_courses = 0
+        catalog_chapters = 0
+    return {
+        "importedFiles": imported_files,
+        "generatedChapters": generated_chapters,
+        "sourceMappings": source_mappings,
+        "catalogCourses": catalog_courses,
+        "catalogChapters": catalog_chapters,
+    }
+
+
 @app.get("/api/health")
 def health():
     if request.args.get("lite") == "1" or (_expected_api_token() and not _request_authenticated()):
@@ -1586,7 +1622,13 @@ def health():
             "python": sys.version.split()[0],
             "platform": sys.platform,
             "repoRoot": str(paths.REPO_ROOT),
-            "roots": {"output": str(paths.DEFAULT_OUT_DIR), "work": str(paths.DEFAULT_WORK_DIR)},
+            "roots": {
+                "data": str(paths.DATA_DIR),
+                "output": str(paths.DEFAULT_OUT_DIR),
+                "work": str(paths.DEFAULT_WORK_DIR),
+                "state": str(paths.STATE_DIR),
+            },
+            "workspace": _workspace_diagnostics(),
             "engines": engines,
             "renderer": {"requested": requested, "active": active},
             "deps": ppt_mod.check_dependencies(),
@@ -3379,7 +3421,12 @@ def tts_preview():
         abort(400, description=str(e) or "音色或试听文本无效")
     except Exception as e:                                  # 断网、语音服务抽风
         abort(502, description=f"试听失败：{_short(str(e), 120) or '语音服务没有返回'}")
-    return Response(audio, mimetype="audio/mpeg")
+    if not isinstance(audio, (bytes, bytearray)) or not audio:
+        abort(502, description="试听服务返回了空音频")
+    response = Response(bytes(audio), mimetype="audio/mpeg")
+    response.headers["X-Lectio-TTS-Voice"] = voice
+    response.headers["X-Lectio-TTS-Bytes"] = str(len(audio))
+    return response
 
 
 @app.get("/api/voices/clones")
@@ -3505,58 +3552,125 @@ def voices_clones_delete(voice_id: str):
         abort(502, description=_short(str(exc), 180) or "删除云端音色失败")
 
 
-@app.post("/api/courses/<path:course_id>/delete")
-def delete_course(course_id: str):
-    """把一门课移进 `.work/trash/<课>.<时间>/`（不是直接删：点错了还能手动搬回来）。
+#: 删课时一起移走的导入源文件放在回收目录的这个子目录里
+IMPORTED_SOURCE_DIR = "导入的课件"
 
-    移走的是 `output/<课>`；如果这门课是「导入本地课件」导进来的，`data/imported/` 里那份
-    源文件也一起移进同一个回收目录——否则删完课程页立刻又把它列成「待生成」，
-    老师会以为没删掉（真机上就是这么被问到的）。课件包 `data/ppt.zip` 不动。
-    渲染图和逐页缓存留在 `.work/` 里，搬回来重新生成时不必重新花钱。
-    这门课有任务在跑时不让删。
-    """
+
+def _path_key(path: Path) -> str:
+    """用于比较源文件引用的规范化路径。"""
+    try:
+        return os.path.normcase(str(path.resolve()))
+    except OSError:
+        return os.path.normcase(str(path))
+
+
+def _delete_chapter_artifacts(
+    chapter_id: str, *, protected_sources: set[str] | None = None
+) -> dict[str, Any]:
+    """把一个章节的产物和独占源文件移入同一个回收目录。"""
     import shutil
 
+    directory = paths.DEFAULT_OUT_DIR / chapter_id
+    sources = _imported_sources(chapter_id)
+    target = _trash_target(chapter_id)
+    moved_output = False
+    if directory.is_dir():
+        shutil.move(str(directory), str(target))
+        moved_output = True
+    elif directory.exists():
+        raise OSError(f"产物路径不是目录：{directory}")
+
+    protected = protected_sources or set()
+    removed_sources: list[str] = []
+    if sources:
+        target.mkdir(parents=True, exist_ok=True)
+        import_dir = target / IMPORTED_SOURCE_DIR
+        import_dir.mkdir(parents=True, exist_ok=True)
+        for source in sources:
+            if _path_key(source) in protected:
+                continue
+            try:
+                shutil.move(str(source), str(import_dir / source.name))
+                removed_sources.append(source.name)
+            except OSError:
+                # 产物已经进入回收站，保留源文件比造成数据丢失更安全。
+                pass
+
+    forget_source(chapter_id)
+    catalog.forget_chapter(chapter_id)
+    try:
+        store.set_setting(_run_settings_key(chapter_id), {})
+    except Exception:
+        pass
+    return {
+        "id": chapter_id,
+        "movedTo": str(target),
+        "movedOutput": moved_output,
+        "removedSource": removed_sources[0] if removed_sources else None,
+        "removedSources": removed_sources,
+        "protectedSources": [source.name for source in sources if _path_key(source) in protected],
+    }
+
+
+@app.post("/api/courses/<path:course_id>/delete")
+def delete_course(course_id: str):
+    """把一章移进 `.work/trash/`，并连同独占的导入源文件一起移走。"""
     directory = _course_dir_or_404(course_id)
     if _course_busy(directory.name):
         abort(409, description="这门课有任务正在运行，结束后再删除")
-    sources = _imported_sources(directory.name)
-    target = _trash_target(directory.name)
+    _drop_pending_render(directory.name)
     try:
-        shutil.move(str(directory), str(target))
-    except OSError as e:
-        abort(409, description=f"删除失败，文件可能正被占用：{_short(str(e), 100)}")
-    removed_sources: list[str] = []
-    if sources:
+        result = _delete_chapter_artifacts(directory.name)
+    except OSError as exc:
+        abort(409, description=f"删除失败，文件可能正被占用：{_short(str(exc), 100)}")
+    return jsonify({"ok": True, **result})
+
+
+@app.post("/api/catalog/courses/<course_id>/delete-cascade")
+def catalog_delete_cascade(course_id: str):
+    """删除课程分组以及其中全部章节和产物，文件进入回收目录。"""
+    listing = catalog.listing(_chapter_ids())
+    course = next((item for item in listing.get("courses", []) if item.get("id") == course_id), None)
+    if course is None:
+        abort(404, description="没有这门课程")
+    chapter_ids = [str(chapter_id) for chapter_id in course.get("chapters") or []]
+    busy = next((chapter_id for chapter_id in chapter_ids if _course_busy(chapter_id)), None)
+    if busy:
+        abort(409, description=f"章节「{busy}」有任务正在运行，结束后再删除")
+
+    # 同一个源文件可能被旧版本的源映射重复引用。只有没有被课程外章节
+    # 引用的文件才会随本次级联删除移走。
+    chapter_set = set(chapter_ids)
+    protected_sources: set[str] = set()
+    for other_id in _chapter_ids() - chapter_set:
+        for source in _imported_sources(other_id):
+            protected_sources.add(_path_key(source))
+
+    deleted: list[dict[str, Any]] = []
+    failures: list[dict[str, str]] = []
+    for chapter_id in chapter_ids:
+        _drop_pending_render(chapter_id)
         try:
-            (target / IMPORTED_SOURCE_DIR).mkdir(exist_ok=True)
-        except OSError:
-            pass
-        for source in sources:
-            try:
-                shutil.move(str(source), str(target / IMPORTED_SOURCE_DIR / source.name))
-                removed_sources.append(source.name)
-            except OSError:
-                pass                # 源文件正被占用：课程已经删了，源文件留着下次再说
-    removed_source = removed_sources[0] if removed_sources else None
-    forget_source(directory.name)
-    if directory.name not in _chapter_ids():
-        catalog.forget_chapter(directory.name)
-    try:
-        store.set_setting(_run_settings_key(directory.name), {})   # 同名的课以后重新生成，从默认值开始
-    except Exception:
-        pass
+            deleted.append(_delete_chapter_artifacts(chapter_id, protected_sources=protected_sources))
+        except OSError as exc:
+            failures.append({"id": chapter_id, "reason": _short(str(exc), 160)})
+
+    if failures:
+        return jsonify({
+            "ok": False,
+            "courseId": course_id,
+            "deleted": deleted,
+            "failed": failures,
+            "catalog": catalog.listing(_chapter_ids()),
+        }), 409
+
+    catalog.remove(course_id)
     return jsonify({
         "ok": True,
-        "id": directory.name,
-        "movedTo": str(target),
-        "removedSource": removed_source,
-        "removedSources": removed_sources,
+        "courseId": course_id,
+        "deleted": deleted,
+        "catalog": catalog.listing(_chapter_ids()),
     })
-
-
-#: 删课时一起移走的导入源文件放在回收目录的这个子目录里
-IMPORTED_SOURCE_DIR = "导入的课件"
 
 
 @app.post("/api/imported/delete")

@@ -1,6 +1,6 @@
 /**
  * 课程（大课程）的新建、改名、删除。左侧导航的课程列表和课程页都用这一份。
- * 删除课程只删分组：里面的章回到「未归类」，讲义、音频、视频都不动。
+ * 「解散课程」只删分组，「删除课程及内容」会把章节和产物移进回收目录。
  */
 import { ElMessage, ElMessageBox } from 'element-plus'
 
@@ -98,22 +98,53 @@ export async function renameGroup(group: CourseGroup) {
   }
 }
 
-export async function deleteGroup(group: CourseGroup) {
+export async function ungroupGroup(group: CourseGroup) {
   const live = useLiveStore()
   try {
     await ElMessageBox.confirm(
       group.chapters.length
-        ? `将删除课程「${group.name}」，里面的 ${group.chapters.length} 章移到未归类，讲义、音频和视频都保留。`
-        : `将删除课程「${group.name}」。`,
-      '删除课程',
-      { confirmButtonText: '删除', cancelButtonText: '取消', type: 'warning', confirmButtonClass: 'el-button--danger' },
+        ? `将解散课程「${group.name}」，里面的 ${group.chapters.length} 章移到未归类，讲义、音频和视频保留。`
+        : `将解散课程「${group.name}」。`,
+      '解散课程',
+      { confirmButtonText: '解散', cancelButtonText: '取消', type: 'warning' },
     )
   } catch {
     return
   }
   try {
     live.catalog = await api.deleteCatalogCourse(group.id)
-    ElMessage.success('已删除课程')
+    ElMessage.success('已解散课程，课件内容已保留')
+  } catch (error) {
+    ElMessage.error(`解散失败：${message(error)}`)
+  }
+}
+
+export async function deleteGroup(group: CourseGroup) {
+  const live = useLiveStore()
+  try {
+    const chapterCount = group.chapters.length
+    const artifactText = chapterCount ? `、${chapterCount} 章及其讲义、讲稿、音频、视频和知识点` : ''
+    await ElMessageBox.confirm(
+      `将删除课程「${group.name}」${artifactText}。相关文件会移入回收目录，正在运行的任务会阻止删除。`,
+      '删除课程及全部内容',
+      {
+        confirmButtonText: '删除全部内容',
+        cancelButtonText: '取消',
+        type: 'warning',
+        confirmButtonClass: 'el-button--danger',
+      },
+    )
+  } catch {
+    return
+  }
+  try {
+    const result = await api.deleteCatalogCourseCascade(group.id)
+    if (!result.ok || result.failed.length) {
+      const first = result.failed[0]
+      throw new ApiError(first ? `已删除 ${result.deleted.length} 章，${first.id} 删除失败：${first.reason}` : '删除课程失败', 409)
+    }
+    await live.connect()
+    ElMessage.success(`已删除课程及 ${result.deleted.length} 章，文件已移入回收目录`)
   } catch (error) {
     ElMessage.error(`删除失败：${message(error)}`)
   }

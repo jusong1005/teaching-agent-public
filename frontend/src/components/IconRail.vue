@@ -7,7 +7,7 @@ import AppIcon from '@/components/AppIcon.vue'
 import BatchEditChaptersDialog from '@/components/BatchEditChaptersDialog.vue'
 import ContextMenu from '@/components/ContextMenu.vue'
 import { rememberedPage } from '@/components/course/SlidesPane.vue'
-import { createGroup, deleteChapter, deleteGroup, moveChapterToGroup, renameGroup } from '@/lib/courseGroups'
+import { createGroup, deleteChapter, deleteGroup, moveChapterToGroup, renameGroup, ungroupGroup } from '@/lib/courseGroups'
 import { divider, type MenuEntry } from '@/lib/menu'
 import { useLiveStore, type ChapterItem, type CourseGroup } from '@/stores/live'
 import { useProviderStore } from '@/stores/providers'
@@ -239,7 +239,8 @@ const menuItems = computed<MenuEntry[]>(() => {
     items.push({ key: 'batch-edit', label: '批量编辑课件…', icon: 'list-checks' })
   }
   items.push(divider())
-  items.push({ key: 'delete', label: '删除课程', icon: 'trash', danger: true, disabled: g?.virtual })
+  items.push({ key: 'ungroup', label: '解散课程（保留内容）', icon: 'folder', disabled: g?.virtual })
+  items.push({ key: 'delete', label: '删除课程及全部内容', icon: 'trash', danger: true, disabled: g?.virtual })
   return items
 })
 
@@ -288,6 +289,7 @@ async function runMenu(key: string) {
     void router.push({ path: '/courses', query: { ...(onCoursePage.value ? route.query : {}), import: group.virtual ? '-' : group.id } })
   } else if (key === 'rename') await renameGroup(group)
   else if (key === 'batch-edit') openBatchEdit(group.id)
+  else if (key === 'ungroup') await ungroupGroup(group)
   else if (key === 'delete') await deleteGroup(group)
 }
 

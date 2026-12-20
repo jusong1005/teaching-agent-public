@@ -700,6 +700,43 @@ class TestSecurity(ServerTestCase):
         for host in ("127.0.0.1:8765", "localhost:8765", "[::1]:8765"):
             self.assertEqual(self.client.get("/api/health", headers={"Host": host}).status_code, 200, host)
 
+    def test_health_reports_workspace_roots_and_counts(self):
+        status, data = self.get_json("/api/health")
+        self.assertEqual(status, 200)
+        self.assertEqual(Path(data["roots"]["data"]), self.root / "data")
+        self.assertEqual(Path(data["roots"]["output"]), self.out_root)
+        self.assertEqual(Path(data["roots"]["work"]), self.root / ".work")
+        self.assertEqual(data["workspace"]["generatedChapters"], 1)
+        self.assertEqual(data["workspace"]["importedFiles"], 0)
+
+
+class TestTtsPreview(ServerTestCase):
+    def test_preview_returns_audio_headers_and_bytes(self):
+        from lectio import tts as tts_mod
+
+        with mock.patch.object(tts_mod, "preview_voice", return_value=b"fake-mp3") as preview:
+            response = self.client.post(
+                "/api/tts/preview",
+                json={"voice": "zh-CN-XiaoxiaoNeural", "text": "你好"},
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.mimetype, "audio/mpeg")
+        self.assertEqual(response.get_data(), b"fake-mp3")
+        self.assertEqual(response.headers.get("X-Lectio-TTS-Voice"), "zh-CN-XiaoxiaoNeural")
+        self.assertEqual(response.headers.get("X-Lectio-TTS-Bytes"), "8")
+        preview.assert_called_once_with("zh-CN-XiaoxiaoNeural", "你好")
+
+    def test_preview_rejects_empty_audio(self):
+        from lectio import tts as tts_mod
+
+        with mock.patch.object(tts_mod, "preview_voice", return_value=b""):
+            response = self.client.post(
+                "/api/tts/preview",
+                json={"voice": "zh-CN-XiaoxiaoNeural", "text": "你好"},
+            )
+        self.assertEqual(response.status_code, 502)
+        self.assertIn("空音频", response.get_json()["message"])
+
 
 class TestHelpers(unittest.TestCase):
     @unittest.skipUnless(HAS_FLASK, "没装 Flask")

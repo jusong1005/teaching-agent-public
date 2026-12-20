@@ -733,8 +733,20 @@ const editorShortcuts = [
                 <span class="dir-path" :class="live.health?.roots?.output ? 'mono' : 'muted'">{{ live.health?.roots?.output ?? '本机服务未连接' }}</span>
               </div>
               <div class="dir-row">
+                <span class="dir-label">课件输入目录</span>
+                <span class="dir-path" :class="live.health?.roots?.data ? 'mono' : 'muted'">{{ live.health?.roots?.data ?? '本机服务未连接' }}</span>
+              </div>
+              <div class="dir-row">
                 <span class="dir-label">中间文件目录</span>
                 <span class="dir-path" :class="live.health?.roots?.work ? 'mono' : 'muted'">{{ live.health?.roots?.work ?? '本机服务未连接' }}</span>
+              </div>
+              <div class="dir-row">
+                <span class="dir-label">工作区统计</span>
+                <span v-if="live.health?.workspace" class="dir-path mono">
+                  导入 {{ live.health.workspace.importedFiles }} 份课件 · 产物 {{ live.health.workspace.generatedChapters }} 章 ·
+                  课程 {{ live.health.workspace.catalogCourses }} 门 / {{ live.health.workspace.catalogChapters }} 章
+                </span>
+                <span v-else class="dir-path muted">本机服务未连接</span>
               </div>
               <div class="dir-row">
                 <span class="dir-label">导出位置</span>

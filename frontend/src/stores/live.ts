@@ -441,6 +441,21 @@ export const useLiveStore = defineStore('live', {
       }
     },
 
+    /** 按大课程的全部章节发起批量任务。后端返回的子任务仍是普通 JobInfo。 */
+    async startBatchJob(groupId: string, payload: StartJobPayload): Promise<{ jobs: JobInfo[]; total: number } | null> {
+      this.starting = true
+      try {
+        const result = await api.startBatchJob(groupId, payload)
+        await this.loadJobs()
+        return { jobs: result.jobs, total: result.total }
+      } catch (error) {
+        this.error = error instanceof ApiError ? error.message : String(error)
+        return null
+      } finally {
+        this.starting = false
+      }
+    },
+
     /**
      * 把导入的课件排队渲染成图片：渲完课件页就有幻灯片画面，不用先生成。
      * 后端一次渲染一份；没有渲染引擎就不排（课件页照旧显示文字）。失败不打扰老师。

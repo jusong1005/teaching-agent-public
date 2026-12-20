@@ -815,6 +815,14 @@ export interface StartJobPayload {
   titleBar?: boolean
 }
 
+export interface BatchJobResult {
+  batchId: string
+  groupId: string
+  kind: string
+  total: number
+  jobs: JobInfo[]
+}
+
 export type JobRequest = StartJobPayload
 
 /** `POST /api/import` 的结果：文件落在本机哪里、多大、zip 里有哪些章 */
@@ -825,6 +833,8 @@ export interface ImportResult {
   sizeMb: number
   kind: 'ppt' | 'zip'
   directory: string
+  /** 实际创建或复用的章节 ID。跨课程重复导入时可能与展示文件名不同。 */
+  chapterId?: string
   chapters?: { name: string; bytes: number; mb: number }[]
   /** 导入的是课件包：拆出来的每一章（每章一份独立课件，压缩包本身不保留） */
   files?: ImportResult[]
@@ -1400,6 +1410,9 @@ export const api = {
   job: (id: string) => get<JobInfo>(`/api/jobs/${id}`),
   /** 发起真实任务：跑 CLI 子进程（参数走后端白名单） */
   startJob: (payload: StartJobPayload) => post<JobInfo>('/api/jobs', payload),
+  /** 按课程中的全部章节创建一组普通子任务，groupId 可为 __unassigned */
+  startBatchJob: (groupId: string, payload: StartJobPayload) =>
+    post<BatchJobResult>('/api/jobs/batch', { ...payload, groupId }),
   stopJob: (id: string) => post<JobInfo>(`/api/jobs/${id}/stop`, {}),
   /* ---------------------------------------------------------- 习题 */
   exercises: (id: string) => get<ExerciseSet>(`/api/courses/${encodeURIComponent(id)}/exercises`),

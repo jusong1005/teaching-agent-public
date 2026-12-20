@@ -75,7 +75,7 @@ from lectio.textutil import parse_page_spec  # noqa: E402
 from lectio.video import find_ffmpeg  # noqa: E402
 
 import catalog  # noqa: E402
-from jobs import KINDS, VOICE_ERROR, build_argv, forget_source, known_source, runner, valid_voice  # noqa: E402
+from jobs import KINDS, PPT_KINDS, VOICE_ERROR, build_argv, forget_source, known_source, runner, valid_voice  # noqa: E402
 from jobs import _load_sources as _job_sources  # noqa: E402
 
 # ---------------------------------------------------------------- 常量
@@ -1754,6 +1754,70 @@ def _imported_payload(target: Path) -> dict[str, Any]:
     return payload
 
 
+def _imported_file_for_chapter(chapter_id: str) -> Path | None:
+    """按章节 ID 找到导入目录或历史源映射中的课件。
+
+    章节 ID 目前仍然是文件名 stem。这里集中做一次解析，方便重复课件隔离时
+    创建新的源文件而不让调用方继续假设原文件名一定存在。
+    """
+    found = _imported_source(chapter_id)
+    if found and found.is_file():
+        return found
+    if not IMPORT_DIR.is_dir():
+        return None
+    try:
+        for item in IMPORT_DIR.iterdir():
+            if item.is_file() and item.stem == chapter_id and item.suffix.lower() in SLIDE_EXTS:
+                return item
+    except OSError:
+        return None
+    return None
+
+
+def _clone_imported_chapter(chapter_id: str) -> str:
+    """为跨课程复用的源课件创建独立副本并返回新章节 ID。
+
+    章节产物不会复制。新章节会按普通待生成课件重新建立页面缓存和产物，
+    这样两个课程后续重新生成、删除或清理时不会共用任何输出目录。
+    """
+    import shutil
+
+    source = _imported_file_for_chapter(chapter_id)
+    if source is None:
+        abort(409, description=f"章节「{chapter_id}」的源课件不在当前工作区，无法建立独立副本")
+    IMPORT_DIR.mkdir(parents=True, exist_ok=True)
+    target = _unique_path(IMPORT_DIR / f"{source.stem}-副本{source.suffix}")
+    try:
+        shutil.copyfile(source, target)
+    except OSError as exc:
+        target.unlink(missing_ok=True)
+        raise RuntimeError(f"复制重复课件失败：{source.name}：{_short(str(exc), 120)}") from exc
+    return target.stem
+
+
+def _prepare_catalog_chapters(chapters: list[str], course_id: str, new_course: str) -> list[str]:
+    """为导入目标准备章节 ID。
+
+    同一份课件已经属于另一门课程时，导入到新课程必须复制源文件，不能把旧章节
+    从原课程挪走。未归类课件仍可直接归入课程，同一门课程重复导入也保持幂等。
+    """
+    if not chapters:
+        return []
+    existing_courses = catalog.listing(()).get("courses", [])
+    known_courses = {c["id"] for c in existing_courses}
+    existing_names = {str(c.get("name") or "") for c in existing_courses}
+    target_exists = bool(course_id and course_id in known_courses)
+    # 同一个压缩包重复导入时，沿用既有的同名课程和课件，保持导入接口幂等。
+    # 新课程名明确不同，才需要为已归属的章节复制源文件。
+    force_new_course = bool(new_course and not target_exists and new_course not in existing_names)
+    prepared: list[str] = []
+    for chapter_id in chapters:
+        owner = catalog.course_of_chapter(chapter_id)
+        needs_copy = bool(owner and ((target_exists and owner != course_id) or force_new_course))
+        prepared.append(_clone_imported_chapter(chapter_id) if needs_copy else chapter_id)
+    return prepared
+
+
 def _read_pages_on_import(target: Path) -> bool:
     """导入后马上读一遍课件的文字层，写出页面清单（`pages.json` + `文字层.md`）：这一章立刻能翻看。
 
@@ -1899,17 +1963,32 @@ def _import_response(target: Path, name: str, course_id: str = "", new_course: s
     """
     if not _archive_ext(target.name):
         _read_pages_on_import(target)
-        payload = _imported_payload(target)
-        payload["catalogCourse"] = _file_into_catalog([target.stem], course_id, new_course)
+        chapter_ids = _prepare_catalog_chapters([target.stem], course_id, new_course)
+        actual = _imported_file_for_chapter(chapter_ids[0]) or target
+        if actual.resolve() != target.resolve():
+            _read_pages_on_import(actual)
+        payload = _imported_payload(actual)
+        payload["chapterId"] = chapter_ids[0]
+        payload["catalogCourse"] = _file_into_catalog(
+            chapter_ids, course_id, new_course, prepared=True
+        )
         return jsonify(payload), 201
     size_bytes = target.stat().st_size
     expanded = _expand_zip(target, name)
     for item in expanded:
         _read_pages_on_import(item)
-    files = [_imported_payload(p) for p in expanded]
     archive_name = name[: -len(_archive_ext(name))] if _archive_ext(name) else Path(name).stem
-    placed = _file_into_catalog([p.stem for p in expanded], course_id,
-                                new_course or (archive_name.strip() or "未命名课程")[: catalog.NAME_LIMIT])
+    destination_name = new_course or (archive_name.strip() or "未命名课程")[: catalog.NAME_LIMIT]
+    chapter_ids = _prepare_catalog_chapters([p.stem for p in expanded], course_id, destination_name)
+    actual_files = [_imported_file_for_chapter(chapter_id) or p
+                    for chapter_id, p in zip(chapter_ids, expanded)]
+    for item, original in zip(actual_files, expanded):
+        if item.resolve() != original.resolve():
+            _read_pages_on_import(item)
+    files = [_imported_payload(p) for p in actual_files]
+    for payload, chapter_id in zip(files, chapter_ids):
+        payload["chapterId"] = chapter_id
+    placed = _file_into_catalog(chapter_ids, course_id, destination_name, prepared=True)
     return jsonify({
         "path": files[0]["path"],
         "name": name,
@@ -2636,10 +2715,14 @@ def catalog_assign():
     return _catalog_payload()
 
 
-def _file_into_catalog(chapters: list[str], course_id: str, new_course: str) -> dict[str, Any] | None:
+def _file_into_catalog(
+    chapters: list[str], course_id: str, new_course: str, *, prepared: bool = False
+) -> dict[str, Any] | None:
     """导入完把章放进课程：指定了课程就放进去，给了新课程名就新建一门。都没给就不动（未归类）。"""
     if not chapters:
         return None
+    if not prepared:
+        chapters = _prepare_catalog_chapters(chapters, course_id, new_course)
     if course_id:
         try:
             catalog.assign(chapters, course_id)
@@ -2729,6 +2812,160 @@ def jobs_start():
         except ValueError as exc:
             abort(400, description=str(exc))
     return jsonify(job.as_dict()), 201
+
+
+def _batch_chapter_ids(body: dict[str, Any]) -> tuple[str, list[str]]:
+    """Resolve the chapters targeted by a course-level generation request.
+
+    The job system still treats one PPT as one course id.  A catalog course is
+    only a grouping, so batch generation expands that grouping into the
+    chapter ids before creating the ordinary child jobs.  ``chapterIds`` is
+    accepted as an explicit fallback for callers that already have a resolved
+    selection, while normal UI calls use ``groupId``.
+    """
+    group_id = str(body.get("groupId") or "").strip()
+    explicit = body.get("chapterIds")
+    if explicit is not None:
+        if not isinstance(explicit, list):
+            raise ValueError("chapterIds 要是列表")
+        chapter_ids = [str(item).strip() for item in explicit if str(item).strip()]
+        if not chapter_ids:
+            raise ValueError("没有可生成的章节")
+        known = _chapter_ids()
+        missing = [item for item in chapter_ids if item not in known]
+        if missing:
+            raise ValueError(f"没有这一章：{missing[0]}")
+        return group_id, list(dict.fromkeys(chapter_ids))
+
+    if not group_id:
+        raise ValueError("批量生成要指定课程")
+    payload = catalog.listing(_chapter_ids())
+    if group_id == "__unassigned":
+        chapter_ids = list(payload.get("unassigned") or [])
+    else:
+        match = next((item for item in payload.get("courses") or [] if item.get("id") == group_id), None)
+        if match is None:
+            raise ValueError("没有这门课程")
+        chapter_ids = list(match.get("chapters") or [])
+    if not chapter_ids:
+        raise ValueError("这门课程没有可生成的章节")
+    return group_id, chapter_ids
+
+
+def _batch_child_params(kind: str, body: dict[str, Any], chapter_id: str) -> dict[str, Any]:
+    """Build one normal job payload from a batch request.
+
+    For notes/full jobs the source is resolved per chapter.  This matters for
+    a multi-file course and also avoids accidentally sending the first chapter
+    source to every child.  A zip source receives the chapter number parsed
+    from its title when the caller did not provide one.
+    """
+    child = {key: value for key, value in body.items() if key not in {"groupId", "chapterIds"}}
+    child["kind"] = kind
+    child["courseId"] = chapter_id
+    if kind in PPT_KINDS:
+        requested = str(child.get("ppt") or "").strip()
+        # A manually entered single-file path belongs to the current chapter,
+        # not every chapter in the group.  A zip is intentionally shared and
+        # selected by chapter number.  Otherwise resolve each chapter's own
+        # remembered/imported source.
+        # Prefer a chapter's remembered/imported source. The UI may include
+        # the legacy global data/ppt.zip as a fallback, but that archive must
+        # not replace the individual files already assigned to this course.
+        source = _run_source(chapter_id) or ""
+        if not source and requested.lower().endswith(".zip"):
+            source = requested
+        if not source and requested and Path(requested).stem == chapter_id:
+            source = requested
+        if not source:
+            raise ValueError(f"章节「{chapter_id}」没有找到源课件")
+        child["ppt"] = source
+        if source.lower().endswith(".zip") and child.get("chapter") is None:
+            number = catalog.chapter_number(chapter_id)
+            if number is None:
+                raise ValueError(f"课件包章节「{chapter_id}」无法识别章号")
+            child["chapter"] = number
+    return child
+
+
+@app.post("/api/jobs/batch")
+def jobs_batch_start():
+    """Start one ordinary child job for every chapter in a catalog course.
+
+    The response contains the child jobs so the existing task list and
+    polling UI can render progress without a second batch-specific store.
+    Children keep their chapter ids and therefore keep all existing output,
+    source mapping, and stop/retry behavior.
+    """
+    body = request.get_json(silent=True) or {}
+    kind = str(body.get("kind") or "")
+    if kind not in KINDS:
+        abort(400, description=f"不认识的任务类型：{kind}")
+    try:
+        group_id, chapter_ids = _batch_chapter_ids(body)
+        children = [_batch_child_params(kind, body, chapter_id) for chapter_id in chapter_ids]
+        # Validate every child before starting any of them.  This keeps a bad
+        # source or malformed parameter from producing a half-started batch.
+        for child in children:
+            build_argv(kind, child)
+    except ValueError as exc:
+        abort(400, description=str(exc))
+
+    budget = body.get("budgetCny")
+    if budget is not None:
+        if isinstance(budget, bool):
+            abort(400, description="budgetCny 要是数字")
+        try:
+            budget = float(budget)
+        except (TypeError, ValueError):
+            abort(400, description="budgetCny 要是数字")
+        if not math.isfinite(budget) or budget <= 0 or budget > 10000:
+            abort(400, description="budgetCny 要是 0 到 10000 之间的有限数字")
+
+    with _COURSE_OP_LOCK:
+        busy = None
+        for chapter_id in chapter_ids:
+            if not _course_busy(chapter_id):
+                continue
+            # Importing a chapter may have queued an automatic render. Keep
+            # the single-chapter behavior here and let notes/full take over
+            # that render slot before rejecting the whole batch.
+            if kind in ("notes", "full") and _preempt_render_job(chapter_id) and not _course_busy(chapter_id):
+                continue
+            busy = chapter_id
+            break
+        if busy:
+            abort(409, description=_busy_reason(busy))
+        jobs = []
+        try:
+            for child in children:
+                chapter_id = str(child["courseId"])
+                if kind in ("notes", "full"):
+                    _drop_pending_render(chapter_id)
+                    # A render queued for this chapter is an implementation
+                    # detail of import.  Batch generation can safely replace
+                    # it because the CLI will render as part of notes/full.
+                    _preempt_render_job(chapter_id)
+                if kind in ("notes", "full") and child.get("regenPages"):
+                    _backup_before_regen(chapter_id, str(child.get("regenPages")))
+                jobs.append(runner.start(kind, child, budget_cny=None))
+        except ValueError as exc:
+            # Validation above should make this unreachable, but return a
+            # useful client error if a source disappears between validation
+            # and launch.  Already-started children remain visible and can be
+            # stopped individually from the task list.
+            abort(400, description=str(exc))
+
+    batch_id = f"batch-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
+    return jsonify(
+        {
+            "batchId": batch_id,
+            "groupId": group_id,
+            "kind": kind,
+            "total": len(jobs),
+            "jobs": [job.as_dict() for job in jobs],
+        }
+    ), 201
 
 
 # ---------------------------------------------------------------- 设置：模型服务商

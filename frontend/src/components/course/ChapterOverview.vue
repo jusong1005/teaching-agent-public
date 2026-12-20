@@ -543,6 +543,19 @@ function kindLabel(kind: JobKind): string {
 /** 这门课最近的任务（默认只展示最新 1 条，减少信息噪音；全部记录在「任务」页） */
 const courseJobs = computed(() => live.jobs.filter((j) => j.courseId === live.currentId).slice(0, 5))
 const visibleJobs = computed(() => (showAllJobs.value ? courseJobs.value : courseJobs.value.slice(0, 1)))
+const batchGroup = computed(() => live.currentGroup)
+const batchChapterCount = computed(() => batchGroup.value?.chapters.length ?? 0)
+const batchGroupId = computed(() => batchGroup.value?.id ?? '')
+const batchHasAudio = computed(() =>
+  Boolean(batchGroup.value?.chapters.some((chapter) => Boolean(chapter.summary?.artifacts.audio))),
+)
+const batchHasSpeechOrNotes = computed(() =>
+  Boolean(
+    batchGroup.value?.chapters.some(
+      (chapter) => Boolean(chapter.summary?.artifacts.speech || chapter.summary?.artifacts.notes),
+    ),
+  ),
+)
 
 onMounted(() => {
   // 有任务在跑时每 1.5 秒刷一次进度（进度来自进程日志，只能轮询）
@@ -604,7 +617,8 @@ function jobChip(status: string) {
   return 'chip--danger'
 }
 
-async function startJob(kind: JobKind) {
+async function startJob(kind: JobKind, batchGroupId = '') {
+  const isBatch = Boolean(batchGroupId)
   if ((kind.id === 'media' || kind.id === 'tts' || kind.id === 'full') && providers.ttsProblem) {
     ElMessage.warning(`${providers.ttsProblem}，请在「设置 → 模型服务 → 语音合成」中配置`)
     return
@@ -634,7 +648,7 @@ async function startJob(kind: JobKind) {
       }
     }
   }
-  pendingKind.value = kind.id
+  pendingKind.value = isBatch ? `batch:${kind.id}` : kind.id
   const payload: Record<string, unknown> = { kind: kind.id, courseId: live.currentId }
 
   // 若初始加载尚未完成，先读取当前保存的 runSettings 以免参数脱节
@@ -659,7 +673,7 @@ async function startJob(kind: JobKind) {
   if (kind.id === 'render' || kind.id === 'dry-run' || kind.id === 'notes' || kind.id === 'full') {
     await live.loadJobKinds()
     payload.ppt = jobPpt.value.trim() || knownSource.value || live.source?.zip || ''
-    if (!payload.ppt) {
+    if (!payload.ppt && !isBatch) {
       ElMessage.warning('请填写课件路径')
       pendingKind.value = ''
       return
@@ -667,7 +681,7 @@ async function startJob(kind: JobKind) {
     if (String(payload.ppt).toLowerCase().endsWith('.zip')) payload.chapter = jobChapter.value
     // 已经出过图的课用缓存，不需要渲染引擎；一页图都没有（或显式点渲染）时才要先检查渲染引擎
     const rendered = kind.id !== 'render' && live.detail?.pageRows?.some((r) => r.hasImage)
-    if (!rendered && !(await ensureRenderer(kind.id, String(payload.ppt)))) {
+    if (!rendered && payload.ppt && !(await ensureRenderer(kind.id, String(payload.ppt)))) {
       pendingKind.value = ''
       return
     }
@@ -703,14 +717,26 @@ async function startJob(kind: JobKind) {
     }
   }
 
-  const job = await live.startJob(payload as never)
-  pendingKind.value = ''
-  if (!job) {
-    ElMessage.error(`启动失败：${live.error || '未知错误'}`)
-    return
+  if (isBatch) {
+    const result = await live.startBatchJob(batchGroupId, payload as never)
+    pendingKind.value = ''
+    if (!result) {
+      ElMessage.error(`启动失败：${live.error || '未知错误'}`)
+      return
+    }
+    const first = result.jobs[0]
+    ElMessage.success(`已开始：${result.total} 个章节任务`)
+    if (first) watchJobDone(first.id)
+  } else {
+    const job = await live.startJob(payload as never)
+    pendingKind.value = ''
+    if (!job) {
+      ElMessage.error(`启动失败：${live.error || '未知错误'}`)
+      return
+    }
+    ElMessage.success(`已开始：${job.title}`)
+    watchJobDone(job.id)
   }
-  ElMessage.success(`已开始：${job.title}`)
-  watchJobDone(job.id)
 }
 
 /** 存在失败页的统计与首条报错，供顶部醒目提示与自动重试使用 */
@@ -942,6 +968,21 @@ defineExpose({ scrollToGenerate })
               <AppIcon v-else-if="kind.id === 'video' || kind.id === 'media'" name="monitor-play" :size="13" />
               {{ kindLabel(kind) }}<em v-if="isKindPaid(kind)" class="paid">· 计费</em>
             </el-button>
+            <template v-if="batchChapterCount > 1">
+              <el-button
+                v-for="kind in primaryGenKinds"
+                :key="`batch-${kind.id}`"
+                size="small"
+                type="primary"
+                plain
+                :loading="live.starting && pendingKind === `batch:${kind.id}`"
+                :disabled="!!live.activeJob || (kind.id === 'video' && !batchHasAudio) || (kind.id === 'media' && !batchHasSpeechOrNotes)"
+                :title="`对「${batchGroup?.name ?? '当前课程'}」中的 ${batchChapterCount} 个章节执行${kind.title}`"
+                @click="startJob(kind, batchGroupId)"
+              >
+                全课程{{ kind.id === 'full' ? '一键生成到视频' : kindLabel(kind) }}
+              </el-button>
+            </template>
             <button
               type="button"
               class="params-toggle"

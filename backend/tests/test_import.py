@@ -309,6 +309,35 @@ class TestCatalog(ImportTestCase):
         self.assertEqual(len(listing["courses"]), 1, "指定了课程就不再按包名新建")
         self.assertEqual(listing["courses"][0]["chapters"], ["第1章", "第2章"])
 
+    def test_same_courseware_imported_into_two_courses_is_isolated(self):
+        first = self.client.post("/api/catalog/courses", json={"name": "课程甲"}).get_json()["course"]
+        second = self.client.post("/api/catalog/courses", json={"name": "课程乙"}).get_json()["course"]
+        content = b"same source bytes"
+
+        self.client.post(
+            "/api/import",
+            data={"file": (io.BytesIO(content), "第1章.ppt"), "courseId": first["id"]},
+            content_type="multipart/form-data",
+        )
+        duplicate = self.client.post(
+            "/api/import",
+            data={"file": (io.BytesIO(content), "第1章.ppt"), "courseId": second["id"]},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(duplicate.status_code, 201, duplicate.get_data(as_text=True))
+        self.assertEqual(duplicate.get_json()["chapterId"], "第1章-副本")
+
+        listing = self.catalog()
+        by_name = {item["name"]: item["chapters"] for item in listing["courses"]}
+        self.assertEqual(by_name["课程甲"], ["第1章"])
+        self.assertEqual(by_name["课程乙"], ["第1章-副本"])
+        self.assertEqual(
+            sorted(path.name for path in self.import_dir.iterdir()),
+            ["第1章-副本.ppt", "第1章.ppt"],
+        )
+        self.assertEqual((self.import_dir / "第1章.ppt").read_bytes(), content)
+        self.assertEqual((self.import_dir / "第1章-副本.ppt").read_bytes(), content)
+
     def test_assign_rename_and_delete_course(self):
         self.upload("第1章.ppt")
         self.upload("第2章.ppt")

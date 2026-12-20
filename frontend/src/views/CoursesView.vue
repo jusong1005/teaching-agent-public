@@ -195,7 +195,7 @@ watch(
 async function onImported(result: ImportResult) {
   await live.connect()
   const first = (result.files ?? [result])[0]
-  const stem = first.name.replace(/\.(pptx?|pdf)$/i, '')
+  const stem = first.chapterId || first.name.replace(/\.(pptx?|pdf)$/i, '')
   const placed = result.catalogCourse?.id ?? (live.groupOf(stem)?.id ?? UNASSIGNED)
   await live.selectGroup(placed)
   const chapter = live.groupOf(stem)?.chapters.find((c) => c.id === stem)

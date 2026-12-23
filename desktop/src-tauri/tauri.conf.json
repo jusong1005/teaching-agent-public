@@ -2,7 +2,7 @@
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "Lectio",
   "mainBinaryName": "Lectio",
-  "version": "0.3.19",
+  "version": "0.3.20",
   "identifier": "com.lectio.desktop",
   "build": {
     "frontendDist": "../../frontend/dist",
@@ -58,6 +58,7 @@
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDNEMjIyMzREOTRDMzdDMTgKUldRWWZNT1VUU01pUGNWTmhrdHlQQjI3UEZhWm1QYy9BVVhrQWc2U21ObDZhbE5RcG43RW54REEK",
       "requireSignedVersion": true,
       "endpoints": [
+        "https://gitea.com/jusong1005/teaching-agent-public/releases/download/latest/latest.json",
         "https://gh-proxy.org/https://github.com/jusong1005/teaching-agent-public/releases/latest/download/latest.json",
         "https://github.com/jusong1005/teaching-agent-public/releases/latest/download/latest.json",
         "https://v6.gh-proxy.com/https://github.com/jusong1005/teaching-agent-public/releases/latest/download/latest.json"

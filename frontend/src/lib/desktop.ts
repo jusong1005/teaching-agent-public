@@ -400,8 +400,8 @@ export async function onBackendBoot(handlers: {
 
 /* -------------------------------------------------------------- 应用内自动更新 */
 
-/** 公开库 Releases 页面（应用内下载缓慢或浏览器模式下手动获取安装包兜底） */
-export const RELEASES_URL = 'https://github.com/jusong1005/teaching-agent-public/releases/latest'
+/** 公开库 Releases 页面（优先走 Gitea，应用内下载缓慢或浏览器模式下手动获取安装包兜底） */
+export const RELEASES_URL = 'https://gitea.com/jusong1005/teaching-agent-public/releases'
 
 /** 正在执行重启安装更新：窗口关闭守卫（App.vue）据此直接放行，避免拦住安装器退出壳进程 */
 export const updatingInstall = { value: false }
@@ -436,8 +436,8 @@ type RustDownloadEvent =
 
 /**
  * 检查是否有新版本可用；无更新或非桌面环境返回 null。
- * 走 Rust 端加固命令：三源并发竞速探测（gh-proxy.org / github.com / v6.gh-proxy.com），
- * 下载阶段支持自动镜像切换兜底，并由 tauri-plugin-updater 完成 Ed25519 签名校验。
+ * 走 Rust 端加固命令：Gitea 优先的多源并发竞速探测（同时覆盖直连与系统代理模式），
+ * 下载阶段默认优先直连 Gitea Release 并在失败时自动跨源切换兜底，最终由 tauri-plugin-updater 完成 Ed25519 签名校验。
  */
 export async function checkAppUpdate(timeoutMs = 10000): Promise<AppUpdateHandle | null> {
   if (!isDesktop) return null

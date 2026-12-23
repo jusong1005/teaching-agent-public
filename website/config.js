@@ -69,7 +69,7 @@ window.LECTIO_SITE_CONFIG = {
 
   // 离线与静态兜底版本信息（无法实时请求 API 时自动使用，发版后建议同步更新版本号）
   fallback: {
-    version: '0.3.19',
+    version: '0.3.20',
     publishedAt: '2026-12-23',
     assets: {
       winExe: {
@@ -102,6 +102,16 @@ window.LECTIO_SITE_CONFIG = {
 
   // 近期版本记录（如从 Gitea / GitHub 拉取到更新版本，会自动置顶合并展示）
   changelog: [
+    {
+      version: '0.3.20',
+      date: '2026-12-23',
+      summary: '应用内自动更新切换为 Gitea 高速直连优先、修复 10 秒下载超时截断与本机代理 TLS 断连回退',
+      items: [
+        '自动更新切至 Gitea 优先：检测与安装包下载默认优先走 Gitea Releases，同时保留 gh-proxy.org、GitHub 与备用镜像多源兜底与 Ed25519 签名校验',
+        '修复大安装包超时与代理断连：将下载总超时从误继承的 10 秒放宽至 10 分钟（配合 15 秒建连 / 30 秒读超时快切），并支持直连与系统代理双模式自动切换',
+        '发布页面直达 Gitea：软件内「发布页面」手动兜底入口切换至 Gitea Releases，国内访问无需代理',
+      ],
+    },
     {
       version: '0.3.19',
       date: '2026-12-23',

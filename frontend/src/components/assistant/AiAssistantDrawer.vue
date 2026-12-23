@@ -2,7 +2,7 @@
 /** 右侧可停靠/可拉宽「AI 备课共创助手」抽屉：支持 `@` 自由提问、讲稿/讲义改写预览落盘、出题草稿入库、快捷切模型与个人提示词模板库。 */
 import { computed, nextTick, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { ElMessageBox } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 
 import AppIcon from '@/components/AppIcon.vue'
 import MentionComposer from '@/components/assistant/MentionComposer.vue'
@@ -15,6 +15,7 @@ import type {
   QuestionType,
   RewriteTarget,
 } from '@/api/client'
+import { copyText } from '@/lib/desktop'
 import { detectExerciseIntent, detectRewriteIntent } from '@/lib/assistantIntent'
 import { EXERCISE_STYLE_OPTIONS, exerciseStyleLabel } from '@/lib/exerciseStyle'
 import { makeChapterSessionScope, useAssistantStore } from '@/stores/assistant'
@@ -484,6 +485,7 @@ function startResize(event: MouseEvent) {
 }
 
 function createNewLocalSession() {
+  assistant.stopStreaming()
   localSessionScope.value = makeChapterSessionScope(currentChapterId.value)
   assistant.historyScope = localSessionScope.value
   assistant.messages = []
@@ -492,6 +494,7 @@ function createNewLocalSession() {
 }
 
 function selectLocalSession(scope: string) {
+  if (scope !== localSessionScope.value) assistant.stopStreaming()
   localSessionScope.value = scope
   historyPanelOpen.value = false
   void assistant.loadHistory(scope, true)
@@ -545,7 +548,7 @@ async function onClearHistory() {
 
 async function sendNow() {
   if (!providers.hasOwnKey) {
-    void router.push('/settings')
+    ElMessage.warning('尚未配置文本模型 API Key，请先在「设置 → 模型服务」中配置')
     return
   }
   if (props.lockedMode) {
@@ -733,6 +736,28 @@ function isCorrectOpt(q: AssistantDraftQuestion, key: string): boolean {
 
 function goExercisesPage() {
   void router.push({ path: '/courses', query: { tab: 'exercises' } })
+}
+
+async function copyAssistantMsg(msg: AssistantMessage) {
+  const text = (msg.content || '').trim()
+  if (!text) return
+  if (await copyText(text)) ElMessage.success('回答已复制')
+  else ElMessage.warning('复制失败，请手动选中复制')
+}
+
+async function regenerateAssistantMsg(msg: AssistantMessage) {
+  if (assistant.busy) return
+  if (!providers.hasOwnKey) {
+    ElMessage.warning('请先到「设置 → 模型服务」填写文本模型 API Key')
+    return
+  }
+  await assistant.regenerateForMessage(msg.id, {
+    scope: historyScope.value,
+    groupId: currentGroupId.value,
+    chapterId: currentChapterId.value,
+    activePage: currentPageNo.value,
+  })
+  emit('history-updated')
 }
 
 /* ------------------------------------------------------------ 轻量安全 Markdown 渲染 */
@@ -1340,6 +1365,22 @@ function renderMarkdown(raw: string): string {
               </div>
             </div>
 
+            <div v-if="!msgSelectMode && msg.content.trim()" class="msg-ai-ops">
+              <button type="button" class="msg-op-btn" title="复制本条回答" @click="copyAssistantMsg(msg)">
+                <AppIcon name="copy" :size="12" />
+                <span>复制</span>
+              </button>
+              <button
+                type="button"
+                class="msg-op-btn"
+                title="按上一条提问重新生成回答"
+                :disabled="assistant.busy"
+                @click="regenerateAssistantMsg(msg)"
+              >
+                <AppIcon name="rotate-cw" :size="12" />
+                <span>重新生成</span>
+              </button>
+            </div>
           </div>
         </div>
       </template>
@@ -2997,5 +3038,37 @@ function renderMarkdown(raw: string): string {
     max-width: calc(100vw - 56px);
     box-shadow: var(--shadow-2);
   }
+}
+.msg-ai-ops {
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.msg-op-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border: 0;
+  border-radius: var(--r-xs);
+  background: transparent;
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+  cursor: pointer;
+  transition: background-color var(--dur-fast), color var(--dur-fast);
+}
+
+.msg-op-btn:hover:not(:disabled) {
+  background: var(--bg-subtle);
+  color: var(--text-1);
+}
+
+.msg-op-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 </style>

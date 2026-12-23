@@ -96,9 +96,15 @@ const hasCourseMedia = computed(() =>
 async function changeCurrentPageKind(nextKind: SlidePageKind) {
   if (!courseId.value || !pageNo.value) return
   savingPageKind.value = true
+  const prevDraft = live.scriptDraft
+  const wasDirty = live.scriptDirty
   try {
     const res = await api.setPageKind(courseId.value, pageNo.value, nextKind)
     await Promise.all([live.reloadDetail(), live.selectPage(pageNo.value)])
+    if (wasDirty) {
+      live.scriptDraft = prevDraft
+      live.scriptDirty = true
+    }
     ElMessage.success(`第 ${pageNo.value} 页已设为「${res.pageKindLabel}」`)
   } catch (err) {
     ElMessage.error(err instanceof ApiError ? err.message : '修改页面分类失败')
@@ -373,9 +379,10 @@ function togglePageAudio() {
       () => {
         pageAudioPlaying.value = true
       },
-      () => {
+      (err: unknown) => {
         pageAudioPlaying.value = false
-        ElMessage.error('本页音频播放失败')
+        const detail = err instanceof Error && err.message ? `：${err.message}` : ''
+        ElMessage.error(`本页音频播放失败${detail}`)
       },
     )
   }
@@ -787,8 +794,8 @@ function hitTestDropZone(clientX: number, clientY: number): DockZone | null {
 
 function beginPanelDrag(panel: AuxPanelId, event: MouseEvent) {
   if (event.button !== 0 || maximizedPanel.value || isNarrowViewport.value) return
-  const target = event.target as HTMLElement | null
-  if (target?.closest('button, input, a, select')) return
+  const target = event.target
+  if (target instanceof Element && target.closest('button, input, a, select')) return
 
   const startX = event.clientX
   const startY = event.clientY
@@ -978,7 +985,7 @@ function onKeydown(event: KeyboardEvent) {
 
   // ← / → 翻页：正在输入、弹窗打开、或焦点在分隔条上时不抢键
   if (!mod && !event.altKey && !event.shiftKey && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {
-    if (typing || target?.closest('.splitter, .el-overlay, [role="dialog"], [role="slider"]')) return
+    if (typing || (target instanceof Element && target.closest('.splitter, .el-overlay, [role="dialog"], [role="slider"]'))) return
     event.preventDefault()
     void go(pageNo.value + (event.key === 'ArrowRight' ? 1 : -1))
     return
@@ -1787,7 +1794,22 @@ async function stop() {
                   预计 {{ live.currentCourse.time }}
                 </span>
               </div>
-              <div class="gen-param-row" title="短于此时长的知识点自动并入同节相邻知识点；设为 0 表示不合并">
+              <div class="gen-param-row" title="默认按知识点切分微课；历史章节也可在此切换回按知识点">
+                <span class="rb-key">分段方式</span>
+                <el-select v-model="sectionLevel" size="small" style="width: 112px">
+                  <el-option :value="4" label="按知识点" />
+                  <el-option :value="2" label="按节" />
+                  <el-option :value="3" label="按小节" />
+                </el-select>
+              </div>
+              <div v-if="!kpMode" class="gen-param-row">
+                <span class="rb-key">整章目标时长</span>
+                <span class="gen-param-ctl">
+                  <el-input-number v-model="targetMinutes" :value-on-clear="45" :min="5" :max="240" :step="5" size="small" controls-position="right" class="num-w-sm" />
+                  <span class="rb-unit">分钟</span>
+                </span>
+              </div>
+              <div v-if="kpMode" class="gen-param-row" title="短于此时长的知识点自动并入同节相邻知识点；设为 0 表示不合并">
                 <span class="rb-key">单知识点下限</span>
                 <span class="gen-param-ctl">
                   <el-input-number v-model="minKpMinutes" :value-on-clear="1" :min="0" :max="30" :step="0.5" size="small" controls-position="right" class="num-w-sm" />
@@ -1795,11 +1817,16 @@ async function stop() {
                 </span>
               </div>
               <div class="gen-param-row">
-                <span class="rb-key">单知识点上限</span>
+                <span class="rb-key">{{ kpMode ? '单知识点上限' : '单节上限' }}</span>
                 <span class="gen-param-ctl">
                   <el-input-number v-model="sectionMinutes" :value-on-clear="3" :min="0.5" :max="120" :step="0.5" size="small" controls-position="right" class="num-w-sm" />
                   <span class="rb-unit">分钟</span>
                 </span>
+              </div>
+              <div class="gen-param-row">
+                <el-checkbox v-model="mergeChapterVideo" size="small" title="除各知识点微课外，额外拼出一份完整整章合集 MP4">
+                  同时合成整章合集视频
+                </el-checkbox>
               </div>
               <div class="gen-voice-block">
                 <div class="gen-param-row">
@@ -2043,9 +2070,12 @@ async function stop() {
         </el-select>
 
         <div v-if="page" class="sf-metrics">
-          <span class="sf-m">讲稿 <b class="num">{{ page.chars ?? 0 }}</b><em class="num">/{{ page.budget ?? 0 }} 字</em></span>
+          <span class="sf-m">
+            讲稿 <b class="num">{{ page.chars ?? 0 }}</b><em v-if="page.budget" class="num">/{{ page.budget }}</em> 字
+          </span>
           <span v-if="hasCourseMedia" class="sf-m">时长 <b class="num">{{ formatDuration(page.seconds ?? 0) }}</b></span>
-          <span v-if="preflightOnly" class="chip chip--warn">未生成讲稿</span>
+          <span v-if="currentRow?.error" class="chip chip--danger" :title="currentRow.error">生成失败</span>
+          <span v-else-if="preflightOnly" class="chip chip--warn">未生成讲稿</span>
           <span
             v-else
             class="chip"
@@ -2151,6 +2181,16 @@ async function stop() {
           </div>
           <span class="spacer" />
           <button
+            v-if="total && !preflightOnly"
+            type="button"
+            class="ed-ai-btn"
+            title="校对英文缩写、符号与多音字的朗读发音（仅改配音读法，不改字幕）"
+            @click="readingsOpen = true"
+          >
+            <AppIcon name="volume" :size="12" />
+            <span>读音校对</span>
+          </button>
+          <button
             v-if="page?.speechFile || page?.script"
             type="button"
             class="ed-ai-btn"
@@ -2179,8 +2219,11 @@ async function stop() {
               <el-button v-if="r.id" size="small" text :loading="markingReview === r.id" @click="resolveReview(r.id)">标记已复核</el-button>
             </li>
           </ul>
-          <pre v-if="!page?.speechFile && !page?.script" class="readonly">本页暂无讲稿</pre>
-          <template v-else>
+          <div v-if="currentRow?.error" class="ed-page-error" role="alert">
+            <AppIcon name="circle-alert" :size="14" />
+            <span>本页上次生成失败：{{ currentRow.error }}</span>
+          </div>
+          <template v-if="page">
             <!-- 划词局部 AI 精修条（口播讲稿） -->
             <div v-if="inlineSel?.target === 'script'" class="inline-ai-bar">
               <div class="iab-head">
@@ -2231,7 +2274,7 @@ async function stop() {
               v-model="live.scriptDraft"
               class="editor-area"
               spellcheck="false"
-              placeholder="本页口播讲稿（划选任意句子可呼出局部 AI 精修）"
+              placeholder="输入本页口播讲稿，划选任意句子可呼出 AI 精修"
               @input="live.scriptDirty = true"
               @mouseup="captureInlineSelection('script', $event)"
               @keyup="captureInlineSelection('script', $event)"
@@ -2269,13 +2312,14 @@ async function stop() {
               <el-button
                 v-if="total && !preflightOnly"
                 size="small"
-                text
-                title="重新生成本页讲稿（计费）"
+                :type="currentRow?.error && !live.scriptDraft.trim() ? 'primary' : 'default'"
+                :text="!(currentRow?.error && !live.scriptDraft.trim())"
+                :title="live.scriptDirty ? '请先保存讲稿后再重新生成本页' : running ? '当前有任务在运行，请稍候' : '调用模型重写本页讲稿（计费）'"
                 :loading="starting === 'page-notes'"
                 :disabled="!!running || live.scriptDirty"
                 @click="regenPage"
               >
-                重新生成本页
+                重写讲稿<em class="ed-paid">· 计费</em>
               </el-button>
               <span v-if="maximizedPanel === 'notes'" class="ed-count num">{{ page?.chars ?? 0 }}<template v-if="page?.budget">/{{ page.budget }}</template> 字</span>
               <span class="spacer" />
@@ -2284,14 +2328,29 @@ async function stop() {
               <span v-else-if="live.scriptSaved && !live.scriptSaved.unchanged" class="chip chip--ok">已保存</span>
               <el-button
                 size="small"
-                title="按当前讲稿重新合成本页音频与画面（计费）"
+                :title="
+                  live.scriptDirty
+                    ? '请先保存讲稿后再重新合成音频'
+                    : running
+                      ? '当前有任务在运行，请稍候'
+                      : !live.scriptDraft.trim() && !page?.script
+                        ? '本页暂无讲稿，请先生成或填写讲稿'
+                        : '按当前讲稿重新合成本页配音并更新视频片段（计费）'
+                "
                 :loading="starting === 'page'"
-                :disabled="!!running || live.scriptDirty"
+                :disabled="!!running || live.scriptDirty || (!live.scriptDraft.trim() && !page?.script)"
                 @click="resynthPage"
               >
-                重新合成本页
+                重配音视频<em class="ed-paid">· 计费</em>
               </el-button>
-              <el-button size="small" type="primary" :loading="live.saving" :disabled="!live.scriptDirty" @click="saveScript">
+              <el-button
+                size="small"
+                type="primary"
+                :title="!live.scriptDirty ? '当前讲稿暂无未保存修改' : '保存讲稿 (Ctrl+S)'"
+                :loading="live.saving"
+                :disabled="!live.scriptDirty"
+                @click="saveScript"
+              >
                 保存讲稿
               </el-button>
             </div>
@@ -2935,6 +2994,7 @@ async function stop() {
   flex-wrap: wrap;
   align-items: center;
   gap: 8px 10px;
+  min-height: 48px;
   padding: 8px 16px;
   border: 0;
   border-top: 1px solid var(--border);
@@ -4249,6 +4309,23 @@ async function stop() {
   gap: 8px;
 }
 
+.ed-page-error {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 10px 14px 0;
+  padding: 9px 12px;
+  border: 1px solid color-mix(in srgb, var(--danger, #dc2626) 28%, var(--border));
+  border-radius: var(--r-btn);
+  background: var(--danger-weak);
+  color: var(--danger, #dc2626);
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+  text-wrap: balance;
+  word-break: break-word;
+}
+
 .ed-review .chip {
   flex: 0 0 auto;
 }
@@ -4360,15 +4437,22 @@ async function stop() {
   flex: 0 0 auto;
   display: flex;
   align-items: center;
-  flex-wrap: nowrap;
-  gap: 8px;
-  min-height: 46px;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  min-height: 48px;
   padding: 8px 16px;
   border-top: 1px solid var(--border);
   background: var(--bg-app);
   color: var(--text-3);
   font-size: var(--fs-xs);
-  overflow-x: auto;
+}
+
+.ed-paid {
+  margin-left: 3px;
+  font-size: 11px;
+  font-style: normal;
+  font-weight: 400;
+  opacity: 0.72;
 }
 
 .ed-count {

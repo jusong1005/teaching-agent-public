@@ -334,7 +334,10 @@ def exercise_style_block(
     if preset_text:
         parts.append(preset_text)
     if use_custom:
-        parts.append(use_custom)
+        if not preset_text or (use_custom != preset_text and preset_text not in use_custom):
+            parts.append(use_custom)
+        elif preset_text and use_custom != preset_text:
+            parts = [use_custom]
     return "\n".join(parts)
 
 
@@ -988,12 +991,20 @@ def resolve(
     data = _load()
     providers = data["providers"]
     roles = data["roles"]
-    text_item = providers.get(roles.get("text") or "")
+    text_id = roles.get("text") or ""
+    tts_id = roles.get("tts") or ""
+    text_item = providers.get(text_id)
     vision_item = providers.get(roles.get("vision") or "")
-    # 没指定分工、或者指到的那家没填 Key：退到第一家填了 Key 的。
-    # 后一种很常见：界面默认把分工指到预设的那家，老师却是另加了一家并只给它填了 Key。
+    # 没指定分工、或者指到的那家没填 Key：退到第一家填了 Key 的非纯语音服务商。
+    # 若某服务商显式担任 tts 且文本分工未指给它，不得静默挪用语音 Key 跑文本计费。
     if text_item is None or not text_item.get("keyCipher"):
-        text_item = next((p for p in providers.values() if p.get("keyCipher")), None)
+        text_item = next(
+            (
+                p for pid, p in providers.items()
+                if p.get("keyCipher") and not (tts_id and pid == tts_id and text_id != tts_id)
+            ),
+            None,
+        )
     if vision_item is None:
         vision_item = text_item
 

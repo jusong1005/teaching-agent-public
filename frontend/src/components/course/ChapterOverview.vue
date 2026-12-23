@@ -244,10 +244,13 @@ const knowledgeOverviewRows = computed<KnowledgeOverviewRow[]>(() => {
   return out
 })
 
-async function jumpToSlide(pageNo: number) {
+async function jumpToSlide(pageNo: number, autoplay = false) {
   if (!course.value || !pageNo) return
   rememberPage(course.value.id, pageNo)
-  await router.push({ path: '/courses', query: { ...route.query, tab: 'slides' } })
+  await router.push({
+    path: '/courses',
+    query: { ...route.query, tab: 'slides', ...(autoplay ? { play: '1' } : {}) },
+  })
 }
 
 /**
@@ -546,16 +549,41 @@ const visibleJobs = computed(() => (showAllJobs.value ? courseJobs.value : cours
 const batchGroup = computed(() => live.currentGroup)
 const batchChapterCount = computed(() => batchGroup.value?.chapters.length ?? 0)
 const batchGroupId = computed(() => batchGroup.value?.id ?? '')
+const batchScopeLabel = computed(() =>
+  batchGroup.value?.virtual ? `全部未归类 · ${batchChapterCount.value} 章` : `全课程 · ${batchChapterCount.value} 章`,
+)
+const genScope = ref<'chapter' | 'course'>('chapter')
+const isBatchScope = computed(() => batchChapterCount.value > 1 && genScope.value === 'course')
+watch(
+  () => [batchChapterCount.value, batchGroupId.value] as const,
+  ([count]) => {
+    if (count <= 1) genScope.value = 'chapter'
+  },
+)
 const batchHasAudio = computed(() =>
-  Boolean(batchGroup.value?.chapters.some((chapter) => Boolean(chapter.summary?.artifacts.audio))),
+  Boolean(batchGroup.value?.chapters.length) &&
+  Boolean(batchGroup.value?.chapters.every((chapter) => Boolean(chapter.summary?.artifacts.audio))),
 )
 const batchHasSpeechOrNotes = computed(() =>
+  Boolean(batchGroup.value?.chapters.length) &&
   Boolean(
-    batchGroup.value?.chapters.some(
+    batchGroup.value?.chapters.every(
       (chapter) => Boolean(chapter.summary?.artifacts.speech || chapter.summary?.artifacts.notes),
     ),
   ),
 )
+const reviewPageSet = computed(() => new Set((detail.value?.reviewFlags ?? []).map((r) => r.page)))
+const activeWatchTimers = new Set<number>()
+
+function scopeActionLabel(kind: JobKind): string {
+  if (!isBatchScope.value) return kindLabel(kind)
+  const n = batchChapterCount.value
+  if (kind.id === 'full') return `一键生成 ${n} 章`
+  if (kind.id === 'notes') return `生成 ${n} 章讲稿`
+  if (kind.id === 'media') return `生成 ${n} 章音视频`
+  if (kind.id === 'video') return `合成 ${n} 章视频`
+  return `全课程${kindLabel(kind)}`
+}
 
 onMounted(() => {
   // 有任务在跑时每 1.5 秒刷一次进度（进度来自进程日志，只能轮询）
@@ -568,6 +596,8 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   if (pollTimer) window.clearInterval(pollTimer)
+  for (const tid of activeWatchTimers) window.clearInterval(tid)
+  activeWatchTimers.clear()
   window.clearTimeout(saveSettingsTimer)
   window.removeEventListener('keydown', onPreviewKeydown)
 })
@@ -672,18 +702,35 @@ async function startJob(kind: JobKind, batchGroupId = '') {
 
   if (kind.id === 'render' || kind.id === 'dry-run' || kind.id === 'notes' || kind.id === 'full') {
     await live.loadJobKinds()
-    payload.ppt = jobPpt.value.trim() || knownSource.value || live.source?.zip || ''
-    if (!payload.ppt && !isBatch) {
-      ElMessage.warning('请填写课件路径')
-      pendingKind.value = ''
-      return
-    }
-    if (String(payload.ppt).toLowerCase().endsWith('.zip')) payload.chapter = jobChapter.value
-    // 已经出过图的课用缓存，不需要渲染引擎；一页图都没有（或显式点渲染）时才要先检查渲染引擎
-    const rendered = kind.id !== 'render' && live.detail?.pageRows?.some((r) => r.hasImage)
-    if (!rendered && payload.ppt && !(await ensureRenderer(kind.id, String(payload.ppt)))) {
-      pendingKind.value = ''
-      return
+    if (isBatch) {
+      const chapters = batchGroup.value?.chapters ?? []
+      const hasUnrendered = chapters.some((ch) => !ch.summary || !ch.summary.pages)
+      const probePpt =
+        chapters.find((ch) => /\.pptx?$/i.test(ch.imported?.path || live.jobSources[ch.id] || ''))?.imported?.path ||
+        chapters
+          .map((ch) => ch.imported?.path || live.jobSources[ch.id] || '')
+          .find((p) => /\.pptx?$/i.test(p)) ||
+        live.source?.zip ||
+        ''
+      if (live.source?.zip) payload.ppt = live.source.zip
+      if (hasUnrendered && probePpt && !(await ensureRenderer(kind.id, probePpt))) {
+        pendingKind.value = ''
+        return
+      }
+    } else {
+      payload.ppt = jobPpt.value.trim() || knownSource.value || live.source?.zip || ''
+      if (!payload.ppt) {
+        ElMessage.warning('请填写课件路径')
+        pendingKind.value = ''
+        return
+      }
+      if (String(payload.ppt).toLowerCase().endsWith('.zip')) payload.chapter = jobChapter.value
+      // 已经出过图的课用缓存，不需要渲染引擎；一页图都没有（或显式点渲染）时才要先检查渲染引擎
+      const rendered = kind.id !== 'render' && live.detail?.pageRows?.some((r) => r.hasImage)
+      if (!rendered && payload.ppt && !(await ensureRenderer(kind.id, String(payload.ppt)))) {
+        pendingKind.value = ''
+        return
+      }
     }
   }
 
@@ -696,7 +743,7 @@ async function startJob(kind: JobKind, batchGroupId = '') {
     payload.qualityCheck = qualityCheck.value
     if (noResume.value) {
       payload.noResume = true
-    } else if (failedPagesCount.value > 0) {
+    } else if (!isBatch && failedPagesCount.value > 0) {
       // 界面上重新生成且存在上次失败页时，自动重跑失败页，同时复用已成功的页
       payload.retryFailed = true
     }
@@ -724,9 +771,11 @@ async function startJob(kind: JobKind, batchGroupId = '') {
       ElMessage.error(`启动失败：${live.error || '未知错误'}`)
       return
     }
-    const first = result.jobs[0]
-    ElMessage.success(`已开始：${result.total} 个章节任务`)
-    if (first) watchJobDone(first.id)
+    ElMessage.success(`已开始批量生成：共 ${result.total} 章`)
+    watchBatchDone(
+      result.jobs.map((j) => j.id),
+      kind.title,
+    )
   } else {
     const job = await live.startJob(payload as never)
     pendingKind.value = ''
@@ -762,6 +811,7 @@ function watchJobDone(id: string) {
     const done = live.jobs.find((j) => j.id === id)
     if (!done || done.status === 'running' || done.status === 'queued') return
     window.clearInterval(timer)
+    activeWatchTimers.delete(timer)
     if (done.status === 'done') {
       if (done.note && done.note.includes('失败')) {
         ElMessage.warning({ message: `${done.title}：${done.note}`, duration: 6000 })
@@ -771,7 +821,40 @@ function watchJobDone(id: string) {
     } else if (done.status === 'failed') ElMessage.error(`任务失败：${done.title}`)
     else ElMessage.warning(`任务已停止：${done.title}${done.note ? `（${done.note}）` : ''}`)
   }, 1500)
-  window.setTimeout(() => window.clearInterval(timer), 30 * 60 * 1000)
+  activeWatchTimers.add(timer)
+  window.setTimeout(() => {
+    window.clearInterval(timer)
+    activeWatchTimers.delete(timer)
+  }, 30 * 60 * 1000)
+}
+
+/** 盯住整批章节任务，全部结束时给一条汇总提示，而不是第一章跑完就误报结束 */
+function watchBatchDone(ids: string[], label: string) {
+  if (!ids.length) return
+  const idSet = new Set(ids)
+  const timer = window.setInterval(() => {
+    const matched = live.jobs.filter((j) => idSet.has(j.id))
+    if (matched.length < ids.length) return
+    if (matched.some((j) => j.status === 'running' || j.status === 'queued')) return
+    window.clearInterval(timer)
+    activeWatchTimers.delete(timer)
+    const okCount = matched.filter((j) => j.status === 'done').length
+    const failCount = matched.filter((j) => j.status === 'failed').length
+    const stopCount = matched.length - okCount - failCount
+    if (failCount === 0 && stopCount === 0) {
+      ElMessage.success(`批量${label}完成：共 ${okCount} 章`)
+    } else {
+      const parts = [`${okCount} 章完成`]
+      if (failCount) parts.push(`${failCount} 章失败`)
+      if (stopCount) parts.push(`${stopCount} 章已停止`)
+      ElMessage.warning(`批量${label}结束：${parts.join('，')}`)
+    }
+  }, 2000)
+  activeWatchTimers.add(timer)
+  window.setTimeout(() => {
+    window.clearInterval(timer)
+    activeWatchTimers.delete(timer)
+  }, 4 * 60 * 60 * 1000)
 }
 
 async function stopJob(id: string) {
@@ -932,11 +1015,13 @@ defineExpose({ scrollToGenerate })
             </span>
           </div>
           <div class="failed-nudge-actions">
-            <el-button size="small" @click="router.push('/settings')">检查模型设置</el-button>
+            <el-button v-if="providers.hasOwnKey" size="small" @click="router.push('/settings')">检查模型设置</el-button>
             <el-button
               size="small"
-              type="primary"
-              :disabled="!!live.activeJob"
+              type="danger"
+              plain
+              :disabled="!!live.activeJob || !providers.hasOwnKey"
+              :title="!providers.hasOwnKey ? '请先到「设置 → 模型服务」填写文本模型 API Key' : undefined"
               :loading="live.starting && pendingKind === 'notes'"
               @click="retryFailedPages"
             >
@@ -949,6 +1034,28 @@ defineExpose({ scrollToGenerate })
         <section id="sec-generate" ref="generateEl" class="ed-sec gen-anchor">
           <div class="sec-head">
             <h3>生成</h3>
+            <div v-if="batchChapterCount > 1" class="gen-scope" role="radiogroup" aria-label="生成范围">
+              <button
+                type="button"
+                class="gen-scope-btn"
+                :class="{ on: !isBatchScope }"
+                role="radio"
+                :aria-checked="!isBatchScope"
+                @click="genScope = 'chapter'"
+              >
+                仅本章
+              </button>
+              <button
+                type="button"
+                class="gen-scope-btn"
+                :class="{ on: isBatchScope }"
+                role="radio"
+                :aria-checked="isBatchScope"
+                @click="genScope = 'course'"
+              >
+                {{ batchScopeLabel }}
+              </button>
+            </div>
           </div>
 
           <div class="gen-row">
@@ -956,33 +1063,29 @@ defineExpose({ scrollToGenerate })
               v-for="kind in primaryGenKinds"
               :key="kind.id"
               size="small"
-              :type="kind.id === 'full' ? 'primary' : (isKindPaid(kind) || kind.id === 'video' ? 'primary' : 'default')"
-              :plain="kind.id !== 'full' && (isKindPaid(kind) || kind.id === 'video')"
-              :loading="live.starting && pendingKind === kind.id"
-              :disabled="!!live.activeJob || (kind.id === 'video' && !course.artifacts.audio) || (kind.id === 'media' && (!course.artifacts.speech && !course.artifacts.notes))"
-              :title="kindNote(kind)"
-              @click="startJob(kind)"
+              :type="kind.id === 'full' && providers.hasOwnKey ? 'primary' : (isKindPaid(kind) || kind.id === 'video' ? 'primary' : 'default')"
+              :plain="kind.id !== 'full' || !providers.hasOwnKey"
+              :loading="live.starting && pendingKind === (isBatchScope ? `batch:${kind.id}` : kind.id)"
+              :disabled="
+                !!live.activeJob ||
+                ((kind.id === 'full' || kind.id === 'notes') && !providers.hasOwnKey) ||
+                (kind.id === 'video' && (isBatchScope ? !batchHasAudio : !course.artifacts.audio)) ||
+                (kind.id === 'media' && (isBatchScope ? !batchHasSpeechOrNotes : !course.artifacts.speech && !course.artifacts.notes))
+              "
+              :title="
+                (kind.id === 'full' || kind.id === 'notes') && !providers.hasOwnKey
+                  ? '请先到「设置 → 模型服务」填写文本模型 API Key'
+                  : isBatchScope
+                    ? `对「${batchGroup?.name ?? '当前课程'}」中的全部 ${batchChapterCount} 个章节执行${kind.title}`
+                    : kindNote(kind)
+              "
+              @click="startJob(kind, isBatchScope ? batchGroupId : '')"
             >
               <AppIcon v-if="kind.id === 'full'" name="film" :size="13" />
               <AppIcon v-else-if="kind.id === 'notes'" name="pencil" :size="13" />
               <AppIcon v-else-if="kind.id === 'video' || kind.id === 'media'" name="monitor-play" :size="13" />
-              {{ kindLabel(kind) }}<em v-if="isKindPaid(kind)" class="paid">· 计费</em>
+              {{ scopeActionLabel(kind) }}<em v-if="isKindPaid(kind)" class="paid">· 计费</em>
             </el-button>
-            <template v-if="batchChapterCount > 1">
-              <el-button
-                v-for="kind in primaryGenKinds"
-                :key="`batch-${kind.id}`"
-                size="small"
-                type="primary"
-                plain
-                :loading="live.starting && pendingKind === `batch:${kind.id}`"
-                :disabled="!!live.activeJob || (kind.id === 'video' && !batchHasAudio) || (kind.id === 'media' && !batchHasSpeechOrNotes)"
-                :title="`对「${batchGroup?.name ?? '当前课程'}」中的 ${batchChapterCount} 个章节执行${kind.title}`"
-                @click="startJob(kind, batchGroupId)"
-              >
-                全课程{{ kind.id === 'full' ? '一键生成到视频' : kindLabel(kind) }}
-              </el-button>
-            </template>
             <button
               type="button"
               class="params-toggle"
@@ -1010,13 +1113,26 @@ defineExpose({ scrollToGenerate })
                 <span class="gf-lbl">章号</span>
                 <el-input-number v-model="jobChapter" :value-on-clear="1" :min="1" :max="99" size="small" controls-position="right" style="width: 88px" />
               </span>
-              <span class="gf-pair" title="短于此时长的知识点自动并入同节相邻知识点；设为 0 表示不合并">
+              <span class="gf-pair" title="默认按知识点切分微课；历史章节也可在此切换回按知识点">
+                <span class="gf-lbl">分段方式</span>
+                <el-select v-model="sectionLevel" size="small" style="width: 102px">
+                  <el-option :value="4" label="按知识点" />
+                  <el-option :value="2" label="按节" />
+                  <el-option :value="3" label="按小节" />
+                </el-select>
+              </span>
+              <span v-if="sectionLevel !== 4" class="gf-pair">
+                <span class="gf-lbl">整章目标时长</span>
+                <el-input-number v-model="targetMinutes" :value-on-clear="45" :min="5" :max="240" :step="5" size="small" controls-position="right" style="width: 86px" />
+                <span class="gf-unit">分钟</span>
+              </span>
+              <span v-if="sectionLevel === 4" class="gf-pair" title="短于此时长的知识点自动并入同节相邻知识点；设为 0 表示不合并">
                 <span class="gf-lbl">单知识点下限</span>
                 <el-input-number v-model="minKpMinutes" :value-on-clear="1" :min="0" :max="30" :step="0.5" size="small" controls-position="right" style="width: 86px" />
                 <span class="gf-unit">分钟</span>
               </span>
               <span class="gf-pair">
-                <span class="gf-lbl">单知识点上限</span>
+                <span class="gf-lbl">{{ sectionLevel === 4 ? '单知识点上限' : '单节上限' }}</span>
                 <el-input-number v-model="sectionMinutes" :value-on-clear="3" :min="0.5" :max="120" :step="0.5" size="small" controls-position="right" style="width: 86px" />
                 <span class="gf-unit">分钟</span>
               </span>
@@ -1049,9 +1165,9 @@ defineExpose({ scrollToGenerate })
                 <VoicePreviewButton :voice="voice" />
                 <span
                   v-if="isDefaultVoice"
-                  class="chip chip--outline"
+                  class="voice-default-tag"
                   title="新建或未单独指定音色的章节默认使用此音色"
-                >默认</span>
+                >当前默认</span>
                 <el-button
                   v-else
                   size="small"
@@ -1074,6 +1190,7 @@ defineExpose({ scrollToGenerate })
               </span>
               <span v-else class="chip chip--warn" :title="providers.ttsProblem">未配置语音合成</span>
               <span class="gf-checks">
+                <el-checkbox v-model="mergeChapterVideo" size="small" title="除各知识点独立微课外，额外拼出一份完整整章合集 MP4">同时合成整章合集视频</el-checkbox>
                 <el-checkbox v-model="noResume" size="small" title="忽略已有讲稿缓存，强制全部重新生成">忽略缓存重算</el-checkbox>
               </span>
             </div>
@@ -1126,7 +1243,7 @@ defineExpose({ scrollToGenerate })
         <section id="sec-exports" class="ed-sec">
           <div class="sec-head">
             <h3>输出文件</h3>
-            <span v-if="detail?.directory" class="sec-hint mono" :title="detail.directory">{{ detail.directory }}</span>
+            <span v-if="detail?.directory" class="sec-hint" :title="detail.directory">已保存在本机课程目录</span>
           </div>
           <div class="arts">
             <div v-for="a in artifacts" :key="a.name" class="art" :class="{ ok: a.ok }">
@@ -1174,8 +1291,8 @@ defineExpose({ scrollToGenerate })
                   v-if="kp.startPage && kp.videoUrl"
                   type="button"
                   class="kp-play-dot"
-                  :title="`查看课件第 ${kp.startPage} 页`"
-                  @click.stop="jumpToSlide(kp.startPage)"
+                  :title="`播放微课：${kp.title}（第 ${kp.startPage} 页）`"
+                  @click.stop="jumpToSlide(kp.startPage, true)"
                 >
                   <AppIcon name="play" :size="11" />
                 </button>
@@ -1302,10 +1419,12 @@ defineExpose({ scrollToGenerate })
             <el-table-column v-if="hasAnyVideo" label="时长" width="68">
               <template #default="{ row }">{{ formatDuration(row.seconds) }}</template>
             </el-table-column>
-            <el-table-column label="状态" width="136">
+            <el-table-column label="状态" width="144">
               <template #default="{ row }">
                 <span class="cell-chips">
-                  <span v-if="row.severe" class="chip chip--warn">超出 10% 以上</span>
+                  <span v-if="row.error" class="chip chip--danger" :title="row.error">生成失败</span>
+                  <span v-else-if="reviewPageSet.has(row.index)" class="chip chip--warn" title="该页存在需人工复核的条目，双击行进入编辑页查看">待复核</span>
+                  <span v-else-if="row.severe" class="chip chip--warn">超出 10% 以上</span>
                   <span v-else-if="row.over" class="chip chip--outline" title="超出字数上限 10% 以内，生成流程不做压缩">略超</span>
                   <span v-else class="chip chip--ok">正常</span>
                   <span v-if="row.usedVision" class="chip chip--outline">图像识别</span>
@@ -1777,6 +1896,41 @@ defineExpose({ scrollToGenerate })
 }
 
 /* ---------------------------------------------------------- 生成任务与参数 */
+
+.gen-scope {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-btn);
+  background: var(--bg-subtle);
+  gap: 2px;
+}
+
+.gen-scope-btn {
+  min-height: 24px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: calc(var(--r-btn) - 2px);
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  user-select: none;
+  transition: background-color var(--dur-fast), color var(--dur-fast);
+}
+
+.gen-scope-btn:hover {
+  color: var(--text-1);
+}
+
+.gen-scope-btn.on {
+  background: var(--bg-elevated);
+  color: var(--text-1);
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--text-1) 8%, transparent);
+}
 
 .gen-row {
   display: flex;
@@ -2823,5 +2977,21 @@ defineExpose({ scrollToGenerate })
 .minimap-dash.on {
   width: 22px;
   background: var(--accent);
+}
+.gen-tray .gen-form > .gf-pair:first-child .gf-lbl {
+  min-width: 56px;
+}
+
+.voice-default-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 6px;
+  height: 22px;
+  border-radius: var(--r-pill);
+  background: var(--bg-subtle);
+  color: var(--text-3);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
 }
 </style>

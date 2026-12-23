@@ -85,7 +85,7 @@ const testingTts = computed(
 )
 
 const URL_HINT = 'https://…/v1'
-const TTS_MODEL_HINT = '填写兼容 /audio/speech 的语音模型（如 glm-tts、tts-1）'
+const TTS_MODEL_HINT = '填写兼容标准语音合成接口的模型名（如 glm-tts、tts-1）'
 const urlDraft = ref('')
 
 watch(
@@ -339,7 +339,7 @@ defineExpose({ saveDraft })
     <div v-if="activeEngine === 'edge'" class="config-box">
       <div class="reuse-bar">
         <AppIcon name="circle-check" :size="15" />
-        <span class="reuse-txt">已启用微软免费语音（edge-tts）：无需 API Key 或模型地址，联网即可直接试听与合成配音。</span>
+        <span class="reuse-txt">已启用微软免费语音：无需 API Key 或接口地址，联网即可直接试听与合成配音</span>
       </div>
 
       <div v-if="voiceOptions.length" class="form-rows row-mt">
@@ -407,7 +407,7 @@ defineExpose({ saveDraft })
 
         <!-- 接口地址：独立语音服务商或 OpenAI 兼容网关可在此直接修改（如百炼工作空间专属域名） -->
         <div v-if="isOpenAiLikeTts || !isSharedWithLlm" class="form-row">
-          <label>Base URL</label>
+          <label>接口地址</label>
           <div class="form-ctrl">
             <el-input v-model="urlDraft" class="mono-input" :placeholder="URL_HINT" @change="setBaseUrl" />
           </div>
@@ -488,7 +488,7 @@ defineExpose({ saveDraft })
       <div v-if="!store.ttsReady" class="warn-line">
         <AppIcon name="triangle-alert" :size="14" />
         <span>
-          {{ store.ttsProblem }}；也可直接点选上方「微软免费语音（edge-tts）」免 Key 使用
+          {{ store.ttsProblem }}；也可直接点选上方「微软免费语音」免密钥使用
         </span>
       </div>
     </div>

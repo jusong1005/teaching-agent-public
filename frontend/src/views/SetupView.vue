@@ -11,7 +11,6 @@ import SectionCard from '@/components/SectionCard.vue'
 import TextVisionPanel from '@/components/TextVisionPanel.vue'
 import TtsConfigPanel from '@/components/TtsConfigPanel.vue'
 import { markSetupSeen } from '@/lib/setup'
-import { isMac } from '@/lib/desktop'
 import { SCRIPT_STYLE_OPTIONS, scriptStyleLabel } from '@/lib/scriptStyle'
 import { api, type ScriptStylePreset } from '@/api/client'
 import { useLiveStore } from '@/stores/live'
@@ -31,9 +30,7 @@ const steps = [
     title: '模型服务',
     desc: '独立配置文本视觉、语音与风格',
     kicker: '模型与密钥 · 分模块配置',
-    intro: isMac
-      ? '「文本与视觉」与「语音合成」分开配置、互不干扰；选定同一家服务商时自动复用密钥。API Key 经 macOS 钥匙串加密后仅保存在本机。'
-      : '「文本与视觉」与「语音合成」分开配置、互不干扰；选定同一家服务商时自动复用密钥。API Key 经 Windows 系统账户加密后仅保存在本机。',
+    intro: '按「文本与视觉」「语音合成」「讲稿风格」分步填写；选定同一家服务商时自动复用密钥。',
   },
   {
     no: 2,
@@ -122,6 +119,14 @@ function stepState(no: number): 'done' | 'skipped' | null {
   return no === 1 && missingParts.value.length ? 'skipped' : 'done'
 }
 
+async function goStep(target: number) {
+  if (target === step.value) return
+  if (step.value === 1 && target > 1) {
+    if (!(await saveDrafts())) return
+  }
+  step.value = target
+}
+
 async function next() {
   if (step.value === 1) {
     if (!(await saveDrafts())) return
@@ -194,7 +199,7 @@ onMounted(() => {
           class="step"
           :class="{ on: step === s.no, done: stepState(s.no) === 'done', skipped: stepState(s.no) === 'skipped' }"
           :title="stepState(s.no) === 'skipped' ? `已跳过：尚未配置${missingParts.join('和')}` : undefined"
-          @click="step = s.no"
+          @click="goStep(s.no)"
         >
           <span class="no">{{ stepState(s.no) === 'done' ? '✓' : stepState(s.no) === 'skipped' ? '!' : s.no }}</span>
           <span class="txt">
@@ -292,12 +297,12 @@ onMounted(() => {
                 <div class="done-txt">
                   <h4>{{ keyMissing || ttsMissing ? '基础配置已就绪，部分模型待补全' : '全部配置完成，随时开始制作微课' }}</h4>
                   <p v-if="keyMissing" class="skip-note">
-                    文本与视觉模型还没配置（跳过了 API Key）：可以先导入课件、看页面，生成讲义前到「设置 → 模型服务 → 文本与视觉」补上。
+                    文本与视觉模型还没配置（跳过了 API Key）：可以先导入课件、看页面，生成讲稿前到「设置 → 模型服务 → 文本与视觉」补上。
                   </p>
                   <p v-else-if="ttsMissing" class="skip-note">
-                    语音合成还没配置：可以先生成讲义和讲稿，生成音频前到「设置 → 模型服务 → 语音合成」补上或切为免 Key 的 edge-tts。
+                    语音合成还没配置：可以先生成讲稿，合成配音前到「设置 → 模型服务 → 语音合成」补上或切为免密钥的微软免费语音。
                   </p>
-                  <p v-else class="skip-note">设置完成。导入 PPT、PDF 或幻灯片图片后即可生成讲义、讲稿、音频和视频。</p>
+                  <p v-else class="skip-note">设置完成。导入 PPT、PDF 或幻灯片图片后即可生成讲稿、配音和微课视频。</p>
 
                   <div class="ready-pills">
                     <span class="chip" :class="keyMissing ? 'chip--warn' : 'chip--ok'">
@@ -314,7 +319,7 @@ onMounted(() => {
                         ttsMissing
                           ? '待配置'
                           : providerStore.ttsEngine === 'edge'
-                            ? '微软免费语音（edge-tts）'
+                            ? '微软免费语音'
                             : providerStore.ttsActiveName || '已就绪'
                       }}
                     </span>
@@ -326,8 +331,8 @@ onMounted(() => {
               </div>
 
               <div class="trial-actions">
-                <el-button type="primary" @click="router.push('/courses?focus=generate')">
-                  前往生成
+                <el-button type="primary" plain @click="router.push('/courses?focus=generate')">
+                  直接去生成课件
                 </el-button>
                 <el-button @click="step = 1">返回修改配置</el-button>
               </div>

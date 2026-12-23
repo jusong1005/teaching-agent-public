@@ -2,6 +2,7 @@
 /** 自绘标题栏：左侧品牌标识 + 历史前进后退 + 当前位置，右侧全局快速检索、任务进度、更新提示与主题快捷切换。 */
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { ElMessageBox } from 'element-plus'
 
 import AppIcon from '@/components/AppIcon.vue'
 import {
@@ -48,8 +49,8 @@ function goForward() {
 }
 
 function onHistoryKeydown(event: KeyboardEvent) {
-  const target = event.target as HTMLElement | null
-  if (target && target.closest('input, textarea, select, [contenteditable="true"]')) return
+  const target = event.target
+  if (target instanceof Element && target.closest('input, textarea, select, [contenteditable="true"]')) return
   const backHit = (event.altKey && !event.ctrlKey && !event.metaKey && event.key === 'ArrowLeft') || (isMac && event.metaKey && !event.altKey && event.key === '[')
   const fwdHit = (event.altKey && !event.ctrlKey && !event.metaKey && event.key === 'ArrowRight') || (isMac && event.metaKey && !event.altKey && event.key === ']')
   if (backHit && canBack.value) {
@@ -106,8 +107,19 @@ const where = computed(() => {
   return (route.meta.title as string) ?? ''
 })
 
-function onUpdateChipClick() {
+async function onUpdateChipClick() {
   if (updater.status === 'ready') {
+    if (live.scriptDirty || live.notesDirty) {
+      try {
+        await ElMessageBox.confirm(
+          '当前页面有未保存的讲义或讲稿修改，立即重启安装会丢失这些改动。',
+          '有未保存的修改',
+          { confirmButtonText: '放弃修改并重启', cancelButtonText: '返回保存', type: 'warning' },
+        )
+      } catch {
+        return
+      }
+    }
     updater.requestInstall()
   } else if (updater.status !== 'installing') {
     updater.dialogOpen = true
@@ -126,6 +138,16 @@ function onUpdateChipClick() {
     :data-tauri-drag-region="isDesktop || undefined"
   >
     <div class="brand" data-tauri-drag-region>
+      <button
+        v-if="!ui.showRail"
+        type="button"
+        class="nav-hist-btn"
+        title="显示左侧导航"
+        aria-label="显示左侧导航"
+        @click="ui.setShowRail(true)"
+      >
+        <AppIcon name="panel-left" :size="15" />
+      </button>
       <img class="mark" src="/logo.png" alt="" data-tauri-drag-region draggable="false" />
       <span class="app-name" data-tauri-drag-region>Lectio</span>
     </div>

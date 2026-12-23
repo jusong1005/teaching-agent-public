@@ -598,7 +598,13 @@ class JobRunner:
 
         with self._lock:
             jobs = sorted(self._jobs.values(), key=_sort_key)
-        picked = jobs if limit is None else jobs[:limit]
+        if limit is None:
+            picked = jobs
+        else:
+            # 进行中与排队中的任务全部保留，防止 20+ 章大课程批量排队时后续章节被硬截断而无法取消
+            active = [j for j in jobs if j.status in ("running", "queued")]
+            finished = [j for j in jobs if j.status not in ("running", "queued")]
+            picked = active + finished[: max(0, limit - len(active))] if len(active) < limit else active
         return [j.as_dict() for j in picked]
 
     def get(self, job_id: str) -> Job | None:
@@ -893,6 +899,122 @@ class JobRunner:
         self._save(job)
         self._dispatch_next()
         return job
+
+    def stop_all(self, reason: str = "manual") -> list[Job]:
+        """原子停止全部排队与运行中的任务：先清空等待队列，再终止运行中进程，绝不触发后续排队任务起跑。"""
+        now = time.time()
+        stopped: list[Job] = []
+        running_to_kill: list[Job] = []
+        with self._lock:
+            queued_jobs = list(self._queue)
+            self._queue.clear()
+            for job in queued_jobs:
+                if job.status == "queued":
+                    job.status = "stopped"
+                    job._stop_reason = reason
+                    job.started_at = now
+                    job.ended_at = now
+                    job.note = "已取消排队。"
+                    stopped.append(job)
+            for job in self._jobs.values():
+                if job.status == "queued":
+                    job.status = "stopped"
+                    job._stop_reason = reason
+                    job.started_at = now
+                    job.ended_at = now
+                    job.note = "已取消排队。"
+                    stopped.append(job)
+                elif job.status == "running":
+                    job.status = "stopped"
+                    job._stop_reason = reason
+                    job.note = "任务已停止。已完成的页面保留在缓存中，重新运行将继续。"
+                    stopped.append(job)
+                    running_to_kill.append(job)
+        for job in running_to_kill:
+            self._terminate(job)
+        for job in stopped:
+            self._save(job)
+        return stopped
+
+    def retry(self, job_id: str) -> Job:
+        """基于已结束（失败/停止/中断）任务的原参数重新发起一次任务，并默认保留断点续传避免重复计费。"""
+        old = self._jobs.get(job_id)
+        if old is None:
+            raise KeyError(job_id)
+        if old.status in ("running", "queued"):
+            raise ValueError("该任务正在运行或排队中，无需重试")
+        if not old.argv:
+            raise ValueError("该任务缺少启动参数，无法直接重试")
+
+        new_id = f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:4]}"
+        JOBS_DIR.mkdir(parents=True, exist_ok=True)
+        log_path = JOBS_DIR / f"{new_id}.log"
+
+        argv: list[str] = []
+        skip_next = False
+        has_run_id = False
+        for i, tok in enumerate(old.argv):
+            if skip_next:
+                skip_next = False
+                continue
+            if tok == "--no-resume":
+                # 重试默认复用已完成页面，避免整章重算重复扣费
+                continue
+            if tok == "--run-id":
+                argv += ["--run-id", new_id]
+                has_run_id = True
+                skip_next = True
+                continue
+            argv.append(tok)
+        if old.kind in COSTED_KINDS and not has_run_id:
+            argv += ["--run-id", new_id]
+
+        job = Job(
+            id=new_id,
+            kind=old.kind,
+            course_id=old.course_id,
+            argv=argv,
+            log_path=log_path,
+            budget_cny=old.budget_cny,
+        )
+        should_queue = False
+        with self._lock:
+            job.seq = max((j.seq for j in self._jobs.values()), default=0) + 1
+            self._jobs[new_id] = job
+            if old.kind in HEAVY_KINDS:
+                running_heavy = sum(
+                    1 for j in self._jobs.values()
+                    if j is not job and j.kind in HEAVY_KINDS and j.status == "running"
+                )
+                if running_heavy >= self.max_concurrent:
+                    should_queue = True
+                    job.status = "queued"
+                    job.note = "排队中，等待前序任务完成…"
+                    job.progress = {"stage": "排队中"}
+                    self._queue.append(job)
+
+        if should_queue:
+            self._save(job)
+            return job
+
+        self._launch(job)
+        return job
+
+    def clear_finished(self) -> int:
+        """清理所有已结束（成功/失败/已停止/已中断）的历史任务，保留进行中与排队中的任务。"""
+        with self._lock:
+            finished_ids = [
+                jid for jid, j in self._jobs.items()
+                if j.status not in ("running", "queued")
+            ]
+            for jid in finished_ids:
+                self._jobs.pop(jid, None)
+        if self.persist and finished_ids:
+            try:
+                store.delete_jobs(finished_ids)
+            except Exception:
+                pass
+        return len(finished_ids)
 
     def tail_log(self, job_id: str, lines: int = 40) -> list[str]:
         job = self._jobs.get(job_id)

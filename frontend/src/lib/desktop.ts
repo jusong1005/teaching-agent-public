@@ -322,7 +322,7 @@ export function guardFirstExport(handlers: {
   let busy = false
   const onClick = (event: MouseEvent) => {
     if (event.defaultPrevented || event.button !== 0 || exportDirCache) return
-    const link = (event.target as Element | null)?.closest('a[href]') as HTMLAnchorElement | null
+    const link = event.target instanceof Element ? (event.target.closest('a[href]') as HTMLAnchorElement | null) : null
     if (!link || !DOWNLOAD_LINK.test(link.href)) return
     event.preventDefault()
     if (busy) return

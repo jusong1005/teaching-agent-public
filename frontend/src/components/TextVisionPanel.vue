@@ -182,9 +182,10 @@ const effectiveVisionBanner = computed<ScopedTestOutcome | null>(() => {
 })
 
 const headerHint = computed(() => {
+  if (!props.title) return ''
   const p = selected.value
   if (!p) return ''
-  if (!p.keySet) return `${p.name} · 待配置 Key`
+  if (!p.keySet) return `${p.name} · 未配置 Key`
   if (splitVision.value && visionProvider.value && visionProvider.value.id !== p.id) {
     return `文本 ${p.name} · 视觉 ${visionProvider.value.name}`
   }
@@ -243,16 +244,22 @@ function onSplitVisionToggle(val: string | number | boolean) {
   }
 }
 
-async function setBaseUrl(id: string, draft: string, fallback: string, resetDraft: (v: string) => void) {
+async function setBaseUrl(
+  id: string,
+  draft: string,
+  fallback: string,
+  resetDraft: (v: string) => void,
+  opts: { skipConfirm?: boolean } = {},
+): Promise<boolean> {
   const url = draft.trim()
   if (!url) {
     resetDraft(fallback)
-    ElMessage.warning('Base URL 不能为空')
-    return
+    ElMessage.warning('接口地址不能为空')
+    return false
   }
-  if (url === fallback) return
+  if (url === fallback) return true
   const item = store.items.find((p) => p.id === id)
-  if (item?.keySet) {
+  if (item?.keySet && !opts.skipConfirm) {
     let originChanged = false
     try {
       originChanged = new URL(url).origin !== new URL(fallback).origin
@@ -262,19 +269,20 @@ async function setBaseUrl(id: string, draft: string, fallback: string, resetDraf
     if (originChanged) {
       try {
         await ElMessageBox.confirm(
-          '更换 Base URL 域名会清空该服务商已保存的 API Key，需要重新填写。确定更换吗？',
+          '更换接口地址域名会清空该服务商已保存的 API Key，需要重新填写。确定更换吗？',
           '更换接口地址',
           { confirmButtonText: '确定更换', cancelButtonText: '取消', type: 'warning' },
         )
       } catch {
         resetDraft(fallback)
-        return
+        return false
       }
     }
   }
   store.updateProvider(id, { baseUrl: url })
   if (id === textId.value) llmTested.value = null
   if (id === visionId.value) visionTested.value = null
+  return true
 }
 
 function setModel(id: string, field: 'textModel' | 'visionModel', value: unknown) {
@@ -314,6 +322,13 @@ async function saveAndTestMain() {
   if (!target) return
   const scope = splitVision.value ? 'text' : 'llm'
   llmTested.value = null
+  // 若接口地址已编辑但尚未失焦提交，先提交新地址再写入新 Key，避免失焦确认后把刚存的 Key 清空
+  if (urlDraft.value.trim() && urlDraft.value.trim() !== target.baseUrl) {
+    const ok = await setBaseUrl(target.id, urlDraft.value, target.baseUrl, (v) => (urlDraft.value = v), {
+      skipConfirm: Boolean(keyDraft.value.trim()),
+    })
+    if (!ok) return
+  }
   if (keyDraft.value.trim()) {
     const problem = await store.setKey(target.id, keyDraft.value, { scope })
     if (problem) {
@@ -485,7 +500,7 @@ defineExpose({ saveDraft, hasDraftKey })
       <div class="config-box-head">
         <b>{{ selected.name }} · {{ splitVision ? '文本模型配置' : '文本与视觉配置' }}</b>
         <span class="spacer" />
-        <el-button v-if="store.items.length > 1" size="small" text type="danger" @click="removeSelected">
+        <el-button v-if="store.items.length > 1" size="small" text class="del-provider-btn" @click="removeSelected">
           <AppIcon name="trash" :size="13" /> 删除服务商
         </el-button>
       </div>
@@ -520,7 +535,7 @@ defineExpose({ saveDraft, hasDraftKey })
               <span class="key-actions">
                 <el-button @click="keyVisible = !keyVisible">{{ keyVisible ? '隐藏' : '显示' }}</el-button>
                 <el-button v-if="selected.keySet" class="key-clear-btn" @click="clearMainKey">清除</el-button>
-                <el-button type="primary" :loading="testingMain" @click="saveAndTestMain">
+                <el-button type="primary" :loading="testingMain" @mousedown.prevent @click="saveAndTestMain">
                   {{ keyDraft.trim() || !selected.keySet ? '保存并测试' : splitVision ? '测试文本' : '测试连接' }}
                 </el-button>
               </span>
@@ -529,7 +544,7 @@ defineExpose({ saveDraft, hasDraftKey })
         </div>
 
         <div class="form-row">
-          <label>Base URL</label>
+          <label>接口地址</label>
           <div class="form-ctrl">
             <el-input
               v-model="urlDraft"
@@ -711,7 +726,7 @@ defineExpose({ saveDraft, hasDraftKey })
         </div>
 
         <div v-if="visionProvider.id !== textId" class="form-row">
-          <label>Base URL</label>
+          <label>接口地址</label>
           <div class="form-ctrl">
             <el-input
               v-model="visionUrlDraft"
@@ -785,9 +800,18 @@ defineExpose({ saveDraft, hasDraftKey })
 <style scoped>
 .panel-desc {
   margin: 0 0 12px;
+  max-width: 680px;
   color: var(--text-2);
   font-size: var(--fs-sm);
   line-height: 1.6;
+}
+
+.del-provider-btn {
+  color: var(--text-3);
+}
+
+.del-provider-btn:hover {
+  color: var(--danger);
 }
 
 .provider-list {
@@ -1059,9 +1083,10 @@ defineExpose({ saveDraft, hasDraftKey })
   display: flex;
   align-items: center;
   gap: 7px;
-  padding: 8px 12px;
-  border-radius: var(--r-panel);
-  background: var(--warn-bg);
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--warn) 26%, var(--border));
+  border-radius: var(--r-btn);
+  background: var(--warn-weak);
   color: var(--warn);
   font-size: var(--fs-sm);
 }

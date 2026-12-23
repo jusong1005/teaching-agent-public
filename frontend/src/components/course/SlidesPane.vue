@@ -647,6 +647,42 @@ const needsGeneration = computed(() => {
   return !a.speech && !a.notes && !a.speechDir && !hasVideo.value
 })
 
+const courseGroupForBatch = computed(() => live.currentGroup)
+const courseBatchCount = computed(() => courseGroupForBatch.value?.chapters.length ?? 0)
+
+async function startCourseBatchGen(kind: 'notes' | 'full') {
+  const group = courseGroupForBatch.value
+  if (!group || group.chapters.length <= 1 || startingGen.value) return
+  if (!providers.hasOwnKey) {
+    ElMessage.warning('请先到「设置 → 模型服务」填写文本模型 API Key')
+    return
+  }
+  if (kind === 'full' && providers.ttsProblem) {
+    ElMessage.warning(`${providers.ttsProblem}，请先在「设置 → 模型服务」中配置语音合成`)
+    return
+  }
+  const label = kind === 'full' ? '一键生成到视频' : '生成讲稿'
+  startingGen.value = kind
+  try {
+    const res = await live.startBatchJob(group.id, {
+      kind,
+      sectionLevel: 4,
+      sectionMinutes: 3,
+      minKpMinutes: kind === 'full' ? 1 : undefined,
+      qualityCheck: false,
+      voice: kind === 'full' ? providers.defaultVoice : undefined,
+      noChapterVideo: kind === 'full' ? true : undefined,
+    })
+    if (res) {
+      ElMessage.success(`已为「${group.name}」的 ${res.total} 个章节排队执行「${label}」`)
+    } else {
+      ElMessage.error(`启动失败：${live.error || '未知错误'}`)
+    }
+  } finally {
+    startingGen.value = ''
+  }
+}
+
 async function startChapterGen(kind: 'notes' | 'full') {
   const id = chapterId.value
   if (!id || startingGen.value || (chapterJob.value && chapterJob.value.kind !== 'render')) return
@@ -917,13 +953,20 @@ async function enterChapter() {
   panel.value = 'notes'
   autoTextPanel.value = false
   if (!rows.value.length) return
+  const hadRemembered = lastPage.has(chapterId.value)
   const remembered = lastPage.get(chapterId.value) ?? rows.value[0].index
   let initialPage = rows.value.some((r) => r.index === remembered) ? remembered : rows.value[0].index
   let initialKv: KnowledgeVideo | null = null
   if (knowledgeVideos.value.length > 0 && !userChoseSlides.value) {
-    initialKv = knowledgeVideos.value.find((v) => v.pages.includes(initialPage)) ?? knowledgeVideos.value[0]
-    if (initialKv.pages.length && !initialKv.pages.includes(initialPage)) {
-      initialPage = initialKv.pages[0]
+    const matchingKv = knowledgeVideos.value.find((v) => v.pages.includes(initialPage)) ?? null
+    if (matchingKv) {
+      initialKv = matchingKv
+    } else if (!hadRemembered) {
+      // 首次进章时切到第 1 段微课首屏；从编辑页改完封面/尾页返回时保留原页图，不强跳走
+      initialKv = knowledgeVideos.value[0]
+      if (initialKv.pages.length) initialPage = initialKv.pages[0]
+    } else {
+      userChoseSlides.value = true
     }
   }
   await show(initialPage)
@@ -1269,12 +1312,7 @@ onBeforeUnmount(() => {
               </button>
             </div>
 
-            <div v-else-if="chapterJob && chapterJob.kind !== 'render'" class="kvb-gen-strip">
-              <span class="chip chip--accent">{{ chapterJob.title }}</span>
-              <span class="kvb-gen-stage num">{{ chapterJob.progress.stage || '进行中' }} · {{ Math.round(chapterJob.progress.percent ?? 0) }}%</span>
-            </div>
-
-            <div v-else-if="needsGeneration" class="kvb-gen-strip">
+            <div v-else-if="needsGeneration && (!chapterJob || chapterJob.kind === 'render')" class="kvb-gen-strip">
               <span class="kvb-unready">尚未生成讲稿</span>
               <el-button
                 size="small"
@@ -1282,7 +1320,7 @@ onBeforeUnmount(() => {
                 :disabled="Boolean(startingGen)"
                 @click="startChapterGen('notes')"
               >
-                <AppIcon name="wand" :size="13" /> 生成讲稿<em class="paid">计费</em>
+                <AppIcon name="wand" :size="13" /> 生成本章讲稿<em class="paid">计费</em>
               </el-button>
               <el-button
                 size="small"
@@ -1291,8 +1329,28 @@ onBeforeUnmount(() => {
                 :disabled="Boolean(startingGen)"
                 @click="startChapterGen('full')"
               >
-                <AppIcon name="film" :size="13" /> 一键生成到视频<em class="paid">计费</em>
+                <AppIcon name="film" :size="13" /> 一键生成本章视频<em class="paid">计费</em>
               </el-button>
+              <el-dropdown
+                v-if="courseBatchCount > 1"
+                trigger="click"
+                @command="(cmd: string) => startCourseBatchGen(cmd as 'notes' | 'full')"
+              >
+                <el-button size="small" :disabled="Boolean(startingGen)">
+                  全课程（{{ courseBatchCount }} 章）<AppIcon name="chevron-down" :size="12" style="margin-left: 3px" />
+                </el-button>
+                <template #dropdown>
+                  <el-dropdown-menu>
+                    <el-dropdown-item command="notes">生成全课程讲稿 · 计费</el-dropdown-item>
+                    <el-dropdown-item command="full">一键生成全课程视频 · 计费</el-dropdown-item>
+                  </el-dropdown-menu>
+                </template>
+              </el-dropdown>
+            </div>
+
+            <div v-if="chapterJob && chapterJob.kind !== 'render'" class="kvb-gen-strip">
+              <span class="chip chip--accent">{{ chapterJob.title }}</span>
+              <span class="kvb-gen-stage num">{{ chapterJob.progress.stage || '进行中' }} · {{ Math.round(chapterJob.progress.percent ?? 0) }}%</span>
             </div>
 
             <span v-if="knowledgeVideos.length || !kpNavItems.length" class="kvb-spacer" />
@@ -1425,9 +1483,6 @@ onBeforeUnmount(() => {
                 </div>
               </div>
             </div>
-            <button v-if="videoOn" type="button" class="back" @click="switchMode('slides')">
-              <AppIcon name="x" :size="13" /> 切回课件页图
-            </button>
           </div>
 
           <div v-if="cue && !burned" class="cue">{{ cue.text }}</div>
@@ -1483,7 +1538,7 @@ onBeforeUnmount(() => {
             <span v-if="!videoOn && (playing || currentTime)" class="ctrl-time mono num">
               {{ formatDuration(Math.max(0, pageTime)) }} / {{ formatDuration(pageSeconds) }}
             </span>
-            <el-button size="small" @click="openEditor">
+            <el-button v-if="activeDrawer !== 'notes'" size="small" @click="openEditor">
               <AppIcon name="pencil" :size="13" /> 编辑讲稿
             </el-button>
           </div>

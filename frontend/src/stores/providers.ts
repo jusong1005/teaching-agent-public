@@ -131,8 +131,10 @@ export const useProviderStore = defineStore('providers', {
     configured(state): ProviderConfig[] {
       return state.items.filter((p) => p.keySet)
     },
-    /** 老师填过 Key 没有。没有 Key 就跑不了任何要调模型的环节（界面据此提示去设置页）。 */
-    hasOwnKey(): boolean {
+    /** 文本模型是否已配置 Key。若已明确选定文本服务商（如 DeepSeek），必须以该服务商为准，避免仅配了语音 Key 时误判文本就绪。 */
+    hasOwnKey(state): boolean {
+      const assigned = state.items.find((p) => p.id === state.roles.text)
+      if (assigned) return Boolean(assigned.keySet)
       return this.configured.length > 0
     },
     textProvider(state): ProviderConfig | undefined {

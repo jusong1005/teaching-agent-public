@@ -147,10 +147,11 @@ const providerItems = computed<SettingItem[]>(() => {
     : '未配置文本模型'
   const textStatus: SettingItem['status'] = tp?.keySet ? (providers.hasVision ? 'done' : 'pending') : 'failed'
 
+  const shortProviderName = (name: string) => name.replace(/\s*[（(][^）)]*[）)]\s*/g, '').trim() || name
   const ttsHint = providers.ttsReady
     ? providers.ttsActiveSummary || providers.ttsActiveName
     : providers.ttsProvider
-      ? `${providers.ttsProvider.name} · 未配置 Key`
+      ? `${shortProviderName(providers.ttsProvider.name)} · 未配置 Key`
       : '未配置语音合成'
 
   return [
@@ -170,8 +171,8 @@ const providerItems = computed<SettingItem[]>(() => {
       id: 'voice-clone',
       name: '我的声音',
       hint: providers.clonedVoices.length
-        ? `已复刻 ${providers.clonedVoices.length} 个专属音色`
-        : '录制或上传 10~20 秒人声，用自己的声音合成微课',
+        ? `已复刻 ${providers.clonedVoices.length} 个音色`
+        : '未录制',
       status: providers.clonedVoices.length ? 'done' : 'pending',
     },
     {
@@ -422,8 +423,13 @@ watch(
 )
 
 function onExercisePresetChange(val: ExerciseStylePreset) {
+  const prevDefault = exerciseStylePrompt(exerciseStylePreset.value).trim()
+  const cur = exerciseCustomDraft.value.trim()
   exerciseStylePreset.value = val
-  exerciseCustomDraft.value = exerciseStylePrompt(val)
+  // 仅当自定义栏里还是旧预设默认文案时清空，保留教师手写的额外命题要求
+  if (cur && cur === prevDefault) {
+    exerciseCustomDraft.value = ''
+  }
 }
 
 async function saveExerciseStyle() {
@@ -450,8 +456,8 @@ const globalShortcuts = [
 ]
 const editorShortcuts = [
   { k: ['← →'], what: '切换上一页、下一页' },
-  { k: [modKey, 'S'], what: '保存讲义或讲稿' },
-  { k: [modKey, isMac ? '↩' : 'Enter'], what: '重新合成本页' },
+  { k: [modKey, 'S'], what: '保存讲稿' },
+  { k: [modKey, isMac ? '↩' : 'Enter'], what: '重新合成本页音视频' },
   { k: [modKey, isMac ? '⇧' : 'Shift', 'V'], what: '重新生成视频' },
 ]
 </script>
@@ -517,7 +523,7 @@ const editorShortcuts = [
         <div class="detail-inner body">
           <!-- 模型服务：文本与视觉、语音合成彻底分离 -->
           <template v-if="activeCategory === 'provider'">
-            <TextVisionPanel v-if="activeItem === 'text-vision'" :show-exercise-thinking="true" />
+            <TextVisionPanel v-if="activeItem === 'text-vision'" title="" :show-exercise-thinking="true" />
 
             <TtsConfigPanel
               v-else-if="activeItem === 'tts'"
@@ -556,7 +562,7 @@ const editorShortcuts = [
                 <div v-if="providers.ttsEngine !== 'qwen' || !providers.ttsReady" class="vc-notice">
                   <AppIcon name="info" :size="15" />
                   <span>
-                    声音复刻当前依托阿里云百炼（<code>qwen-audio-3.1-tts-flash</code>）。请先在左侧「语音合成」中选用阿里云百炼并配置有效 API Key。
+                    声音复刻当前使用阿里云百炼千问语音服务。请先在左侧「语音合成」中选用阿里云百炼并配置有效 API Key。
                   </span>
                   <el-button size="small" plain @click="activeItem = 'tts'">前往语音合成</el-button>
                 </div>
@@ -707,7 +713,7 @@ const editorShortcuts = [
                       <el-button v-if="exerciseCustomDraft" size="small" :disabled="savingExerciseStyle" @click="clearExerciseCustomStyle">
                         清空自定义
                       </el-button>
-                      <span class="muted">系统仍会严格保留 JSON 结构、题干自包含与学习通导出规范</span>
+                      <span class="muted">系统仍会严格保留标准题库格式、题干自包含与学习通导出规范</span>
                     </div>
                   </div>
                 </div>
@@ -855,11 +861,15 @@ const editorShortcuts = [
             <div class="setting-card card">
               <div class="section-intro row-intro">
                 <b>工作区布局</b>
-                <span>控制全局左侧导航栏的显隐</span>
+                <span>控制全局左侧导航栏显隐与初始设置向导</span>
               </div>
               <div class="kv">
                 <span>左侧导航</span>
                 <el-switch :model-value="railOn" size="small" @update:model-value="toggleRail" />
+              </div>
+              <div class="kv">
+                <span>初始设置向导</span>
+                <el-button size="small" @click="$router.push('/setup')">重新打开引导</el-button>
               </div>
             </div>
           </template>
@@ -883,8 +893,8 @@ const editorShortcuts = [
             </div>
             <div class="setting-card card">
               <div class="section-intro row-intro">
-                <b>课件与讲义快捷键</b>
-                <span>在课件预览与讲义编辑器中翻页、保存与触发合成</span>
+                <b>课件与讲稿快捷键</b>
+                <span>在课件预览与讲稿编辑器中翻页、保存与触发合成</span>
               </div>
               <div v-for="row in editorShortcuts" :key="row.what" class="kv keys">
                 <span>{{ row.what }}</span>

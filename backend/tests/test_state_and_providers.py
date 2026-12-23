@@ -1030,6 +1030,23 @@ class TestProviderListModels(StateTestCase):
         self.assertEqual(r.get_json()["models"], ["deepseek-flash", "qwen3-vl-plus", "qwen4-max"])
         self.assertEqual(client.get("/api/settings/providers/no-such/models").status_code, 404)
 
+    def test_tts_only_key_never_falls_back_for_text(self):
+        ali = {"id": "ali", "name": "阿里云百炼", "baseUrl": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+               "textModel": "qwen-plus", "visionModel": "", "thinking": "off"}
+        providers.sync([DEEPSEEK, ali], {"text": "ds", "vision": "ds", "tts": "ali"})
+        providers.set_key("ali", SECRET)
+        # 文本分工指向 ds（未填 Key），ali 仅担任语音：resolve 不得静默挪用 ali 的语音 Key 跑文本模型
+        self.assertEqual(providers.resolve().api_key, "")
+
+    def test_exercise_style_block_deduplicates_preset_instruction(self):
+        preset_inst = providers.EXERCISE_STYLE_PRESETS["practical"]["instruction"]
+        block = providers.exercise_style_block(preset="practical", custom_prompt=preset_inst)
+        self.assertEqual(block.count(preset_inst), 1)
+        edited = f"{preset_inst}\n额外要求：尽量结合临床案例"
+        block2 = providers.exercise_style_block(preset="practical", custom_prompt=edited)
+        self.assertEqual(block2.count(preset_inst), 1)
+        self.assertIn("结合临床案例", block2)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

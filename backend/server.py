@@ -81,7 +81,7 @@ from jobs import _load_sources as _job_sources  # noqa: E402
 # ---------------------------------------------------------------- 常量
 
 #: 与 pyproject.toml 的 version 保持一致（桌面壳用它判断要不要提示"后端要重启"）
-__version__ = "0.3.18"
+__version__ = "0.3.19"
 SERVICE = "lectio"
 DEFAULT_PORT = 8765
 STARTED_AT = time.time()
@@ -1761,8 +1761,11 @@ def import_courseware_images():
 
     target = _pack_images_to_pdf(items, chapter_name)
     course_id, new_course = _import_destination(request.form)
-    payload = _imported_payload(target)
-    payload["catalogCourse"] = _file_into_catalog([target.stem], course_id, new_course)
+    chapter_ids = _prepare_catalog_chapters([target.stem], course_id, new_course)
+    actual = _imported_file_for_chapter(chapter_ids[0]) or target
+    payload = _imported_payload(actual)
+    payload["chapterId"] = chapter_ids[0]
+    payload["catalogCourse"] = _file_into_catalog(chapter_ids, course_id, new_course, prepared=True)
     return jsonify(payload), 201
 
 
@@ -1847,15 +1850,22 @@ def _prepare_catalog_chapters(chapters: list[str], course_id: str, new_course: s
         return []
     existing_courses = catalog.listing(()).get("courses", [])
     known_courses = {c["id"] for c in existing_courses}
-    existing_names = {str(c.get("name") or "") for c in existing_courses}
+    owner_names = {c["id"]: str(c.get("name") or "") for c in existing_courses}
     target_exists = bool(course_id and course_id in known_courses)
-    # 同一个压缩包重复导入时，沿用既有的同名课程和课件，保持导入接口幂等。
-    # 新课程名明确不同，才需要为已归属的章节复制源文件。
-    force_new_course = bool(new_course and not target_exists and new_course not in existing_names)
     prepared: list[str] = []
     for chapter_id in chapters:
         owner = catalog.course_of_chapter(chapter_id)
-        needs_copy = bool(owner and ((target_exists and owner != course_id) or force_new_course))
+        if not owner:
+            needs_copy = False
+        elif target_exists:
+            needs_copy = owner != course_id
+        elif new_course:
+            # 同一个压缩包重复导入时，沿用既有的同名课程和课件，保持导入接口幂等。
+            # 目标新课程名与原归属课程不同，才为已归属章节复制独立源文件。
+            needs_copy = owner_names.get(owner) != new_course
+        else:
+            # 已归属某门课程的课件再次导入到「未归类」时，同样建立独立副本避免串课。
+            needs_copy = True
         prepared.append(_clone_imported_chapter(chapter_id) if needs_copy else chapter_id)
     return prepared
 
@@ -2004,11 +2014,9 @@ def _import_response(target: Path, name: str, course_id: str = "", new_course: s
     按包名新建一门课程，包里的每个 PPT 是其中一章：老师打一个包通常就是一门课。
     """
     if not _archive_ext(target.name):
-        _read_pages_on_import(target)
         chapter_ids = _prepare_catalog_chapters([target.stem], course_id, new_course)
         actual = _imported_file_for_chapter(chapter_ids[0]) or target
-        if actual.resolve() != target.resolve():
-            _read_pages_on_import(actual)
+        _read_pages_on_import(actual)
         payload = _imported_payload(actual)
         payload["chapterId"] = chapter_ids[0]
         payload["catalogCourse"] = _file_into_catalog(
@@ -2017,16 +2025,13 @@ def _import_response(target: Path, name: str, course_id: str = "", new_course: s
         return jsonify(payload), 201
     size_bytes = target.stat().st_size
     expanded = _expand_zip(target, name)
-    for item in expanded:
-        _read_pages_on_import(item)
     archive_name = name[: -len(_archive_ext(name))] if _archive_ext(name) else Path(name).stem
     destination_name = new_course or (archive_name.strip() or "未命名课程")[: catalog.NAME_LIMIT]
     chapter_ids = _prepare_catalog_chapters([p.stem for p in expanded], course_id, destination_name)
     actual_files = [_imported_file_for_chapter(chapter_id) or p
                     for chapter_id, p in zip(chapter_ids, expanded)]
-    for item, original in zip(actual_files, expanded):
-        if item.resolve() != original.resolve():
-            _read_pages_on_import(item)
+    for item in actual_files:
+        _read_pages_on_import(item)
     files = [_imported_payload(p) for p in actual_files]
     for payload, chapter_id in zip(files, chapter_ids):
         payload["chapterId"] = chapter_id
@@ -2076,8 +2081,11 @@ def import_local_courseware():
         chapter_name = str(body.get("chapterName") or "").strip() or source.stem
         target = _pack_images_to_pdf([(source.name, content)], chapter_name)
         course_id, new_course = _import_destination(body)
-        payload = _imported_payload(target)
-        payload["catalogCourse"] = _file_into_catalog([target.stem], course_id, new_course)
+        chapter_ids = _prepare_catalog_chapters([target.stem], course_id, new_course)
+        actual = _imported_file_for_chapter(chapter_ids[0]) or target
+        payload = _imported_payload(actual)
+        payload["chapterId"] = chapter_ids[0]
+        payload["catalogCourse"] = _file_into_catalog(chapter_ids, course_id, new_course, prepared=True)
         return jsonify(payload), 201
     if not (source.name.lower().endswith(SLIDE_EXTS) or _archive_ext(source.name)):
         suffix = source.suffix.lower()
@@ -2137,8 +2145,11 @@ def import_local_images():
 
     target = _pack_images_to_pdf(items, chapter_name)
     course_id, new_course = _import_destination(body)
-    payload = _imported_payload(target)
-    payload["catalogCourse"] = _file_into_catalog([target.stem], course_id, new_course)
+    chapter_ids = _prepare_catalog_chapters([target.stem], course_id, new_course)
+    actual = _imported_file_for_chapter(chapter_ids[0]) or target
+    payload = _imported_payload(actual)
+    payload["chapterId"] = chapter_ids[0]
+    payload["catalogCourse"] = _file_into_catalog(chapter_ids, course_id, new_course, prepared=True)
     return jsonify(payload), 201
 
 
@@ -2414,8 +2425,9 @@ def _course_scope_dirs(course_id: str, directory: Path, scope: str) -> tuple[str
     """按 `scope` 返回 `(导出的根名称, [(章名, 产物目录), ...])`。"""
     title = directory.name
     if scope == "course":
+        listing = catalog.listing(_chapter_ids())
         group = next(
-            (g for g in catalog.listing(_chapter_ids()).get("courses", [])
+            (g for g in listing.get("courses", [])
              if course_id in (g.get("chapters") or [])),
             None,
         )
@@ -2428,6 +2440,15 @@ def _course_scope_dirs(course_id: str, directory: Path, scope: str) -> tuple[str
             ]
             if dirs:
                 return root_title, dirs
+        unassigned = listing.get("unassigned") or []
+        if course_id in unassigned:
+            dirs = [
+                (cid, paths.DEFAULT_OUT_DIR / cid)
+                for cid in unassigned
+                if (paths.DEFAULT_OUT_DIR / cid).is_dir()
+            ]
+            if dirs:
+                return "未归类", dirs
     return title, [(title, directory)]
 
 
@@ -2796,10 +2817,46 @@ def job_kinds():
 @app.get("/api/jobs")
 def jobs_list():
     return jsonify({
-        "jobs": runner.list(),
+        "jobs": runner.list(limit=100),
         "pendingRenders": _pending_renders(),
         "pendingRenderCourses": _pending_render_courses(),
     })
+
+
+@app.post("/api/jobs/stop-all")
+def jobs_stop_all():
+    """一键停止全部运行中与排队中的任务，同时清空尚未开始的后台自动渲染队列。"""
+    with _render_lock:
+        _render_pending.clear()
+    stopped = runner.stop_all(reason="manual")
+    return jsonify({
+        "ok": True,
+        "stopped": len(stopped),
+        "jobs": runner.list(limit=100),
+    })
+
+
+@app.post("/api/jobs/clear")
+def jobs_clear_finished():
+    """清理已结束的历史任务记录（保留进行中与排队中任务）。"""
+    cleared = runner.clear_finished()
+    return jsonify({
+        "ok": True,
+        "cleared": cleared,
+        "jobs": runner.list(limit=100),
+    })
+
+
+@app.post("/api/jobs/<job_id>/retry")
+def job_retry(job_id: str):
+    """按原任务参数重试失败或已停止的任务（默认断点续传复用已完成页）。"""
+    try:
+        job = runner.retry(job_id)
+    except KeyError:
+        abort(404, description=f"没有这个任务：{job_id}")
+    except ValueError as exc:
+        abort(400, description=str(exc))
+    return jsonify(job.as_dict()), 202
 
 
 @app.get("/api/jobs/<job_id>")
@@ -2969,10 +3026,9 @@ def jobs_batch_start():
         for chapter_id in chapter_ids:
             if not _course_busy(chapter_id):
                 continue
-            # Importing a chapter may have queued an automatic render. Keep
-            # the single-chapter behavior here and let notes/full take over
-            # that render slot before rejecting the whole batch.
-            if kind in ("notes", "full") and _preempt_render_job(chapter_id) and not _course_busy(chapter_id):
+            # 先确认没有非自动渲染的真实任务在跑，避免前面停了某章渲染、后面又因另一章冲突整批拒掉。
+            running = _running_jobs(chapter_id)
+            if kind in ("notes", "full") and running and all(j.get("kind") == "render" for j in running):
                 continue
             busy = chapter_id
             break
@@ -3426,6 +3482,7 @@ def tts_preview():
     response = Response(bytes(audio), mimetype="audio/mpeg")
     response.headers["X-Lectio-TTS-Voice"] = voice
     response.headers["X-Lectio-TTS-Bytes"] = str(len(audio))
+    response.headers["Cache-Control"] = "no-store"
     return response
 
 
@@ -3612,15 +3669,27 @@ def _delete_chapter_artifacts(
     }
 
 
+def _protected_sources_for(exclude_chapters: set[str]) -> set[str]:
+    """收集未被本次删除的其它章节仍在引用的导入源文件路径，避免误删共享源文件。"""
+    protected: set[str] = set()
+    for other_id in _chapter_ids() - exclude_chapters:
+        for source in _imported_sources(other_id):
+            protected.add(_path_key(source))
+    return protected
+
+
 @app.post("/api/courses/<path:course_id>/delete")
 def delete_course(course_id: str):
     """把一章移进 `.work/trash/`，并连同独占的导入源文件一起移走。"""
     directory = _course_dir_or_404(course_id)
     if _course_busy(directory.name):
-        abort(409, description="这门课有任务正在运行，结束后再删除")
+        running = _running_jobs(directory.name)
+        if not (running and all(j.get("kind") == "render" for j in running) and _preempt_render_job(directory.name)):
+            abort(409, description="这门课有任务正在运行，结束后再删除")
     _drop_pending_render(directory.name)
+    protected_sources = _protected_sources_for({directory.name})
     try:
-        result = _delete_chapter_artifacts(directory.name)
+        result = _delete_chapter_artifacts(directory.name, protected_sources=protected_sources)
     except OSError as exc:
         abort(409, description=f"删除失败，文件可能正被占用：{_short(str(exc), 100)}")
     return jsonify({"ok": True, **result})
@@ -3634,17 +3703,21 @@ def catalog_delete_cascade(course_id: str):
     if course is None:
         abort(404, description="没有这门课程")
     chapter_ids = [str(chapter_id) for chapter_id in course.get("chapters") or []]
-    busy = next((chapter_id for chapter_id in chapter_ids if _course_busy(chapter_id)), None)
-    if busy:
-        abort(409, description=f"章节「{busy}」有任务正在运行，结束后再删除")
+    # 先整体检查是否有非自动渲染任务在运行，避免停了某章渲染又因另一章阻塞而失败。
+    for chapter_id in chapter_ids:
+        if not _course_busy(chapter_id):
+            continue
+        running = _running_jobs(chapter_id)
+        if running and all(j.get("kind") == "render" for j in running):
+            continue
+        abort(409, description=f"章节「{chapter_id}」有任务正在运行，结束后再删除")
+
+    for chapter_id in chapter_ids:
+        _preempt_render_job(chapter_id)
 
     # 同一个源文件可能被旧版本的源映射重复引用。只有没有被课程外章节
     # 引用的文件才会随本次级联删除移走。
-    chapter_set = set(chapter_ids)
-    protected_sources: set[str] = set()
-    for other_id in _chapter_ids() - chapter_set:
-        for source in _imported_sources(other_id):
-            protected_sources.add(_path_key(source))
+    protected_sources = _protected_sources_for(set(chapter_ids))
 
     deleted: list[dict[str, Any]] = []
     failures: list[dict[str, str]] = []
@@ -3665,10 +3738,24 @@ def catalog_delete_cascade(course_id: str):
         }), 409
 
     catalog.remove(course_id)
+    # 同步将课程关联的试卷文件移入回收目录，避免删除课程后残留孤儿试卷数据。
+    try:
+        from lectio import exams as exams_mod
+
+        exam_file = exams_mod.course_exam_file(course_id)
+        if exam_file.is_file():
+            import shutil
+
+            trash_exams = _trash_target(f"{course_id}-exams")
+            trash_exams.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(exam_file), str(trash_exams / exam_file.name))
+    except OSError:
+        pass
     return jsonify({
         "ok": True,
         "courseId": course_id,
         "deleted": deleted,
+        "failed": [],
         "catalog": catalog.listing(_chapter_ids()),
     })
 
@@ -4696,21 +4783,12 @@ def _parse_quota_int(val: Any) -> int:
     raise ValueError("not int")
 
 
-@app.post("/api/courses/<path:course_id>/exercises/generate")
-@app.post("/courses/<path:course_id>/exercises/generate")
-def exercises_generate(course_id: str):
-    """按题型题量出题，追加到这门课的习题里（默认未审核）。
-
-    支持：
-    - `pointQuotas: list[dict]`：按每个知识点的指定单选/多选/判断题量精确命题；
-    - `points: list[str]`：按所选知识点的并集页码抽取讲义并在提示词中聚焦这些知识点；
-    - 默认整章或按页码范围命题。
-    """
+def _prepare_exercises_generate(course_id: str, body: dict[str, Any]):
+    """校验出题请求并返回可执行的 `(execute_fn, meta)`，供同步 JSON 与 SSE 流式进度接口共用。"""
     from types import SimpleNamespace
     from lectio import exercises as ex
 
     directory = _course_dir_or_404(course_id)
-    body = request.get_json(silent=True) or {}
     title, pages = _note_pages(directory)
     if not pages:
         abort(409, description="这门课还没有讲义")
@@ -4842,27 +4920,33 @@ def exercises_generate(course_id: str):
         client, resolved = _task_client(title, EXERCISE_BUDGET_CNY, "exercise")
         if client is None:
             abort(409, description="尚未配置模型服务商")
-        data = ex.load(directory)
-        result = ex.generate_by_point_quotas(
-            client,
-            resolved.text_model,
-            pages,
-            resolved_quotas,
-            existing=data["questions"],
-            knowledge=kdata,
-            custom_prompt=effective_custom_prompt,
-        )
-        if result["questions"]:
-            data["questions"] = [*result["questions"], *data["questions"]]
-            data["summary"] = data["summary"] or result["summary"]
-            ex.save(directory, data)
-        return jsonify({
-            **_exercise_payload(directory),
-            "added": len(result["questions"]),
-            "addedIds": [str(q.get("id") or "") for q in result["questions"] if q.get("id")],
-            "notes": result["notes"],
-            "costCny": round(client.spent_cny, 4),
-        })
+
+        def run_quotas(on_progress: Any = None) -> dict[str, Any]:
+            data = ex.load(directory)
+            result = ex.generate_by_point_quotas(
+                client,
+                resolved.text_model,
+                pages,
+                resolved_quotas,
+                existing=data["questions"],
+                knowledge=kdata,
+                custom_prompt=effective_custom_prompt,
+                on_progress=on_progress,
+            )
+            if result["questions"]:
+                data["questions"] = [*result["questions"], *data["questions"]]
+                data["summary"] = data["summary"] or result["summary"]
+                ex.save(directory, data)
+            return {
+                **_exercise_payload(directory),
+                "added": len(result["questions"]),
+                "addedIds": [str(q.get("id") or "") for q in result["questions"] if q.get("id")],
+                "notes": result["notes"],
+                "costCny": round(client.spent_cny, 4),
+            }
+
+        return run_quotas, total_wanted
+
     raw_points = body.get("points")
     if raw_points is not None and not isinstance(raw_points, list):
         abort(400, description="points 要是知识点名称列表")
@@ -4905,16 +4989,97 @@ def exercises_generate(course_id: str):
     client, resolved = _task_client(title, EXERCISE_BUDGET_CNY, "exercise")
     if client is None:
         abort(409, description="尚未配置模型服务商")
-    data = ex.load(directory)
-    result = ex.generate(client, resolved.text_model, scope, counts, existing=data["questions"],
-                         knowledge=kdata_for_gen, custom_prompt=effective_custom_prompt)
-    if result["questions"]:
-        data["questions"] = [*result["questions"], *data["questions"]]
-        data["summary"] = data["summary"] or result["summary"]
-        ex.save(directory, data)
-    return jsonify({**_exercise_payload(directory), "added": len(result["questions"]),
-                    "addedIds": [str(q.get("id") or "") for q in result["questions"] if q.get("id")],
-                    "notes": result["notes"], "costCny": round(client.spent_cny, 4)})
+
+    total_wanted = sum(counts.values())
+
+    def run_chapter(on_progress: Any = None) -> dict[str, Any]:
+        data = ex.load(directory)
+        result = ex.generate(
+            client,
+            resolved.text_model,
+            scope,
+            counts,
+            existing=data["questions"],
+            knowledge=kdata_for_gen,
+            custom_prompt=effective_custom_prompt,
+            on_progress=on_progress,
+        )
+        if result["questions"]:
+            data["questions"] = [*result["questions"], *data["questions"]]
+            data["summary"] = data["summary"] or result["summary"]
+            ex.save(directory, data)
+        return {
+            **_exercise_payload(directory),
+            "added": len(result["questions"]),
+            "addedIds": [str(q.get("id") or "") for q in result["questions"] if q.get("id")],
+            "notes": result["notes"],
+            "costCny": round(client.spent_cny, 4),
+        }
+
+    return run_chapter, total_wanted
+
+
+@app.post("/api/courses/<path:course_id>/exercises/generate")
+@app.post("/courses/<path:course_id>/exercises/generate")
+def exercises_generate(course_id: str):
+    """按题型题量出题，追加到这门课的习题里（默认未审核）。"""
+    body = request.get_json(silent=True) or {}
+    run_fn, _ = _prepare_exercises_generate(course_id, body)
+    return jsonify(run_fn())
+
+
+@app.post("/api/courses/<path:course_id>/exercises/generate/stream")
+def exercises_generate_stream(course_id: str):
+    """SSE 实时推送出题进度（progress / done / error），供前端展示真实进度条。"""
+    import queue as _queue
+    import threading as _threading
+
+    body = request.get_json(silent=True) or {}
+    run_fn, total_wanted = _prepare_exercises_generate(course_id, body)
+
+    def _sse(event: str, payload: dict[str, Any]) -> str:
+        return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+    def stream():
+        ev_queue: _queue.Queue[tuple[str, dict[str, Any]]] = _queue.Queue()
+        ev_queue.put((
+            "progress",
+            {
+                "percent": 4,
+                "stage": f"已提交模型，准备生成 {total_wanted} 道习题…",
+                "done": 0,
+                "total": total_wanted,
+                "completedBatches": 0,
+                "totalBatches": 0,
+            },
+        ))
+
+        def worker() -> None:
+            try:
+                result = run_fn(lambda info: ev_queue.put(("progress", info)))
+                ev_queue.put(("done", result))
+            except Exception as exc:
+                ev_queue.put(("error", {"error": str(exc) or "出题失败"}))
+
+        t = _threading.Thread(target=worker, daemon=True)
+        t.start()
+        while True:
+            try:
+                evt, payload = ev_queue.get(timeout=2.0)
+            except _queue.Empty:
+                if not t.is_alive():
+                    break
+                yield ": keepalive\n\n"
+                continue
+            yield _sse(evt, payload)
+            if evt in ("done", "error"):
+                break
+
+    return Response(
+        stream_with_context(stream()),
+        mimetype="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @app.post("/api/courses/<path:course_id>/exercises/review-all")
@@ -5159,6 +5324,41 @@ def exercises_batch_delete():
             ex.save(directory, data)
             deleted += diff
     return jsonify({"ok": True, "deleted": deleted})
+
+
+@app.post("/api/exercises/batch-review")
+def exercises_batch_review():
+    """批量标记或取消标记多道习题的审核状态（支持跨章节 `items: [{chapterId, id}]`）。"""
+    from lectio import exercises as ex
+
+    body = request.get_json(silent=True) or {}
+    items = body.get("items") if isinstance(body, dict) else None
+    if not isinstance(items, list) or not items:
+        abort(400, description="请选择要操作的习题")
+    reviewed = bool(body.get("reviewed", True))
+    by_chapter: dict[str, set[str]] = {}
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        cid = str(it.get("chapterId") or "").strip()
+        qid = str(it.get("id") or "").strip()
+        if cid and qid:
+            by_chapter.setdefault(cid, set()).add(qid)
+    if not by_chapter:
+        abort(400, description="缺少有效的习题标识")
+    updated = 0
+    for cid, qids in by_chapter.items():
+        directory = _course_dir_or_404(cid)
+        data = ex.load(directory)
+        changed = False
+        for q in data["questions"]:
+            if str(q.get("id") or "") in qids and bool(q.get("reviewed")) != reviewed:
+                q["reviewed"] = reviewed
+                updated += 1
+                changed = True
+        if changed:
+            ex.save(directory, data)
+    return jsonify({"ok": True, "updated": updated, "reviewed": reviewed})
 
 
 @app.post("/api/courses/<path:course_id>/exercises/<qid>")
@@ -5571,52 +5771,85 @@ def course_exams_fill_gaps(group_id: str):
             "notes": ["当前题库已满足所需题量"], "costCny": 0.0, "inventory": inv,
         })
 
-    total_need = min(120, int(gaps["totalShortage"]))
+    raw_shortage = int(gaps["totalShortage"])
+    total_need = min(120, raw_shortage)
     client, resolved = _task_client(course_name, EXERCISE_BUDGET_CNY, "exercise")
     if client is None:
         abort(409, description="尚未配置模型服务商")
 
-    # 按章节均匀分摊各题型缺口
+    # 按 chapterWeights（缺省时均匀）分摊各题型缺口，并使用最大余数法保证总数对齐且不静默丢题
+    raw_weights = body.get("chapterWeights")
+    ch_weights: list[float] = []
+    if isinstance(raw_weights, dict):
+        for cid, _, _ in usable_chapters:
+            try:
+                w = float(raw_weights.get(cid, 0) or 0)
+            except (TypeError, ValueError):
+                w = 0.0
+            ch_weights.append(max(0.0, w))
+    if not ch_weights or sum(ch_weights) <= 0:
+        ch_weights = [1.0] * len(usable_chapters)
+    w_sum = sum(ch_weights)
+
     plan: dict[str, dict[str, int]] = {cid: {k: 0 for k in ex.TYPE_LABELS} for cid, _, _ in usable_chapters}
-    n_ch = len(usable_chapters)
+    remaining_budget = total_need
     for row in gaps["byType"]:
-        short = int(row["shortage"])
+        short = min(int(row["shortage"]), remaining_budget)
         qtype = row["type"]
         if short <= 0:
             continue
-        base_q, rem = divmod(short, n_ch)
+        remaining_budget -= short
+        exact = [short * (w / w_sum) for w in ch_weights]
+        floors = [int(v) for v in exact]
+        rem = short - sum(floors)
+        order = sorted(range(len(usable_chapters)), key=lambda i: (exact[i] - floors[i], ch_weights[i]), reverse=True)
+        for i in order[:rem]:
+            floors[i] += 1
         for idx, (cid, _, _) in enumerate(usable_chapters):
-            plan[cid][qtype] = min(ex.MAX_PER_TYPE, base_q + (1 if idx < rem else 0))
+            plan[cid][qtype] = floors[idx]
 
     total_added = 0
     by_chapter: dict[str, int] = {}
     added_ids_by_chapter: dict[str, list[str]] = {}
     notes: list[str] = []
+    if raw_shortage > total_need:
+        notes.append(f"单次最多补齐 {total_need} 道题（总缺口 {raw_shortage} 道），剩余缺口可再次补齐")
     generated_so_far: list[dict[str, Any]] = []
     default_exercise_prompt = providers_mod.exercise_style_block()
     for cid, cdir, note_pages in usable_chapters:
-        counts = {k: v for k, v in plan[cid].items() if v > 0}
-        if not counts:
+        pending_counts = {k: v for k, v in plan[cid].items() if v > 0}
+        if not pending_counts:
             continue
         data = ex.load(cdir)
         kdata = knowledge.load(cdir)
-        try:
-            result = ex.generate(client, resolved.text_model, note_pages, counts,
-                                 existing=[*data["questions"], *generated_so_far], knowledge=kdata,
-                                 custom_prompt=default_exercise_prompt)
-        except BudgetExceeded as e:
-            notes.append(f"{cid}：{e}")
+        hit_budget = False
+        # 单章单题型超过 MAX_PER_TYPE 时自动分批生成，不再静默截断丢题
+        while any(v > 0 for v in pending_counts.values()):
+            chunk = {k: min(ex.MAX_PER_TYPE, v) for k, v in pending_counts.items() if v > 0}
+            for k, v in chunk.items():
+                pending_counts[k] -= v
+            try:
+                result = ex.generate(client, resolved.text_model, note_pages, chunk,
+                                     existing=[*data["questions"], *generated_so_far], knowledge=kdata,
+                                     custom_prompt=default_exercise_prompt)
+            except BudgetExceeded as e:
+                notes.append(f"{cid}：{e}")
+                hit_budget = True
+                break
+            if result["questions"]:
+                generated_so_far.extend(result["questions"])
+                data["questions"] = [*result["questions"], *data["questions"]]
+                data["summary"] = data["summary"] or result["summary"]
+                ex.save(cdir, data)
+                added = len(result["questions"])
+                total_added += added
+                by_chapter[cid] = by_chapter.get(cid, 0) + added
+                added_ids_by_chapter.setdefault(cid, []).extend(
+                    str(q.get("id") or "") for q in result["questions"] if q.get("id")
+                )
+            notes.extend(f"{cid}：{n}" for n in (result.get("notes") or []))
+        if hit_budget:
             break
-        if result["questions"]:
-            generated_so_far.extend(result["questions"])
-            data["questions"] = [*result["questions"], *data["questions"]]
-            data["summary"] = data["summary"] or result["summary"]
-            ex.save(cdir, data)
-            added = len(result["questions"])
-            total_added += added
-            by_chapter[cid] = added
-            added_ids_by_chapter[cid] = [str(q.get("id") or "") for q in result["questions"] if q.get("id")]
-        notes.extend(f"{cid}：{n}" for n in (result.get("notes") or []))
 
     _, inv = exams_mod.load_course_pool(chapter_dirs)
     return jsonify({
@@ -5671,11 +5904,13 @@ def course_exam_candidates(group_id: str, exam_id: str):
         abort(404, description="未找到该试卷")
     variant = str(request.args.get("variant") or "A").strip().upper()
     uid = str(request.args.get("uid") or "").strip()
-    if not uid:
-        abort(400, description="缺少 uid")
+    qtype = str(request.args.get("type") or "").strip().lower()
     pool, _ = exams_mod.load_course_pool(chapter_dirs)
     try:
-        candidates = exams_mod.replacement_candidates(exam, variant, uid, pool)
+        if uid:
+            candidates = exams_mod.replacement_candidates(exam, variant, uid, pool)
+        else:
+            candidates = exams_mod.addition_candidates(exam, variant, pool, qtype=qtype)
     except ValueError as e:
         abort(400, description=str(e))
     return jsonify({"candidates": candidates})
@@ -5960,6 +6195,22 @@ def assistant_chat():
                 "message": assistant_msg,
                 "costCny": round(client.spent_cny, 4),
             })
+        except GeneratorExit:
+            # 客户端点击「停止」断开流式连接时，把已生成出来的半截回答落库，防止刷新或切会话后丢失
+            partial = "".join(chunks).strip()
+            if partial:
+                try:
+                    store.add_assistant_message(
+                        scope,
+                        "assistant",
+                        partial + "\n\n（已停止生成）",
+                        mode="ask",
+                        sources=assembled["sources"],
+                        cost_cny=round(client.spent_cny, 4),
+                    )
+                except Exception:
+                    pass
+            raise
         except (BudgetExceeded, LLMApiError, Exception) as exc:
             partial = "".join(chunks).strip()
             if partial:

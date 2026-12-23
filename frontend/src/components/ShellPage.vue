@@ -20,9 +20,11 @@ withDefaults(
     <header class="page-head" :class="{ 'has-center': Boolean($slots['head-center']) }">
       <div class="head-left">
         <slot name="head-lead" />
-        <h1 :title="title">{{ title }}</h1>
-        <span v-if="sub" class="head-sep" aria-hidden="true">/</span>
-        <span v-if="sub" class="page-sub" :title="sub">{{ sub }}</span>
+        <slot name="head-title">
+          <h1 :title="title">{{ title }}</h1>
+          <span v-if="sub" class="head-sep" aria-hidden="true">/</span>
+          <span v-if="sub" class="page-sub" :title="sub">{{ sub }}</span>
+        </slot>
         <span v-if="sample" class="chip chip--outline">示例数据</span>
         <MetaLine v-if="meta.length" :parts="meta" />
       </div>

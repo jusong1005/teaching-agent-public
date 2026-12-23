@@ -64,6 +64,7 @@ watch(
 )
 
 watch(selectedChapterId, (cid) => {
+  assistant.stopStreaming()
   if (cid && cid !== live.currentId && chapters.value.some((c) => c.id === cid)) {
     void live.selectCourse(cid)
   }
@@ -74,6 +75,7 @@ watch(selectedChapterId, (cid) => {
 })
 
 function startNewChat() {
+  assistant.stopStreaming()
   manageMode.value = false
   pickedScopes.value = []
   activeScope.value = makeChapterSessionScope(selectedChapterId.value)
@@ -88,6 +90,7 @@ function selectSession(scope: string) {
     togglePick(scope)
     return
   }
+  if (scope !== activeScope.value) assistant.stopStreaming()
   activeScope.value = scope
 }
 

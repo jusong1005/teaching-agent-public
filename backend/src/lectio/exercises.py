@@ -2079,13 +2079,27 @@ def _generate_kind(client: LLMClient, model: str, context: str, kind: str, count
 
 def generate(client: LLMClient, model: str, pages: Sequence[Any], counts: dict[str, int],
              existing: Sequence[dict[str, Any]] = (), knowledge: dict[str, Any] | None = None,
-             custom_prompt: str = "") -> dict[str, Any]:
+             custom_prompt: str = "", on_progress: Any = None) -> dict[str, Any]:
     """按各题型题量出题。返回 `{"questions": [...], "summary": str, "notes": [...]}`。
 
     各题型并行调用；和 `existing` 以及彼此之间按精确与近似题干去重。
     `knowledge` 是 `knowledge.load()` 的结果：已经有知识点时把清单交给模型，回来逐题 `check_points`；
     没传或 `source == "auto"` 时和以前一样。
     """
+    def _emit(percent: int, stage: str, done: int = 0, total: int = 0, completed_batches: int = 0, total_batches: int = 0) -> None:
+        if callable(on_progress):
+            try:
+                on_progress({
+                    "percent": max(0, min(100, int(percent))),
+                    "stage": stage,
+                    "done": int(done),
+                    "total": int(total),
+                    "completedBatches": int(completed_batches),
+                    "totalBatches": int(total_batches),
+                })
+            except Exception:
+                pass
+
     catalog = point_catalog(knowledge)
     block = knowledge_block(catalog)
     usable_pages = filter_content_pages(pages, knowledge)
@@ -2096,7 +2110,14 @@ def generate(client: LLMClient, model: str, pages: Sequence[Any], counts: dict[s
     if not context or not wanted:
         return {"questions": [], "summary": "", "notes": ["没有可用的讲义或题量为 0"]}
 
+    total_target = sum(n for _, n in wanted)
+    total_batches = len(wanted)
+    kind_names = "、".join(TYPE_LABELS[k] for k, _ in wanted)
+    _emit(8, f"正在并发生成{kind_names}（目标 {total_target} 道）…", 0, total_target, 0, total_batches)
+
     results: dict[str, tuple[list[dict[str, Any]], str, str]] = {}
+    completed_batches = 0
+    done_raw = 0
     with futures.ThreadPoolExecutor(max_workers=len(wanted)) as pool:
         tasks = {
             pool.submit(
@@ -2119,6 +2140,19 @@ def generate(client: LLMClient, model: str, pages: Sequence[Any], counts: dict[s
                 results[kind] = task.result()
             except BudgetExceeded as e:
                 results[kind] = ([], "", f"{TYPE_LABELS[kind]}：{e}")
+            completed_batches += 1
+            done_raw += len(results[kind][0])
+            pct = 10 + int(76 * completed_batches / max(1, total_batches))
+            _emit(
+                pct,
+                f"已完成{TYPE_LABELS[kind]}（+{len(results[kind][0])} 道），进度 {completed_batches}/{total_batches}",
+                min(done_raw, total_target),
+                total_target,
+                completed_batches,
+                total_batches,
+            )
+
+    _emit(90, "正在去重、校验解析并关联知识点…", min(done_raw, total_target), total_target, total_batches, total_batches)
 
     seen_pool: list[tuple[str, str, str]] = [
         (str(q.get("question") or ""), str(q.get("type") or ""), _distinctive_answer(q))
@@ -2423,6 +2457,7 @@ def generate_by_point_quotas(
     existing: Sequence[dict[str, Any]] = (),
     knowledge: dict[str, Any] | None = None,
     custom_prompt: str = "",
+    on_progress: Any = None,
 ) -> dict[str, Any]:
     """按每个知识点的指定题型配额精确出题。
 
@@ -2527,6 +2562,26 @@ def generate_by_point_quotas(
         return {"questions": [], "summary": "", "notes": notes}
 
     batch_results: dict[tuple[str, int], tuple[list[dict[str, Any]], str, str]] = {}
+    total_target = sum(n for _, _, b_items in work_units for _, n in b_items)
+    total_batches = len(work_units)
+
+    def _emit_kp(percent: int, stage: str, done: int = 0, completed_batches: int = 0) -> None:
+        if callable(on_progress):
+            try:
+                on_progress({
+                    "percent": max(0, min(100, int(percent))),
+                    "stage": stage,
+                    "done": int(done),
+                    "total": int(total_target),
+                    "completedBatches": int(completed_batches),
+                    "totalBatches": int(total_batches),
+                })
+            except Exception:
+                pass
+
+    _emit_kp(8, f"正在按知识点分 {total_batches} 批并发命题（目标 {total_target} 道）…", 0, 0)
+    completed_batches = 0
+    done_raw = 0
 
     with futures.ThreadPoolExecutor(max_workers=QUOTA_MAX_WORKERS) as pool:
         future_map = {}
@@ -2565,6 +2620,18 @@ def generate_by_point_quotas(
                 batch_results[key] = fut.result()
             except BudgetExceeded as e:
                 batch_results[key] = ([], "", f"{TYPE_LABELS[key[0]]}：{e}")
+            completed_batches += 1
+            batch_qs = batch_results[key][0]
+            done_raw += len(batch_qs)
+            pct = 10 + int(76 * completed_batches / max(1, total_batches))
+            _emit_kp(
+                pct,
+                f"已完成第 {completed_batches}/{total_batches} 批（{TYPE_LABELS[key[0]]}，+{len(batch_qs)} 道）",
+                min(done_raw, total_target),
+                completed_batches,
+            )
+
+    _emit_kp(90, "正在语义去重并归类到对应知识点…", min(done_raw, total_target), total_batches)
 
     seen = {stem_key(str(q.get("question") or "")) for q in existing if isinstance(q, dict) and stem_key(str(q.get("question") or ""))}
     seen_pool: list[tuple[str, str, str]] = [

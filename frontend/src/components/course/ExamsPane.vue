@@ -290,6 +290,15 @@ function gapFor(type: QuestionType) {
 }
 
 const totalShortage = computed(() => gapReport.value?.totalShortage ?? 0)
+const canCheckGaps = computed(() => blueprint.chapters.length > 0 && blueprintQuestionTotal.value > 0)
+const genDisabledReason = computed(() => {
+  if (!blueprint.chapters.length) return '请先勾选至少 1 个考查章节'
+  if (!blueprintQuestionTotal.value) return '请先配置至少 1 种题型的题量'
+  if (gapLoading.value) return '正在核算题库库存…'
+  if (!gapReport.value) return '未能获取题库库存，请稍后重试'
+  if (totalShortage.value > 0) return `题库尚缺 ${totalShortage.value} 道题，请点击「补齐缺口题」或勾选「包含未审核习题」`
+  return undefined
+})
 
 async function fillGaps(multiplier = 1) {
   if (!props.groupId || filling.value) return
@@ -314,8 +323,14 @@ async function fillGaps(multiplier = 1) {
   }
   filling.value = true
   try {
+    const weights: Record<string, number> = {}
+    for (const cid of blueprint.chapters) {
+      const w = Number(blueprint.chapterWeights[cid] ?? 0)
+      if (Number.isFinite(w) && w > 0) weights[cid] = w
+    }
     const res = await api.fillExamGaps(props.groupId, {
       chapters: blueprint.chapters,
+      chapterWeights: Object.keys(weights).length ? weights : undefined,
       sections: activeSections.value,
       abMode: blueprint.abMode,
       maxOverlapRate: blueprint.maxOverlapRate,
@@ -323,6 +338,12 @@ async function fillGaps(multiplier = 1) {
       multiplier,
     })
     emit('inventoryUpdated', res.inventory)
+    let autoIncluded = false
+    if (res.added > 0 && !blueprint.includeUnreviewed) {
+      // 补出来的题默认未审核：自动勾选「包含未审核习题」，让缺口立即归零并解锁「生成试卷」，防止重复点补题扣费
+      blueprint.includeUnreviewed = true
+      autoIncluded = true
+    }
     await refreshGaps()
     if (res.added > 0) {
       const byChapter = res.addedIdsByChapter ?? {}
@@ -334,7 +355,11 @@ async function fillGaps(multiplier = 1) {
         ? Object.keys(byChapter)
         : Object.keys(res.byChapter ?? {})
       lastFill.value = { added: res.added, chapters: filledChapters, keys }
-      ElMessage.success(`已补充 ${res.added} 道新题（默认未审核）`)
+      ElMessage.success(
+        autoIncluded
+          ? `已补充 ${res.added} 道新题并自动勾选「包含未审核习题」，可直接生成试卷`
+          : `已补充 ${res.added} 道新题（默认未审核）`,
+      )
     } else {
       ElMessage.info(res.notes[0] ?? '当前题库数量已满足要求')
     }
@@ -361,6 +386,17 @@ async function generatePaper() {
   if (!activeSections.value.length) {
     ElMessage.warning('请至少配置 1 种题型数量')
     return
+  }
+  if (blueprint.targetScore > 0 && Math.abs(blueprintScoreTotal.value - blueprint.targetScore) > 0.01) {
+    try {
+      await ElMessageBox.confirm(
+        `当前各题型合计 ${blueprintScoreTotal.value} 分，与目标总分 ${blueprint.targetScore} 分不一致。是否仍按 ${blueprintScoreTotal.value} 分生成试卷？`,
+        '总分与目标不一致',
+        { confirmButtonText: `仍按 ${blueprintScoreTotal.value} 分生成`, cancelButtonText: '返回调整分值', type: 'warning' },
+      )
+    } catch {
+      return
+    }
   }
   generating.value = true
   try {
@@ -469,6 +505,14 @@ const currentSummary = computed(() => {
   return ex.stats.variantA
 })
 
+const abScoreDiff = computed(() => {
+  const ex = activeExam.value
+  if (!ex || !ex.abMode || !ex.stats.variantB) return null
+  const a = ex.stats.variantA.totalScore
+  const b = ex.stats.variantB.totalScore
+  return Math.abs(a - b) > 0.01 ? { a, b } : null
+})
+
 function isCorrectOption(q: ExamQuestion, key: string): boolean {
   return Array.isArray(q.answer) ? q.answer.includes(key) : q.answer === key
 }
@@ -523,23 +567,28 @@ async function removeQuestion(q: ExamQuestion) {
   await patchCurrentExam({ action: 'remove', variant: activeVariant.value, uid: q.uid }, '已移出')
 }
 
-/* ------------------------------------------------------------ 3. 单题替换弹窗 */
+/* ------------------------------------------------------------ 3. 单题替换 / 添加题目弹窗 */
 
 const swapOpen = ref(false)
+const swapMode = ref<'replace' | 'add'>('replace')
 const swapTarget = ref<ExamQuestion | null>(null)
+const addTypeFilter = ref<QuestionType | ''>('')
+const addScore = ref(2)
 const swapCandidates = ref<ExamCandidate[]>([])
 const swapLoading = ref(false)
 const swapFilter = ref('')
 
 const filteredCandidates = computed(() => {
   const kw = swapFilter.value.trim().toLowerCase()
-  if (!kw) return swapCandidates.value
-  return swapCandidates.value.filter(
-    (c) =>
+  return swapCandidates.value.filter((c) => {
+    if (swapMode.value === 'add' && addTypeFilter.value && c.type !== addTypeFilter.value) return false
+    if (!kw) return true
+    return (
       c.question.toLowerCase().includes(kw) ||
       c.chapter.toLowerCase().includes(kw) ||
-      c.knowledge_points.some((p) => p.toLowerCase().includes(kw)),
-  )
+      c.knowledge_points.some((p) => p.toLowerCase().includes(kw))
+    )
+  })
 })
 
 function hasSharedPoint(c: ExamCandidate): boolean {
@@ -547,9 +596,29 @@ function hasSharedPoint(c: ExamCandidate): boolean {
   return c.knowledge_points.some((p) => targetPts.has(p))
 }
 
+function candidateAnswerText(c: ExamCandidate): string {
+  if (c.type === 'judge') {
+    const val = Array.isArray(c.answer) ? c.answer[0] : c.answer
+    return String(val).toLowerCase() === 'a' ? '正确' : '错误'
+  }
+  if (c.type === 'single' || c.type === 'multiple') {
+    const arr = Array.isArray(c.answer) ? c.answer : [c.answer]
+    return arr.map((x) => String(x || '').toUpperCase()).filter(Boolean).join('、')
+  }
+  if (Array.isArray(c.answer)) return c.answer.filter(Boolean).join('；')
+  return String(c.answer ?? '').trim()
+}
+
+function defaultScoreForType(t: QuestionType): number {
+  const sec = activeExam.value?.sections?.find((s) => s.type === t)
+  if (sec && sec.scoreEach > 0) return sec.scoreEach
+  return t === 'short' ? 10 : t === 'multiple' ? 3 : 2
+}
+
 async function openSwap(q: ExamQuestion) {
   const ex = activeExam.value
   if (!ex) return
+  swapMode.value = 'replace'
   swapTarget.value = q
   swapFilter.value = ''
   swapCandidates.value = []
@@ -565,7 +634,51 @@ async function openSwap(q: ExamQuestion) {
   }
 }
 
+async function openAddQuestion() {
+  const ex = activeExam.value
+  if (!ex) return
+  swapMode.value = 'add'
+  swapTarget.value = null
+  addTypeFilter.value = ''
+  addScore.value = defaultScoreForType('single')
+  swapFilter.value = ''
+  swapCandidates.value = []
+  swapOpen.value = true
+  swapLoading.value = true
+  try {
+    const res = await api.examCandidates(props.groupId, ex.id, activeVariant.value)
+    swapCandidates.value = res.candidates
+  } catch (error) {
+    ElMessage.error(`加载题库候选题失败：${errMsg(error)}`)
+  } finally {
+    swapLoading.value = false
+  }
+}
+
+watch(addTypeFilter, (t) => {
+  if (swapMode.value === 'add' && t) addScore.value = defaultScoreForType(t)
+})
+
 async function pickCandidate(cand: ExamCandidate) {
+  if (swapMode.value === 'add') {
+    const score = Number(addScore.value) > 0 ? Number(addScore.value) : defaultScoreForType(cand.type)
+    const ok = await patchCurrentExam(
+      {
+        action: 'add',
+        variant: activeVariant.value,
+        candidateId: cand.id,
+        candidateChapter: cand.chapter,
+        score,
+      },
+      `已加入 ${activeVariant.value} 卷（${score} 分）`,
+    )
+    if (ok) {
+      swapCandidates.value = swapCandidates.value.filter(
+        (c) => !(c.id === cand.id && c.chapter === cand.chapter),
+      )
+    }
+    return
+  }
   const target = swapTarget.value
   if (!target) return
   const ok = await patchCurrentExam(
@@ -843,13 +956,34 @@ async function saveMeta() {
     <div class="bp-foot">
       <div class="bp-foot-inner">
         <div class="bp-foot-left">
-          <template v-if="totalShortage > 0">
+          <template v-if="!blueprint.chapters.length">
+            <span class="shortage-note">
+              <AppIcon name="info" :size="14" />
+              请至少勾选 1 个考查章节
+            </span>
+          </template>
+          <template v-else-if="!blueprintQuestionTotal">
+            <span class="shortage-note">
+              <AppIcon name="info" :size="14" />
+              请至少配置 1 种题型的题量
+            </span>
+          </template>
+          <template v-else-if="gapLoading">
+            <span class="muted">正在核算题库库存…</span>
+          </template>
+          <template v-else-if="!gapReport">
+            <span class="shortage-note">
+              <AppIcon name="triangle-alert" :size="14" />
+              未能获取题库库存，请稍后重试
+            </span>
+          </template>
+          <template v-else-if="totalShortage > 0">
             <span class="shortage-note">
               <AppIcon name="triangle-alert" :size="14" />
               题库尚缺 {{ totalShortage }} 道题，可一键按蓝图补齐，或勾选「包含未审核习题」
             </span>
           </template>
-          <template v-else-if="blueprintQuestionTotal > 0">
+          <template v-else-if="canCheckGaps">
             <span class="ready-note">
               <AppIcon name="circle-check" :size="14" />
               题库库存充足，可直接生成试卷
@@ -858,7 +992,7 @@ async function saveMeta() {
         </div>
         <div class="bp-foot-ops">
           <el-button
-            v-if="totalShortage > 0"
+            v-if="gapReport && totalShortage > 0"
             key="fill"
             size="small"
             type="primary"
@@ -868,10 +1002,11 @@ async function saveMeta() {
             <AppIcon name="sparkles" :size="13" /> 补齐缺口题<em class="paid">· 计费</em>
           </el-button>
           <el-button
-            v-if="totalShortage > 0"
+            v-if="gapReport && totalShortage > 0"
             key="gen-blocked"
             size="small"
             disabled
+            :title="genDisabledReason"
           >
             <AppIcon name="wand" :size="13" /> 生成试卷
           </el-button>
@@ -881,7 +1016,8 @@ async function saveMeta() {
             size="small"
             type="primary"
             :loading="generating"
-            :disabled="!blueprint.chapters.length || !blueprintQuestionTotal"
+            :disabled="Boolean(genDisabledReason)"
+            :title="genDisabledReason"
             @click="generatePaper"
           >
             <AppIcon name="wand" :size="13" /> 生成试卷
@@ -917,10 +1053,16 @@ async function saveMeta() {
         <span v-if="activeExam.abMode" class="chip" :class="activeExam.stats.overlapRate <= activeExam.maxOverlapRate ? 'chip--ok' : 'chip--warn'">
           AB 卷重复率 {{ Math.round(activeExam.stats.overlapRate * 100) }}%
         </span>
+        <span v-if="abScoreDiff" class="chip chip--warn num" title="A 卷与 B 卷当前总分不一致，请核对单题分值或增删题目">
+          A {{ abScoreDiff.a }} 分 / B {{ abScoreDiff.b }} 分（不等）
+        </span>
       </div>
       <div class="paper-bar-ops">
+        <el-button size="small" :disabled="mutating" @click="openAddQuestion">
+          <AppIcon name="plus" :size="13" /> 添加题目
+        </el-button>
         <el-button size="small" @click="emit('openCreate')">
-          <AppIcon name="plus" :size="13" /> 新建试卷
+          新建试卷
         </el-button>
         <el-button size="small" @click="openMetaEdit">
           <AppIcon name="pencil" :size="13" /> 编辑卷头
@@ -933,37 +1075,37 @@ async function saveMeta() {
             <el-dropdown-menu>
               <el-dropdown-item class="export-drop-item">
                 <a class="drop-link" :href="api.examExportUrl(groupId, activeExam.id, 'bundle', activeVariant)">
-                  完整归档包 (.zip)
+                  {{ activeExam.abMode ? 'A/B 卷完整归档包 (.zip)' : '完整归档包 (.zip)' }}
                 </a>
               </el-dropdown-item>
               <el-dropdown-item divided class="export-drop-item">
                 <a class="drop-link" :href="api.examExportUrl(groupId, activeExam.id, 'student', activeVariant)">
-                  学生卷 (.docx)
+                  {{ activeExam.abMode ? `${activeVariant}卷 · 学生卷 (.docx)` : '学生卷 (.docx)' }}
                 </a>
               </el-dropdown-item>
               <el-dropdown-item class="export-drop-item">
                 <a class="drop-link" :href="api.examExportUrl(groupId, activeExam.id, 'teacher', activeVariant)">
-                  答案解析卷 (.docx)
+                  {{ activeExam.abMode ? `${activeVariant}卷 · 答案解析卷 (.docx)` : '答案解析卷 (.docx)' }}
                 </a>
               </el-dropdown-item>
               <el-dropdown-item class="export-drop-item">
                 <a class="drop-link" :href="api.examExportUrl(groupId, activeExam.id, 'blueprint', activeVariant)">
-                  双向细目表 (.xlsx)
+                  {{ activeExam.abMode ? `${activeVariant}卷 · 双向细目表 (.xlsx)` : '双向细目表 (.xlsx)' }}
                 </a>
               </el-dropdown-item>
               <el-dropdown-item divided class="export-drop-item">
                 <a class="drop-link" :href="api.examExportUrl(groupId, activeExam.id, 'xuexitong-docx', activeVariant)">
-                  学习通 Word 智能导入 (.docx)
+                  {{ activeExam.abMode ? `${activeVariant}卷 · 学习通 Word 智能导入 (.docx)` : '学习通 Word 智能导入 (.docx)' }}
                 </a>
               </el-dropdown-item>
               <el-dropdown-item class="export-drop-item">
                 <a class="drop-link" :href="api.examExportUrl(groupId, activeExam.id, 'xuexitong-xlsx', activeVariant)">
-                  学习通导入表格 (.xlsx)
+                  {{ activeExam.abMode ? `${activeVariant}卷 · 学习通导入表格 (.xlsx)` : '学习通导入表格 (.xlsx)' }}
                 </a>
               </el-dropdown-item>
               <el-dropdown-item class="export-drop-item">
                 <a class="drop-link" :href="api.examExportUrl(groupId, activeExam.id, 'xuexitong-txt', activeVariant)">
-                  学习通智能导入文本 (.txt)
+                  {{ activeExam.abMode ? `${activeVariant}卷 · 学习通智能导入文本 (.txt)` : '学习通智能导入文本 (.txt)' }}
                 </a>
               </el-dropdown-item>
             </el-dropdown-menu>
@@ -1016,6 +1158,7 @@ async function saveMeta() {
                     :max="100"
                     :step="0.5"
                     :precision="1"
+                    :disabled="mutating"
                     size="small"
                     controls-position="right"
                     @change="(val: number | undefined) => updateQuestionScore(q.uid, val)"
@@ -1093,32 +1236,64 @@ async function saveMeta() {
       </div>
     </div>
 
-    <!-- 换一题弹窗 -->
-    <el-dialog v-model="swapOpen" title="替换题目" width="680px" append-to-body>
-      <div v-if="swapTarget" class="swap-body">
-        <div class="swap-cur">
+    <!-- 替换 / 添加题目弹窗 -->
+    <el-dialog
+      v-model="swapOpen"
+      :title="swapMode === 'add' ? `向 ${activeVariant} 卷添加题目` : '替换题目'"
+      width="720px"
+      append-to-body
+    >
+      <div class="swap-body">
+        <div v-if="swapMode === 'replace' && swapTarget" class="swap-cur">
           <span class="chip chip--outline">{{ TYPE_LABEL[swapTarget.type] }}</span>
           <span class="swap-cur-text">{{ swapTarget.question }}</span>
         </div>
-        <el-input v-model="swapFilter" size="small" placeholder="搜索候选题干、章节或知识点" clearable>
-          <template #prefix><AppIcon name="search" :size="13" /></template>
-        </el-input>
+        <div class="swap-controls">
+          <el-select v-if="swapMode === 'add'" v-model="addTypeFilter" size="small" style="width: 120px" aria-label="筛选题型">
+            <el-option value="" label="全部题型" />
+            <el-option value="single" label="单选题" />
+            <el-option value="multiple" label="多选题" />
+            <el-option value="judge" label="判断题" />
+            <el-option value="blank" label="填空题" />
+            <el-option value="short" label="简答题" />
+          </el-select>
+          <span v-if="swapMode === 'add'" class="swap-score-ctl">
+            <span class="muted">加入分值</span>
+            <el-input-number v-model="addScore" :min="0.5" :max="100" :step="0.5" :precision="1" size="small" controls-position="right" style="width: 88px" />
+            <span class="muted">分</span>
+          </span>
+          <el-input v-model="swapFilter" size="small" placeholder="搜索候选题干、章节或知识点" clearable style="flex: 1; min-width: 180px">
+            <template #prefix><AppIcon name="search" :size="13" /></template>
+          </el-input>
+        </div>
         <div v-if="swapLoading" class="swap-empty muted">加载候选题中…</div>
         <div v-else-if="!filteredCandidates.length" class="swap-empty muted">
-          暂无可替换的同题型候选题
+          {{ swapMode === 'add' ? '暂无可加入本卷的题库候选题' : '暂无可替换的同题型候选题' }}
           <el-button size="small" text type="primary" @click="router.push('/courses?tab=exercises')">前往习题库补充</el-button>
         </div>
         <div v-else class="swap-list">
           <div v-for="cand in filteredCandidates" :key="`${cand.chapter}::${cand.id}`" class="swap-card">
             <div class="swap-card-top">
+              <span v-if="swapMode === 'add'" class="chip chip--accent">{{ TYPE_LABEL[cand.type] ?? cand.type }}</span>
               <span class="chip chip--outline">{{ shortCourseName(cand.chapter) }}</span>
-              <span v-if="hasSharedPoint(cand)" class="chip chip--ok">同知识点推荐</span>
+              <span v-if="swapMode === 'replace' && hasSharedPoint(cand)" class="chip chip--ok">同知识点推荐</span>
               <span v-if="cand.usedInOtherVariant" class="chip chip--warn">另一套卷已选用</span>
               <span v-for="pt in cand.knowledge_points.slice(0, 2)" :key="pt" class="chip">{{ pt }}</span>
               <span class="spacer" />
-              <el-button size="small" type="primary" plain :loading="mutating" @click="pickCandidate(cand)">替换</el-button>
+              <el-button size="small" type="primary" plain :loading="mutating" @click="pickCandidate(cand)">
+                {{ swapMode === 'add' ? '加入本卷' : '替换' }}
+              </el-button>
             </div>
             <p class="swap-stem">{{ cand.question }}</p>
+            <ul v-if="(cand.type === 'single' || cand.type === 'multiple') && cand.options && Object.keys(cand.options).length" class="swap-opts">
+              <li v-for="(txt, k) in cand.options" :key="k">
+                <b>{{ String(k).toUpperCase() }}.</b> {{ txt }}
+              </li>
+            </ul>
+            <div class="swap-ans">
+              <span><b>参考答案：</b>{{ candidateAnswerText(cand) }}</span>
+              <span v-if="cand.explanation" class="swap-exp"><b>解析：</b>{{ cand.explanation }}</span>
+            </div>
           </div>
         </div>
       </div>
@@ -2013,6 +2188,47 @@ async function saveMeta() {
   color: var(--text-1);
   font-size: var(--fs-sm);
   line-height: 1.55;
+}
+
+.swap-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.swap-score-ctl {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.swap-opts {
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 3px 12px;
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+}
+
+.swap-ans {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+}
+
+.swap-exp {
+  color: var(--text-3);
 }
 
 .caret {

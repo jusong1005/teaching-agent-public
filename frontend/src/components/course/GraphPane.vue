@@ -11,7 +11,7 @@
  */
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 
 import AppIcon from '@/components/AppIcon.vue'
 import EmptyState from '@/components/EmptyState.vue'
@@ -2672,6 +2672,46 @@ function generate(chapterId: string) {
   void runGenerateKnowledge(chapterId, knowledge.value[chapterId])
 }
 
+const missingKnowledgeChapters = computed(() =>
+  chapters.value.filter((c) => c.summary && !pointCount(knowledge.value[c.id])),
+)
+const batchGeneratingKp = ref(false)
+
+async function generateAllMissingKnowledge() {
+  const targets = missingKnowledgeChapters.value
+  if (!targets.length || batchGeneratingKp.value) return
+  if (!providers.hasOwnKey) {
+    ElMessage.warning('请先到「设置 → 模型服务」填写文本模型 API Key')
+    return
+  }
+  try {
+    await ElMessageBox.confirm(
+      `将为当前课程中尚未提取知识点的 ${targets.length} 个章节依次生成知识点图谱，按模型用量计费。是否继续？`,
+      '整课一键生成知识点',
+      { confirmButtonText: `开始生成（${targets.length} 章）`, cancelButtonText: '取消', type: 'info' },
+    )
+  } catch {
+    return
+  }
+  batchGeneratingKp.value = true
+  let ok = 0
+  let failed = 0
+  try {
+    for (const ch of targets) {
+      const done = await live.generateKnowledge(ch.id)
+      if (done) ok += 1
+      else failed += 1
+    }
+    if (failed > 0) {
+      ElMessage.warning(`已完成 ${ok} 章知识点生成，另有 ${failed} 章失败（可单独重试）`)
+    } else if (ok > 0) {
+      ElMessage.success(`已为全部 ${ok} 章生成知识点图谱`)
+    }
+  } finally {
+    batchGeneratingKp.value = false
+  }
+}
+
 const resizeObserver = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => fit(false)) : null
 watch(svgEl, (el, prev) => {
   if (prev) resizeObserver?.unobserve(prev)
@@ -3470,10 +3510,17 @@ onBeforeUnmount(() => {
               type="primary"
               plain
               :loading="live.knowledgeGenerating.includes(selected.chapterId)"
+              :title="selected.kind === 'section' ? '将按整章重新提取全部小节与知识点；若只需改本节请使用右侧「AI 修改 / 拓展本节」' : undefined"
               @click="generate(selected.chapterId)"
             >
               <AppIcon name="sparkles" :size="13" />
-              {{ pointCount(knowledge[selected.chapterId]) ? '重新生成知识点' : '生成知识点' }}<em class="paid">计费</em>
+              {{
+                selected.kind === 'section'
+                  ? '重抽整章知识点'
+                  : pointCount(knowledge[selected.chapterId])
+                    ? '重新生成知识点'
+                    : '生成知识点'
+              }}<em class="paid">计费</em>
             </el-button>
             <el-button
               v-if="knowledge[selected.chapterId]"
@@ -3536,6 +3583,16 @@ onBeforeUnmount(() => {
           <div class="p-block-head">
             <h4>章节分布</h4>
             <span class="count-pill num">{{ chapters.length }}</span>
+            <span class="spacer" />
+            <el-button
+              v-if="missingKnowledgeChapters.length >= 2"
+              size="small"
+              type="primary"
+              :loading="batchGeneratingKp"
+              @click="generateAllMissingKnowledge"
+            >
+              <AppIcon name="sparkles" :size="12" /> 一键抽全课（{{ missingKnowledgeChapters.length }} 章）<em class="paid">计费</em>
+            </el-button>
           </div>
           <ul class="ch-list">
             <li v-for="c in chapters" :key="c.id" class="ch-item">

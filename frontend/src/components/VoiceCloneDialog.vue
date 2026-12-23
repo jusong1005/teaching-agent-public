@@ -334,8 +334,11 @@ async function startRecording() {
       recordSeconds.value = Number(elapsed.toFixed(1))
       const blob = new Blob(recordedChunks, { type: recordedMime.value || 'audio/webm' })
       recordedBlob.value = blob
-      revokePreview()
-      previewUrl.value = URL.createObjectURL(blob)
+      // 若录音停止前用户已切到「上传音频文件」页，不覆盖当前上传页的预览播放器
+      if (mode.value === 'record') {
+        revokePreview()
+        previewUrl.value = URL.createObjectURL(blob)
+      }
       releaseMic()
     }
     recorder.onerror = () => {
@@ -474,6 +477,8 @@ onBeforeUnmount(() => {
     width="min(580px, 92vw)"
     class="vc-dialog"
     :close-on-click-modal="!submitting && !recording"
+    :close-on-press-escape="!submitting && !recording"
+    :show-close="!submitting && !recording"
     @update:model-value="emit('update:modelValue', $event)"
   >
     <div class="vc-body stack">
@@ -483,7 +488,7 @@ onBeforeUnmount(() => {
         <div class="vc-guard-txt">
           <b>需要先启用阿里云百炼语音合成</b>
           <p>
-            专属声音复刻依托阿里云百炼千问语音 3.1（<code>qwen-audio-3.1-tts-flash</code>）。请先在「设置 → 模型服务 → 语音合成」中选择阿里云百炼并填写 API Key。
+            专属声音复刻使用阿里云百炼千问语音服务。请先在「设置 → 模型服务 → 语音合成」中选择阿里云百炼并填写 API Key。
           </p>
         </div>
         <el-button size="small" type="primary" plain @click="goSettings">前往设置</el-button>

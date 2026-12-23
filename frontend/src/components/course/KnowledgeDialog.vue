@@ -3,7 +3,7 @@
  *  「重新生成」让模型重新抽一遍（会盖掉改过的）。
  *  页码输入框里写「4-7, 9」这种（顿号、空格、波浪号也认），超出页数当场标红，不让保存。 */
 import { computed, ref, watch } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 
 import AppIcon from '@/components/AppIcon.vue'
 import { ApiError, api, type Knowledge, type KnowledgeSection } from '@/api/client'
@@ -23,6 +23,7 @@ const live = useLiveStore()
 interface PointRow {
   number: string
   title: string
+  origTitle: string
   brief: string
   pages: string
 }
@@ -35,30 +36,60 @@ interface SectionRow {
 
 const rows = ref<SectionRow[]>([])
 const saving = ref(false)
+const dirty = ref(false)
 const total = computed(() => props.knowledge.pages)
 const generating = computed(() => live.knowledgeGenerating.includes(props.chapterId))
+const dialogTitle = computed(() => {
+  const short = (props.chapterId || '').replace(/\.(pptx?|pdf)$/i, '')
+  return short ? `编辑知识点 · ${short}` : '编辑知识点'
+})
 
 function pagesInput(pages: number[]) {
   return pageRanges(pages, ', ', '-')
 }
 
+function hydrateRows() {
+  rows.value = props.knowledge.sections.map((s) => ({
+    number: s.number,
+    title: s.title,
+    pages: pagesInput(s.pages),
+    points: s.points.map((p) => ({
+      number: p.number,
+      title: p.title,
+      origTitle: p.title,
+      brief: p.brief ?? '',
+      pages: pagesInput(p.pages),
+    })),
+  }))
+  dirty.value = false
+}
+
 watch(
-  () => [props.modelValue, props.knowledge] as const,
-  ([open]) => {
-    if (!open) return
-    rows.value = props.knowledge.sections.map((s) => ({
-      number: s.number,
-      title: s.title,
-      pages: pagesInput(s.pages),
-      points: s.points.map((p) => ({
-        number: p.number,
-        title: p.title,
-        brief: p.brief ?? '',
-        pages: pagesInput(p.pages),
-      })),
-    }))
+  () => [props.modelValue, props.chapterId] as const,
+  ([isOpen]) => {
+    if (!isOpen) {
+      dirty.value = false
+      return
+    }
+    hydrateRows()
   },
   { immediate: true },
+)
+
+// 后台任务刷新 props.knowledge 时，若老师正在编辑（dirty=true）绝不静默覆盖未保存草稿
+watch(
+  () => props.knowledge,
+  () => {
+    if (props.modelValue && !dirty.value) hydrateRows()
+  },
+)
+
+watch(
+  rows,
+  () => {
+    if (props.modelValue) dirty.value = true
+  },
+  { deep: true },
 )
 
 const open = computed({
@@ -95,16 +126,37 @@ const loose = computed(() => {
 })
 
 function addPoint(section: SectionRow, at: number) {
+  dirty.value = true
   section.points.splice(at, 0, {
     number: '',
     title: '',
+    origTitle: '',
     brief: '',
     pages: '',
   })
 }
 
 function addSection() {
+  dirty.value = true
   rows.value.push({ number: '', title: '', pages: '', points: [] })
+}
+
+async function removeSection(si: number) {
+  const sec = rows.value[si]
+  if (!sec) return
+  if (sec.points.length > 0) {
+    try {
+      await ElMessageBox.confirm(
+        `将删除「${sec.title || sec.number || '该节'}」及其下属的 ${sec.points.length} 个知识点，是否继续？`,
+        '删除整节',
+        { confirmButtonText: '删除', cancelButtonText: '取消', type: 'warning', confirmButtonClass: 'el-button--danger' },
+      )
+    } catch {
+      return
+    }
+  }
+  dirty.value = true
+  rows.value.splice(si, 1)
 }
 
 function payload(): KnowledgeSection[] {
@@ -117,6 +169,7 @@ function payload(): KnowledgeSection[] {
       .map((p) => ({
         number: p.number.trim(),
         title: p.title.trim(),
+        ...(p.origTitle ? { origTitle: p.origTitle } : {}),
         brief: p.brief.trim(),
         pages: check(p).pages,
       })),
@@ -147,7 +200,14 @@ async function regenerate() {
 </script>
 
 <template>
-  <el-dialog v-model="open" title="编辑知识点" width="min(840px, 94vw)" append-to-body class="kd-dialog">
+  <el-dialog
+    v-model="open"
+    :title="dialogTitle"
+    :close-on-click-modal="!dirty && !saving"
+    width="min(840px, 94vw)"
+    append-to-body
+    class="kd-dialog"
+  >
     <div class="kd-head">
       <span>节 / 知识点</span>
       <span>说明</span>
@@ -166,7 +226,7 @@ async function regenerate() {
           <el-input v-model="s.pages" size="small" placeholder="可空" :class="{ bad: check(s).error }" />
           <span class="ops">
             <button type="button" title="在下面加知识点" @click="addPoint(s, 0)"><AppIcon name="plus" :size="14" /></button>
-            <button type="button" class="danger" title="删除这一节" @click="rows.splice(si, 1)"><AppIcon name="trash" :size="14" /></button>
+            <button type="button" class="danger" title="删除这一节" @click="removeSection(si)"><AppIcon name="trash" :size="14" /></button>
           </span>
         </div>
         <div v-for="(p, pi) in s.points" :key="pi" class="kd-row pt">

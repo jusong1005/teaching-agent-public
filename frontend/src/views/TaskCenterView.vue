@@ -9,9 +9,9 @@
  *  2. **「暂停」= 停进程 + 靠逐页缓存续跑**：已完成页不会重做，再跑一次零花费；
  *  3. 任务状态落在本地库里，日志与产物都在磁盘上（`.work/jobs/<id>.log`），重启后可继续查看。
  */
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 
 import AppIcon from '@/components/AppIcon.vue'
 import EmptyState from '@/components/EmptyState.vue'
@@ -88,7 +88,7 @@ const HINTS: { re: RegExp; text: string }[] = [
 ]
 
 async function diagnoseFailed() {
-  const failed = live.jobs.filter((j) => j.status === 'failed').slice(0, 3)
+  const failed = live.jobs.filter((j) => j.status === 'failed').slice(0, 12)
   for (const job of failed) {
     if (failureHints.value[job.id]) continue
     const detail = await live.jobDetail(job.id)
@@ -105,6 +105,13 @@ async function diagnoseFailed() {
     }
   }
 }
+
+watch(
+  () => live.jobs.filter((j) => j.status === 'failed').map((j) => j.id).join(','),
+  (sig) => {
+    if (sig) void diagnoseFailed()
+  },
+)
 
 const counts = computed(() => ({
   running: jobs.value.filter((j) => j.status === 'running' || j.status === 'queued').length,
@@ -152,7 +159,7 @@ function statusText(status: JobInfo['status']) {
       done: '已完成',
       failed: '失败',
       stopped: '已停止',
-      'cost-capped': '已停止',
+      'cost-capped': '已达费用上限',
       interrupted: '已中断',
     }[status] ?? status
   )
@@ -189,23 +196,108 @@ async function copyPath(path: string) {
   else ElMessage.warning('复制失败，请手动复制')
 }
 
+const stoppingAll = ref(false)
+const clearingHistory = ref(false)
+const retryingId = ref('')
+const finishedCount = computed(() =>
+  jobs.value.filter((j) => j.status !== 'running' && j.status !== 'queued').length,
+)
+
 async function stop(job: JobInfo) {
   const stopped = await live.stopJob(job.id)
   ElMessage.warning(stopped?.note ?? '已请求停止')
 }
 
+async function stopAll() {
+  const activeCount = counts.value.running
+  if (!activeCount || stoppingAll.value) return
+  if (activeCount > 1) {
+    try {
+      await ElMessageBox.confirm(
+        `将立即停止全部 ${activeCount} 个运行中与排队中的任务，已完成页面会保留在缓存中。`,
+        '停止全部任务',
+        { confirmButtonText: '全部停止', cancelButtonText: '取消', type: 'warning', confirmButtonClass: 'el-button--danger' },
+      )
+    } catch {
+      return
+    }
+  }
+  stoppingAll.value = true
+  try {
+    const n = await live.stopAllJobs()
+    if (n === null) ElMessage.error(live.error || '全部停止失败')
+    else ElMessage.warning(`已停止全部 ${n} 个任务`)
+  } finally {
+    stoppingAll.value = false
+  }
+}
+
+async function retry(job: JobInfo) {
+  if (retryingId.value) return
+  retryingId.value = job.id
+  try {
+    const next = await live.retryJob(job.id)
+    if (!next) ElMessage.error(`重试失败：${live.error || '未知错误'}`)
+    else ElMessage.success(`已重新发起：${next.title}（已完成页面自动复用）`)
+  } finally {
+    retryingId.value = ''
+  }
+}
+
+async function clearHistory() {
+  if (clearingHistory.value || !finishedCount.value) return
+  try {
+    await ElMessageBox.confirm(
+      `将清理 ${finishedCount.value} 条已结束的任务记录（进行中与排队任务及已生成课程不受影响）。`,
+      '清理历史任务',
+      { confirmButtonText: '清理', cancelButtonText: '取消', type: 'warning' },
+    )
+  } catch {
+    return
+  }
+  clearingHistory.value = true
+  try {
+    const n = await live.clearFinishedJobs()
+    if (n === null) ElMessage.error(`清理失败：${live.error || '未知错误'}`)
+    else {
+      if (openId.value && !live.jobs.some((j) => j.id === openId.value)) {
+        openId.value = ''
+        openLog.value = null
+      }
+      ElMessage.success(`已清理 ${n} 条历史记录`)
+    }
+  } finally {
+    clearingHistory.value = false
+  }
+}
+
 /** 刷新要有反馈：否则老师点了不知道有没有生效 */
 async function refresh() {
   await live.loadJobs()
+  void diagnoseFailed()
+  if (openId.value) {
+    const detail = await live.jobDetail(openId.value)
+    if (detail?.log) openLog.value = detail.log
+  }
   ElMessage.success(live.jobs.length ? `已刷新：${live.jobs.length} 个任务` : '已刷新：暂无任务')
 }
 
 onMounted(() => {
   if (live.status === 'idle') void live.connect()
   void live.loadJobs().then(() => diagnoseFailed())
-  // 有任务在跑就每 1.5 秒刷一次（进度来自进程日志，只能轮询）
+  // 有任务在跑就每 1.5 秒刷一次（进度与展开日志同步更新）
   timer = window.setInterval(() => {
-    if (live.jobs.some((j) => j.status === 'running' || j.status === 'queued')) void live.loadJobs()
+    if (live.jobs.some((j) => j.status === 'running' || j.status === 'queued')) {
+      void live.loadJobs()
+      if (openId.value) {
+        const cur = live.jobs.find((j) => j.id === openId.value)
+        if (cur && cur.status === 'running') {
+          void live.jobDetail(openId.value).then((detail) => {
+            if (detail?.log && openId.value === cur.id) openLog.value = detail.log
+          })
+        }
+      }
+    }
   }, 1500)
 })
 
@@ -217,18 +309,36 @@ onBeforeUnmount(() => {
 <template>
   <ShellPage title="任务" :sub="live.online ? '' : '本机服务未连接'">
     <template #actions>
+      <el-button
+        v-if="counts.running > 0"
+        size="small"
+        type="danger"
+        plain
+        :loading="stoppingAll"
+        @click="stopAll"
+      >
+        <AppIcon name="pause" :size="13" /> 全部停止（{{ counts.running }}）
+      </el-button>
+      <el-button
+        v-if="finishedCount > 0"
+        size="small"
+        :loading="clearingHistory"
+        @click="clearHistory"
+      >
+        <AppIcon name="trash" :size="13" /> 清理历史
+      </el-button>
       <el-button size="small" @click="refresh">
         <AppIcon name="refresh" :size="13" /> 刷新
       </el-button>
-      <el-button size="small" type="primary" @click="router.push('/courses?focus=generate')">
-        <AppIcon name="wand" :size="13" /> 新建任务
+      <el-button v-if="jobs.length" size="small" type="primary" @click="router.push('/courses?focus=generate')">
+        <AppIcon name="wand" :size="13" /> 前往课程开始生成
       </el-button>
     </template>
 
     <EmptyState v-if="!live.online" icon="server" title="本机服务未连接" />
 
-    <EmptyState v-else-if="!jobs.length" icon="list-checks" title="暂无任务" hint="在课程页选择课件开始生成后，任务进度与日志会实时显示在这里">
-      <el-button size="small" type="primary" @click="router.push('/courses?focus=generate')">新建任务</el-button>
+    <EmptyState v-else-if="!jobs.length" icon="list-checks" title="暂无任务" hint="在课程页发起生成后，进度与日志会显示在此处">
+      <el-button type="primary" @click="router.push('/courses?focus=generate')">前往课程开始生成</el-button>
     </EmptyState>
 
     <div v-else class="wrap stack">
@@ -326,6 +436,18 @@ onBeforeUnmount(() => {
                 <AppIcon name="pause" :size="12" /> {{ job.status === 'queued' ? '取消排队' : '停止' }}
               </el-button>
               <el-button
+                v-if="job.status === 'failed' || job.status === 'stopped' || job.status === 'interrupted'"
+                size="small"
+                type="primary"
+                plain
+                :loading="retryingId === job.id"
+                :disabled="Boolean(retryingId)"
+                title="按原参数继续执行（已完成页自动复用）"
+                @click="retry(job)"
+              >
+                <AppIcon name="rotate-cw" :size="12" /> 重试
+              </el-button>
+              <el-button
                 v-if="job.courseId && existingCourses.has(job.courseId)"
                 size="small"
                 text
@@ -338,9 +460,6 @@ onBeforeUnmount(() => {
                 <AppIcon name="terminal" :size="13" />
                 {{ openId === job.id ? '收起日志' : '查看日志' }}
               </el-button>
-              <el-button size="small" text :title="job.logPath" @click="copyPath(job.logPath)">
-                <AppIcon name="copy" :size="12" /> 复制日志路径
-              </el-button>
             </div>
 
             <div v-if="openId === job.id" class="log-panel">
@@ -349,7 +468,11 @@ onBeforeUnmount(() => {
                   <AppIcon name="terminal" :size="12" />
                   <span>终端日志输出</span>
                 </span>
+                <span class="spacer" />
                 <span class="log-count num">{{ (openLog ?? []).length }} 行</span>
+                <el-button size="small" text :title="job.logPath" @click="copyPath(job.logPath)">
+                  <AppIcon name="copy" :size="12" /> 复制路径
+                </el-button>
               </div>
               <pre class="log">{{ (openLog ?? []).join('\n') || '暂无输出' }}</pre>
             </div>

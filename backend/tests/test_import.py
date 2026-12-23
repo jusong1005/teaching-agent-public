@@ -376,6 +376,7 @@ class TestCatalog(ImportTestCase):
         self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
         payload = response.get_json()
         self.assertTrue(payload["ok"])
+        self.assertEqual(payload["failed"], [])
         self.assertEqual({item["id"] for item in payload["deleted"]}, {first["chapterId"], second["chapterId"]})
         self.assertEqual(payload["catalog"]["courses"], [])
         self.assertEqual(payload["catalog"]["unassigned"], [])
@@ -386,6 +387,66 @@ class TestCatalog(ImportTestCase):
             moved = Path(item["movedTo"])
             self.assertTrue(moved.exists())
             self.assertTrue((moved / server.IMPORTED_SOURCE_DIR).exists())
+
+    def test_same_courseware_imported_to_unassigned_is_isolated_from_existing_course(self):
+        course = self.client.post("/api/catalog/courses", json={"name": "机器学习"}).get_json()["course"]
+        content = b"same slide bytes"
+        self.client.post(
+            "/api/import",
+            data={"file": (io.BytesIO(content), "第1讲.pdf"), "courseId": course["id"]},
+            content_type="multipart/form-data",
+        )
+        unassigned = self.upload("第1讲.pdf", content)
+        self.assertEqual(unassigned.status_code, 201, unassigned.get_data(as_text=True))
+        self.assertEqual(unassigned.get_json()["chapterId"], "第1讲-副本")
+        listing = self.catalog()
+        self.assertEqual(listing["courses"][0]["chapters"], ["第1讲"])
+        self.assertEqual(listing["unassigned"], ["第1讲-副本"])
+
+    def test_delete_cascade_on_duplicate_course_preserves_original_course(self):
+        first = self.client.post("/api/catalog/courses", json={"name": "机器学习"}).get_json()["course"]
+        second = self.client.post("/api/catalog/courses", json={"name": "test"}).get_json()["course"]
+        content = b"shared lecture pdf"
+        self.client.post(
+            "/api/import",
+            data={"file": (io.BytesIO(content), "第1讲.pdf"), "courseId": first["id"]},
+            content_type="multipart/form-data",
+        )
+        dup = self.client.post(
+            "/api/import",
+            data={"file": (io.BytesIO(content), "第1讲.pdf"), "courseId": second["id"]},
+            content_type="multipart/form-data",
+        ).get_json()
+        self.assertEqual(dup["chapterId"], "第1讲-副本")
+
+        res = self.client.post(f"/api/catalog/courses/{second['id']}/delete-cascade")
+        self.assertEqual(res.status_code, 200, res.get_data(as_text=True))
+        body = res.get_json()
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["failed"], [])
+        self.assertTrue((self.import_dir / "第1讲.pdf").is_file(), "原课程源文件不能被删")
+        self.assertFalse((self.import_dir / "第1讲-副本.pdf").exists(), "被删课程副本应移入回收站")
+        self.assertEqual(body["catalog"]["courses"][0]["chapters"], ["第1讲"])
+
+    def test_delete_cascade_moves_orphan_exam_file_to_trash(self):
+        from lectio import exams as exams_mod
+
+        course = self.client.post("/api/catalog/courses", json={"name": "期末课"}).get_json()["course"]
+        exam_file = exams_mod.course_exam_file(course["id"])
+        exam_file.parent.mkdir(parents=True, exist_ok=True)
+        exam_file.write_text('{"exams":[{"id":"e1"}]}', encoding="utf-8")
+
+        res = self.client.post(f"/api/catalog/courses/{course['id']}/delete-cascade")
+        self.assertEqual(res.status_code, 200, res.get_data(as_text=True))
+        self.assertFalse(exam_file.exists(), "删除课程后孤儿试卷文件应被移入回收目录")
+
+    def test_unassigned_course_scope_dirs_returns_all_unassigned_chapters(self):
+        out = self.root / "output"
+        (out / "第1章").mkdir(parents=True)
+        (out / "第2章").mkdir(parents=True)
+        root_title, dirs = server._course_scope_dirs("第1章", out / "第1章", "course")
+        self.assertEqual(root_title, "未归类")
+        self.assertEqual([cid for cid, _ in dirs], ["第1章", "第2章"])
 
     def test_rejections(self):
         self.assertEqual(self.client.post("/api/catalog/courses", json={"name": " "}).status_code, 400)

@@ -313,7 +313,7 @@ async function remove() {
             allow-create
             clearable
             default-first-option
-            placeholder="可选：填写兼容 /audio/speech 的模型（如 glm-tts、tts-1）"
+            placeholder="可选：填写支持语音合成的模型名（如 glm-tts、tts-1）"
             @change="commit"
           >
             <el-option-group v-for="g in ttsGroups" :key="g.label" :label="g.label">

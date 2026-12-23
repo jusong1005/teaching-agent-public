@@ -4,11 +4,12 @@
  *  老师反馈音频乱读：中文音色念 `16:9`、`H.264`、`44.1kHz` 能不能念对只能靠听，程序只负责找出来。
  *  读法存在章目录的 `读音.json`，只改念的文字，字幕仍显示原文；读法变了的页要重新合成音频。
  *  多音字程序找不准，老师可以自己加一行（写法填那个词，读作填同音字）。 */
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 
 import AppIcon from '@/components/AppIcon.vue'
 import { ApiError, api, type ReadingItem } from '@/api/client'
+import { createAudioPreviewPlayer } from '@/lib/audioPreview'
 import { pageRanges } from '@/lib/format'
 
 const props = defineProps<{ modelValue: boolean; courseId: string; voice?: string }>()
@@ -23,7 +24,9 @@ const rows = ref<ReadingItem[]>([])
 const loading = ref(false)
 const saving = ref(false)
 const playing = ref(-1)
-let audio: HTMLAudioElement | null = null
+const readyRow = ref(-1)
+const player = createAudioPreviewPlayer()
+let playToken = 0
 
 function message(error: unknown) {
   return error instanceof ApiError ? error.message : String(error)
@@ -54,38 +57,89 @@ function addRow() {
   rows.value.push({ term: '', kind: '自定义', pages: [], count: 0, reading: '' })
 }
 
-let activeUrl: string | null = null
+function removeRow(index: number) {
+  if (playing.value === index || readyRow.value === index) stop()
+  rows.value.splice(index, 1)
+}
 
 function stop() {
-  audio?.pause()
-  audio = null
-  if (activeUrl) {
-    URL.revokeObjectURL(activeUrl)
-    activeUrl = null
-  }
+  playToken += 1
+  player.stop()
   playing.value = -1
+  readyRow.value = -1
 }
+
+onBeforeUnmount(() => {
+  stop()
+})
 
 async function listen(row: ReadingItem, i: number) {
   const text = (row.reading || row.term).trim()
   if (!text) return
+  if (playing.value === i) {
+    stop()
+    return
+  }
+  player.prime()
+  if (readyRow.value === i) {
+    const myToken = playToken
+    await player.playPrepared({
+      onPlaying: () => {
+        if (myToken === playToken) {
+          readyRow.value = -1
+          playing.value = i
+        }
+      },
+      onEnded: () => {
+        if (myToken === playToken) {
+          playing.value = -1
+          readyRow.value = -1
+        }
+      },
+      onNeedsGesture: () => {
+        if (myToken === playToken) ElMessage.info('试听音频已准备好，请再次点击播放')
+      },
+      onError: (msg) => {
+        if (myToken === playToken) {
+          stop()
+          ElMessage.error(msg)
+        }
+      },
+    })
+    return
+  }
   stop()
+  const myToken = ++playToken
   playing.value = i
   try {
     const blob = await api.ttsPreview(text, props.voice)
-    if (playing.value !== i) return
-    const url = URL.createObjectURL(blob)
-    activeUrl = url
-    audio = new Audio(url)
-    audio.onended = () => {
-      if (activeUrl === url) {
-        URL.revokeObjectURL(url)
-        activeUrl = null
-      }
-      if (playing.value === i) playing.value = -1
-    }
-    await audio.play()
+    if (myToken !== playToken) return
+    await player.playBlob(blob, {
+      onPlaying: () => {
+        if (myToken === playToken) playing.value = i
+      },
+      onEnded: () => {
+        if (myToken === playToken) {
+          playing.value = -1
+          readyRow.value = -1
+        }
+      },
+      onNeedsGesture: () => {
+        if (myToken === playToken) {
+          playing.value = -1
+          readyRow.value = i
+          ElMessage.info('试听音频已准备好，请再次点击播放')
+        }
+      },
+      onError: (msg) => {
+        if (myToken === playToken) {
+          stop()
+          ElMessage.error(msg)
+        }
+      },
+    })
   } catch (error) {
+    if (myToken !== playToken) return
     stop()
     ElMessage.error(message(error))
   }
@@ -146,6 +200,16 @@ async function save() {
               @click="playing === i ? stop() : listen(r, i)"
             >
               <AppIcon :name="playing === i ? 'pause' : 'volume'" :size="14" />
+            </button>
+            <button
+              v-if="r.kind === '自定义' || !r.count"
+              type="button"
+              class="rd-del-btn"
+              title="删除该条自定义读音"
+              aria-label="删除该条自定义读音"
+              @click="removeRow(i)"
+            >
+              <AppIcon name="x" :size="13" />
             </button>
           </span>
         </div>
@@ -281,6 +345,7 @@ async function save() {
 .ops {
   display: flex;
   justify-content: center;
+  gap: 4px;
 }
 
 .ops button {
@@ -307,6 +372,12 @@ async function save() {
   border-color: var(--accent-btn-border);
   background: var(--accent-btn-bg);
   color: var(--accent-btn-text);
+}
+
+.ops button.rd-del-btn:hover:not(:disabled) {
+  border-color: var(--danger, #dc2626);
+  background: var(--danger-weak);
+  color: var(--danger, #dc2626);
 }
 
 .ops button:disabled {

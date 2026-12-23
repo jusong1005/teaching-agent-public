@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /** 左侧 52px 极细图标轨 + 可呼出磨砂课程目录抽屉（完整保留课程树、拖拽归类、右键菜单与批量编辑）。 */
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { NavigationFailureType, isNavigationFailure, useRoute, useRouter } from 'vue-router'
 
 import AppIcon from '@/components/AppIcon.vue'
 import BatchEditChaptersDialog from '@/components/BatchEditChaptersDialog.vue'
@@ -9,6 +9,7 @@ import ContextMenu from '@/components/ContextMenu.vue'
 import { rememberedPage } from '@/components/course/SlidesPane.vue'
 import { createGroup, deleteChapter, deleteGroup, moveChapterToGroup, renameGroup, ungroupGroup } from '@/lib/courseGroups'
 import { divider, type MenuEntry } from '@/lib/menu'
+import { setupSeen } from '@/lib/setup'
 import { useLiveStore, type ChapterItem, type CourseGroup } from '@/stores/live'
 import { useProviderStore } from '@/stores/providers'
 import { useUpdaterStore } from '@/stores/updater'
@@ -18,6 +19,7 @@ const router = useRouter()
 const live = useLiveStore()
 const providers = useProviderStore()
 const updater = useUpdaterStore()
+const showSetupRailBtn = computed(() => !providers.hasOwnKey && !setupSeen() && route.path !== '/setup')
 
 const TAB_KEY = 'ta.courseTab'
 const PIN_KEY = 'ta.courseDrawerPinned'
@@ -60,6 +62,16 @@ function toggleDrawer(force?: boolean) {
     drawerPinned.value = false
     savePinned(false)
   }
+}
+
+/** 左侧图标轨点击「课程」：在非课程页时直接跳回课程页，在课程页时才开关目录抽屉 */
+function onCoursesRailClick() {
+  if (!onCourses.value) {
+    void router.push('/courses')
+    if (!drawerPinned.value) drawerOpen.value = true
+    return
+  }
+  toggleDrawer()
 }
 
 function togglePin() {
@@ -121,12 +133,23 @@ function triggerImport() {
   void router.push({ path: '/courses', query: { ...(onCoursePage.value ? route.query : {}), import: target } })
 }
 
+/** 当前选中的课程分组下可进入编辑讲稿的章节（防止切到全未生成课程时串台打开另一门课） */
+const editorChapterId = computed(() => {
+  const group = live.currentGroup
+  if (!group) return ''
+  if (live.currentId && group.chapters.some((c) => c.id === live.currentId && Boolean(c.summary))) {
+    return live.currentId
+  }
+  return group.chapters.find((c) => Boolean(c.summary))?.id ?? ''
+})
+
 function openModule(id: ModuleId) {
   closeDrawer()
   if (id === 'editor') {
-    if (!live.currentId) return
-    const targetPage = rememberedPage(live.currentId)
-    void router.push(`/courses/${encodeURIComponent(live.currentId)}/slides/${targetPage}`)
+    const cid = editorChapterId.value
+    if (!cid) return
+    const targetPage = rememberedPage(cid)
+    void router.push(`/courses/${encodeURIComponent(cid)}/slides/${targetPage}`)
     return
   }
   try {
@@ -168,6 +191,11 @@ async function openGroup(group: CourseGroup) {
     if (group.chapters.length) toggleGroupExpand(group)
     return
   }
+  // 先路由跳转（若在讲稿编辑页且有未保存改动，让路由守卫先拦截），确认放行后再改 store，避免提前清空 scriptDirty
+  if (!onCoursePage.value) {
+    const nav = await router.push({ path: '/courses', query: { tab: 'overview' } })
+    if (isNavigationFailure(nav, NavigationFailureType.aborted)) return
+  }
   await live.selectGroup(group.id)
   if (group.chapters.length) {
     expandedGroups.value = { ...expandedGroups.value, [group.id]: true }
@@ -178,37 +206,52 @@ async function openGroup(group: CourseGroup) {
     /* ignore */
   }
   closeDrawer()
-  void router.push({ path: '/courses', query: { tab: 'overview' } })
+  if (onCoursePage.value) {
+    void router.push({ path: '/courses', query: { tab: 'overview' } })
+  }
 }
 
 async function openChapter(group: CourseGroup, chapter: ChapterItem) {
+  const targetRoute = chapter.summary
+    ? onSlideEditor.value
+      ? `/courses/${encodeURIComponent(chapter.id)}/slides/${rememberedPage(chapter.id)}`
+      : onCoursePage.value && activeModule.value === 'graph'
+        ? { path: '/courses', query: { tab: 'slides', chapter: chapter.id } }
+        : onCoursePage.value && activeModule.value !== 'exams'
+          ? { query: { ...route.query, chapter: chapter.id } }
+          : { path: '/courses', query: { tab: 'overview', chapter: chapter.id } }
+    : { path: '/courses', query: { tab: 'overview', chapter: chapter.id } }
+
+  if (onSlideEditor.value && chapter.id !== String(route.params.courseId ?? '')) {
+    const nav = await router.push(targetRoute)
+    if (isNavigationFailure(nav, NavigationFailureType.aborted)) return
+  }
+
   if (live.currentGroup?.id !== group.id) await live.selectGroup(group.id)
   expandedGroups.value = { ...expandedGroups.value, [group.id]: true }
   closeDrawer()
+
   if (chapter.summary) {
     if (live.currentId !== chapter.id) await live.selectCourse(chapter.id)
-    if (onSlideEditor.value) {
-      void router.push(`/courses/${encodeURIComponent(chapter.id)}/slides/${rememberedPage(chapter.id)}`)
-      return
-    }
+    if (onSlideEditor.value) return
     if (onCoursePage.value && activeModule.value === 'graph') {
       try {
         localStorage.setItem(TAB_KEY, 'slides')
       } catch {
         /* ignore */
       }
-      void router.push({ path: '/courses', query: { tab: 'slides', chapter: chapter.id } })
+      void router.push(targetRoute)
       return
     }
     if (onCoursePage.value && activeModule.value !== 'exams') {
-      void router.replace({ query: { ...route.query, chapter: chapter.id } })
+      void router.replace(targetRoute)
     } else {
       try {
         localStorage.setItem(TAB_KEY, 'overview')
       } catch {
         /* ignore */
       }
-      void router.push({ path: '/courses', query: { tab: 'overview', chapter: chapter.id } })
+      void router.push(targetRoute)
     }
     return
   }
@@ -217,7 +260,7 @@ async function openChapter(group: CourseGroup, chapter: ChapterItem) {
   } catch {
     /* ignore */
   }
-  void router.push({ path: '/courses', query: { tab: 'overview', chapter: chapter.id } })
+  if (!onSlideEditor.value) void router.push(targetRoute)
 }
 
 async function newGroup() {
@@ -236,7 +279,7 @@ const menuItems = computed<MenuEntry[]>(() => {
     { key: 'rename', label: '重命名', icon: 'pencil', disabled: g?.virtual },
   ]
   if (g && g.chapters.length > 0) {
-    items.push({ key: 'batch-edit', label: '批量编辑课件…', icon: 'list-checks' })
+    items.push({ key: 'batch-edit', label: '批量管理章节…', icon: 'list-checks' })
   }
   items.push(divider())
   items.push({ key: 'ungroup', label: '解散课程（保留内容）', icon: 'folder', disabled: g?.virtual })
@@ -284,13 +327,25 @@ async function runMenu(key: string) {
   const group = menu.group
   if (!group) return
   if (key === 'import') {
+    const target = { path: '/courses', query: { ...(onCoursePage.value ? route.query : {}), import: group.virtual ? '-' : group.id } }
+    if (!onCoursePage.value) {
+      const nav = await router.push(target)
+      if (isNavigationFailure(nav, NavigationFailureType.aborted)) return
+    }
     await live.selectGroup(group.id)
     closeDrawer()
-    void router.push({ path: '/courses', query: { ...(onCoursePage.value ? route.query : {}), import: group.virtual ? '-' : group.id } })
+    if (onCoursePage.value) void router.push(target)
   } else if (key === 'rename') await renameGroup(group)
   else if (key === 'batch-edit') openBatchEdit(group.id)
   else if (key === 'ungroup') await ungroupGroup(group)
-  else if (key === 'delete') await deleteGroup(group)
+  else if (key === 'delete') {
+    const editingId = onSlideEditor.value ? String(route.params.courseId ?? '') : ''
+    const inDeleted = editingId && group.chapters.some((c) => c.id === editingId)
+    await deleteGroup(group)
+    if (inDeleted && !live.groups.some((g) => g.id === group.id)) {
+      void router.push('/courses')
+    }
+  }
 }
 
 /* ---------------------------------------------------------- 拖拽课件跨课程移动 + 课件右键移动 */
@@ -464,7 +519,7 @@ const chapterMenuItems = computed<MenuEntry[]>(() => {
   }))
   if (items.length) items.push(divider())
   items.push({ key: 'move-new', label: '移至新建课程…', icon: 'folder-plus' })
-  items.push({ key: 'batch-edit', label: '批量编辑课件…', icon: 'list-checks' })
+  items.push({ key: 'batch-edit', label: '批量管理章节…', icon: 'list-checks' })
   items.push(divider())
   items.push({ key: 'delete', label: '删除课件', icon: 'trash', danger: true })
   return items
@@ -520,9 +575,9 @@ const running = computed(() => live.runningJobs.length)
           class="strip-btn"
           :class="{ on: drawerOpen || onCourses }"
           :aria-expanded="drawerOpen"
-          title="课程目录"
-          aria-label="课程目录"
-          @click="toggleDrawer()"
+          :title="onCourses ? '课程目录' : '返回课程工作台'"
+          :aria-label="onCourses ? '课程目录' : '返回课程工作台'"
+          @click="onCoursesRailClick"
         >
           <AppIcon name="library" :size="18" />
           <span class="strip-lbl">课程</span>
@@ -567,7 +622,7 @@ const running = computed(() => live.runningJobs.length)
 
       <div class="rail-bottom">
         <button
-          v-if="!providers.hasOwnKey"
+          v-if="showSetupRailBtn"
           type="button"
           class="strip-btn"
           :class="{ on: route.path === '/setup' }"
@@ -609,11 +664,11 @@ const running = computed(() => live.runningJobs.length)
             v-if="live.online && live.groups.length"
             type="button"
             class="drawer-batch-btn"
-            title="多选课件进行批量移动或批量删除"
+            title="批量管理章节：多选移动、批量生成或批量删除"
             @click="openBatchEdit(live.currentGroup?.id ?? '')"
           >
             <AppIcon name="list-checks" :size="13" />
-            <span>多选管理</span>
+            <span>批量管理</span>
           </button>
           <button
             type="button"
@@ -736,7 +791,8 @@ const running = computed(() => live.runningJobs.length)
               type="button"
               class="drawer-mod"
               :class="{ on: activeModule === m.id }"
-              :disabled="m.id === 'editor' && !live.currentId"
+              :disabled="m.id === 'editor' && !editorChapterId"
+              :title="m.id === 'editor' && !editorChapterId ? '当前课程暂无已生成或已解析章节' : undefined"
               @click="openModule(m.id)"
             >
               <AppIcon :name="m.icon" :size="15" />

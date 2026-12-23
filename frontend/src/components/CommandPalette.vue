@@ -28,7 +28,9 @@ const PAGES = [
   { to: '/courses', icon: 'library', label: '课程' },
   { to: '/courses?tab=slides', icon: 'presentation', label: '课件' },
   { to: '/courses?tab=exercises', icon: 'list-tree', label: '习题' },
+  { to: '/courses?tab=exams', icon: 'file', label: '试卷' },
   { to: '/courses?tab=graph', icon: 'network', label: '知识图谱' },
+  { to: '/ask', icon: 'messages', label: '自由提问' },
   { to: '/tasks', icon: 'list-checks', label: '任务' },
   { to: '/settings', icon: 'settings', label: '设置' },
   { to: '/setup', icon: 'rocket', label: '初始设置' },
@@ -57,18 +59,31 @@ const all = computed<Hit[]>(() => {
       })
     }
     for (const c of g.chapters) {
-      if (!c.summary) continue
-      hits.push({
-        key: `course:${c.id}`,
-        icon: 'book',
-        label: c.summary.title.replace(/\.(pptx?|pdf)$/i, ''),
-        hint: `${g.name} · ${c.summary.pages} 页`,
-        run: async () => {
-          const nav = await router.push('/courses?tab=slides')
-          if (isNavigationFailure(nav, NavigationFailureType.aborted)) return
-          void live.selectCourse(c.id)
-        },
-      })
+      if (c.summary) {
+        hits.push({
+          key: `course:${c.id}`,
+          icon: 'book',
+          label: c.summary.title.replace(/\.(pptx?|pdf)$/i, ''),
+          hint: `${g.name} · ${c.summary.pages} 页`,
+          run: async () => {
+            const nav = await router.push('/courses?tab=slides')
+            if (isNavigationFailure(nav, NavigationFailureType.aborted)) return
+            void live.selectCourse(c.id)
+          },
+        })
+      } else {
+        hits.push({
+          key: `pending:${c.id}`,
+          icon: 'file',
+          label: c.id.replace(/\.(pptx?|pdf)$/i, ''),
+          hint: `${g.name} · 未生成`,
+          run: async () => {
+            const nav = await router.push({ path: '/courses', query: { tab: 'overview', chapter: c.id } })
+            if (isNavigationFailure(nav, NavigationFailureType.aborted)) return
+            void live.selectGroup(g.id)
+          },
+        })
+      }
     }
   }
   const course = live.currentCourse

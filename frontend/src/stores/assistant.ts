@@ -588,6 +588,7 @@ export const useAssistantStore = defineStore('assistant', {
 
       abortCtrl = new AbortController()
       let streamErr = ''
+      let receivedDone = false
       try {
         await api.assistantChatStream(
           {
@@ -611,6 +612,7 @@ export const useAssistantStore = defineStore('assistant', {
               this.streamingText += piece
             },
             onDone: (done) => {
+              receivedDone = true
               this.messages = [...this.messages, done.message]
               this.streamingReasoning = ''
               this.streamingText = ''
@@ -621,7 +623,12 @@ export const useAssistantStore = defineStore('assistant', {
             },
           },
         )
-        if (streamErr) ElMessage.error(`生成失败：${streamErr}`)
+        if (streamErr) {
+          if (!receivedDone && !this.draftText.trim()) {
+            this.draftText = ctx.prompt
+          }
+          ElMessage.error(`生成失败：${streamErr}`)
+        }
       } catch (error) {
         if ((error as Error)?.name === 'AbortError') {
           if (this.streamingText.trim()) {
@@ -654,6 +661,34 @@ export const useAssistantStore = defineStore('assistant', {
         this.streamingText = ''
         this.streamingSources = []
       }
+    },
+
+    async regenerateForMessage(
+      assistantMsgId: string,
+      ctx: { scope: string; groupId: string; chapterId: string; activePage?: number },
+    ) {
+      if (this.busy) return
+      const idx = this.messages.findIndex((m) => m.id === assistantMsgId)
+      if (idx <= 0) return
+      let userMsg: AssistantMessage | null = null
+      for (let i = idx - 1; i >= 0; i -= 1) {
+        if (this.messages[i].role === 'user') {
+          userMsg = this.messages[i]
+          break
+        }
+      }
+      if (!userMsg || !userMsg.content.trim()) return
+      const mentions = [...(userMsg.mentions ?? [])]
+      const scope = ctx.scope || ctx.groupId || ctx.chapterId || '__global'
+      if (userMsg.mode === 'exercise') {
+        await this.sendExerciseRequest({ ...ctx, scope, prompt: userMsg.content, mentions })
+        return
+      }
+      if (userMsg.mode === 'rewrite') {
+        await this.sendRewriteRequest({ ...ctx, scope, prompt: userMsg.content, mentions, activePage: ctx.activePage ?? 0 })
+        return
+      }
+      await this.sendChatRequest({ ...ctx, scope, prompt: userMsg.content, mentions })
     },
 
     async sendExerciseRequest(ctx: {

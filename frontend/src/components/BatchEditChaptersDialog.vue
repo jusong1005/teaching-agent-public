@@ -1,11 +1,12 @@
 <script setup lang="ts">
 /** 批量编辑课件：多选 PPT 后一次移动到其他课程 / 新建课程 / 未归类，或批量删除。 */
 import { computed, ref, watch } from 'vue'
-import { ElMessageBox } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 
 import AppIcon from '@/components/AppIcon.vue'
 import { createGroup, deleteChapters, moveChaptersToGroup } from '@/lib/courseGroups'
 import { UNASSIGNED, useLiveStore, type ChapterItem, type CourseGroup } from '@/stores/live'
+import { useProviderStore } from '@/stores/providers'
 
 const props = defineProps<{
   modelValue: boolean
@@ -20,6 +21,7 @@ const emit = defineEmits<{
 }>()
 
 const live = useLiveStore()
+const providers = useProviderStore()
 
 const NEW_GROUP = '__new'
 const scopeMode = ref<'group' | 'all'>('all')
@@ -28,7 +30,8 @@ const selectedIds = ref<string[]>([])
 const moveTarget = ref('')
 const moving = ref(false)
 const deleting = ref(false)
-const busy = computed(() => moving.value || deleting.value)
+const generating = ref(false)
+const busy = computed(() => moving.value || deleting.value || generating.value)
 
 const currentGroup = computed<CourseGroup | null>(
   () => (props.initialGroupId ? live.groups.find((g) => g.id === props.initialGroupId) ?? null : null),
@@ -98,17 +101,20 @@ const visiblePendingIds = computed(() =>
 
 const selectedSet = computed(() => new Set(selectedIds.value))
 
+// 切换课程范围或搜索词时自动收敛选中项到当前可见列表，彻底杜绝误删屏幕外隐藏的他课课件
+watch(
+  visibleSelectableIds,
+  (ids) => {
+    if (!selectedIds.value.length) return
+    const visible = new Set(ids)
+    const pruned = selectedIds.value.filter((id) => visible.has(id))
+    if (pruned.length !== selectedIds.value.length) selectedIds.value = pruned
+  },
+)
+
 const selectedChapters = computed<ChapterItem[]>(() => {
   const set = selectedSet.value
-  const map = new Map<string, ChapterItem>()
-  for (const g of live.groups) {
-    for (const ch of g.chapters) {
-      if (set.has(ch.id) && isSelectable(ch) && !map.has(ch.id)) {
-        map.set(ch.id, ch)
-      }
-    }
-  }
-  return [...map.values()]
+  return visibleChapters.value.filter((ch) => set.has(ch.id) && isSelectable(ch))
 })
 
 const deletableSelected = computed(() => selectedChapters.value.filter((ch) => !isRunning(ch)))
@@ -237,12 +243,52 @@ async function confirmBatchDelete() {
     deleting.value = false
   }
 }
+async function runBatchGenerate(kind: 'notes' | 'full') {
+  const chosen = deletableSelected.value
+  if (!chosen.length || busy.value) return
+  if (!providers.hasOwnKey) {
+    ElMessage.warning('请先到「设置 → 模型服务」填写文本模型 API Key')
+    return
+  }
+  if (kind === 'full' && !providers.ttsReady) {
+    ElMessage.warning(providers.ttsProblem || '语音合成服务尚未就绪，请先到「设置 → 模型服务」配置')
+    return
+  }
+  const label = kind === 'full' ? '一键生成到视频' : '生成讲稿'
+  try {
+    await ElMessageBox.confirm(
+      `将为已选的 ${chosen.length} 个章节依次排队执行「${label}」（按模型用量计费，已完成部分会自动复用）。`,
+      `批量${label}`,
+      { confirmButtonText: `开始生成（${chosen.length} 章）`, cancelButtonText: '取消', type: 'info' },
+    )
+  } catch {
+    return
+  }
+  generating.value = true
+  try {
+    const res = await live.startBatchJob('', {
+      kind,
+      chapterIds: chosen.map((c) => c.id),
+      voice: kind === 'full' ? providers.defaultVoice || undefined : undefined,
+      noChapterVideo: kind === 'full' ? true : undefined,
+    })
+    if (!res) {
+      ElMessage.error(`启动失败：${live.error || '未知错误'}`)
+      return
+    }
+    ElMessage.success(`已排队 ${res.total} 个章节任务，可在「任务」页查看进度`)
+    emit('update:modelValue', false)
+  } finally {
+    generating.value = false
+  }
+}
+
 </script>
 
 <template>
   <el-dialog
     :model-value="modelValue"
-    title="批量编辑课件"
+    title="批量管理章节"
     width="min(600px, 92vw)"
     align-center
     append-to-body
@@ -368,6 +414,30 @@ async function confirmBatchDelete() {
           </el-button>
         </div>
         <div class="bd-foot-right">
+          <el-dropdown
+            trigger="click"
+            :disabled="!deletableSelected.length || busy"
+            @command="(cmd: string) => runBatchGenerate(cmd as 'notes' | 'full')"
+          >
+            <el-button
+              size="small"
+              type="primary"
+              plain
+              :loading="generating"
+              :disabled="!deletableSelected.length || busy"
+              :title="selectedChapters.length && !deletableSelected.length ? '所选章节正在运行任务，暂不可批量生成' : '对已选章节批量排队生成讲稿或视频'"
+            >
+              <AppIcon name="wand" :size="13" />
+              {{ deletableSelected.length ? `批量生成（${deletableSelected.length}）` : '批量生成' }}
+              <AppIcon name="chevron-down" :size="12" style="margin-left: 3px" />
+            </el-button>
+            <template #dropdown>
+              <el-dropdown-menu>
+                <el-dropdown-item command="notes">生成讲稿 · 计费</el-dropdown-item>
+                <el-dropdown-item command="full">一键生成到视频 · 计费</el-dropdown-item>
+              </el-dropdown-menu>
+            </template>
+          </el-dropdown>
           <el-button
             size="small"
             type="danger"

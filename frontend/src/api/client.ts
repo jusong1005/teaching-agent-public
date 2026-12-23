@@ -822,6 +822,11 @@ export interface StartJobPayload {
   titleBar?: boolean
 }
 
+export interface StartBatchJobPayload extends StartJobPayload {
+  /** 可选：显式指定只批量生成这几个章节（例如刚刚批量导入的那几份课件） */
+  chapterIds?: string[]
+}
+
 export interface BatchJobResult {
   batchId: string
   groupId: string
@@ -841,7 +846,7 @@ export interface CatalogDeleteCascadeResult {
     removedSources: string[]
     protectedSources?: string[]
   }[]
-  failed: { id: string; reason: string }[]
+  failed?: { id: string; reason: string }[]
   catalog: Catalog
 }
 
@@ -1435,10 +1440,16 @@ export const api = {
   job: (id: string) => get<JobInfo>(`/api/jobs/${id}`),
   /** 发起真实任务：跑 CLI 子进程（参数走后端白名单） */
   startJob: (payload: StartJobPayload) => post<JobInfo>('/api/jobs', payload),
-  /** 按课程中的全部章节创建一组普通子任务，groupId 可为 __unassigned */
-  startBatchJob: (groupId: string, payload: StartJobPayload) =>
-    post<BatchJobResult>('/api/jobs/batch', { ...payload, groupId }),
+  /** 按课程中的全部章节或显式 chapterIds 创建一组普通子任务，groupId 可为 __unassigned */
+  startBatchJob: (groupId: string, payload: StartBatchJobPayload) =>
+    post<BatchJobResult>('/api/jobs/batch', { ...payload, ...(groupId ? { groupId } : {}) }),
   stopJob: (id: string) => post<JobInfo>(`/api/jobs/${id}/stop`, {}),
+  /** 一键停止全部运行中与排队中的任务，绝不触发下一条排队任务继续启动 */
+  stopAllJobs: () => post<{ ok: boolean; stopped: number; jobs: JobInfo[] }>('/api/jobs/stop-all', {}),
+  /** 重试已失败/已停止/已中断的历史任务（默认断点续传） */
+  retryJob: (id: string) => post<JobInfo>(`/api/jobs/${id}/retry`, {}),
+  /** 清理所有已结束的历史任务记录 */
+  clearFinishedJobs: () => post<{ ok: boolean; cleared: number; jobs: JobInfo[] }>('/api/jobs/clear', {}),
   /* ---------------------------------------------------------- 习题 */
   exercises: (id: string) => get<ExerciseSet>(`/api/courses/${encodeURIComponent(id)}/exercises`),
   /** 出题：调用模型，按用量计费 */
@@ -1460,6 +1471,96 @@ export const api = {
       mentions?: MentionItem[]
     },
   ) => post<ExerciseGenerateResult>(`/api/courses/${encodeURIComponent(id)}/exercises/generate`, payload, 300000),
+  /** SSE 实时流式出题：边按题型/知识点批次出题边推送真实进度，最后返回与 generateExercises 一致的完整结果 */
+  generateExercisesStream: async (
+    id: string,
+    payload: {
+      single: number
+      multiple: number
+      judge: number
+      blank?: number
+      short?: number
+      pageFrom?: number
+      pageTo?: number
+      points?: string[]
+      pointQuotas?: PointExerciseQuota[]
+      stylePreset?: ExerciseStylePreset
+      customPrompt?: string
+      difficulty?: ExerciseDifficulty | ''
+      mentions?: MentionItem[]
+    },
+    handlers: {
+      onProgress?: (info: {
+        percent: number
+        stage: string
+        done: number
+        total: number
+        completedBatches: number
+        totalBatches: number
+      }) => void
+      signal?: AbortSignal
+    } = {},
+  ): Promise<ExerciseGenerateResult> => {
+    const res = await fetch(`${API_BASE}/api/courses/${encodeURIComponent(id)}/exercises/generate/stream`, {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json', Accept: 'text/event-stream' }),
+      body: JSON.stringify(payload),
+      signal: handlers.signal,
+    })
+    if (!res.ok) {
+      let msg = res.statusText || '请求失败'
+      try {
+        const err = (await res.json()) as { message?: string; description?: string }
+        msg = err.message || err.description || msg
+      } catch {
+        /* ignore */
+      }
+      throw new ApiError(msg, res.status)
+    }
+    const reader = res.body?.getReader()
+    if (!reader) throw new ApiError('浏览器不支持流式响应', 0)
+    const decoder = new TextDecoder('utf-8')
+    let buffer = ''
+    let eventName = 'message'
+    let finalResult: ExerciseGenerateResult | null = null
+    let streamError = ''
+    const dispatch = (evt: string, rawData: string) => {
+      if (!rawData) return
+      try {
+        const parsed = JSON.parse(rawData)
+        if (evt === 'progress') handlers.onProgress?.(parsed)
+        else if (evt === 'done') finalResult = parsed as ExerciseGenerateResult
+        else if (evt === 'error') streamError = String(parsed.error ?? '生成失败')
+      } catch {
+        /* ignore malformed chunk */
+      }
+    }
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      const lines = buffer.split(/\r?\n/)
+      buffer = lines.pop() ?? ''
+      for (const line of lines) {
+        if (!line) {
+          eventName = 'message'
+          continue
+        }
+        if (line.startsWith(':')) continue
+        if (line.startsWith('event:')) {
+          eventName = line.slice(6).trim()
+        } else if (line.startsWith('data:')) {
+          dispatch(eventName, line.slice(5).trim())
+        }
+      }
+    }
+    if (buffer.trim().startsWith('data:')) {
+      dispatch(eventName, buffer.trim().slice(5).trim())
+    }
+    if (streamError) throw new ApiError(streamError, 500)
+    if (!finalResult) throw new ApiError('出题流提前结束，未收到结果', 0)
+    return finalResult
+  },
   updateQuestion: (id: string, qid: string, patch: Record<string, unknown>) =>
     post<ExerciseSet>(`/api/courses/${encodeURIComponent(id)}/exercises/${qid}`, patch),
   aiEditQuestion: (
@@ -1539,6 +1640,7 @@ export const api = {
     groupId: string,
     payload: {
       chapters: string[]
+      chapterWeights?: Record<string, number>
       sections: ExamSectionBlueprint[]
       abMode?: boolean
       maxOverlapRate?: number
@@ -1563,10 +1665,14 @@ export const api = {
       `/api/catalog/courses/${encodeURIComponent(groupId)}/exams/${encodeURIComponent(examId)}`,
       patch,
     ),
-  examCandidates: (groupId: string, examId: string, variant: 'A' | 'B', uid: string) =>
-    get<{ candidates: ExamCandidate[] }>(
-      `/api/catalog/courses/${encodeURIComponent(groupId)}/exams/${encodeURIComponent(examId)}/candidates?variant=${variant}&uid=${encodeURIComponent(uid)}`,
-    ),
+  examCandidates: (groupId: string, examId: string, variant: 'A' | 'B', uid = '', qtype = '') => {
+    const qs = new URLSearchParams({ variant })
+    if (uid) qs.set('uid', uid)
+    if (qtype) qs.set('type', qtype)
+    return get<{ candidates: ExamCandidate[] }>(
+      `/api/catalog/courses/${encodeURIComponent(groupId)}/exams/${encodeURIComponent(examId)}/candidates?${qs.toString()}`,
+    )
+  },
   examExportUrl: (groupId: string, examId: string, kind: ExamExportKind, variant: 'A' | 'B' = 'A') =>
     withToken(
       `${API_BASE}/api/catalog/courses/${encodeURIComponent(groupId)}/exams/${encodeURIComponent(examId)}/export?kind=${kind}&variant=${variant}`,
@@ -1655,11 +1761,17 @@ export const api = {
     post<{ ok: boolean; deleted: number }>('/api/assistant/messages/delete', { ids }),
   exercisesBatchDelete: (items: Array<{ chapterId: string; id: string }>) =>
     post<{ ok: boolean; deleted: number }>('/api/exercises/batch-delete', { items }),
+  exercisesBatchReview: (items: Array<{ chapterId: string; id: string }>, reviewed: boolean) =>
+    post<{ ok: boolean; updated: number; reviewed: boolean }>('/api/exercises/batch-review', { items, reviewed }),
   exercisesBatchAiEdit: (items: Array<{ chapterId: string; id: string }>, instruction: string) =>
-    post<{ ok: boolean; updated: number; failed: number; errors: string[] }>('/api/exercises/batch-ai-edit', {
-      items,
-      instruction,
-    }),
+    post<{ ok: boolean; updated: number; failed: number; errors: string[] }>(
+      '/api/exercises/batch-ai-edit',
+      {
+        items,
+        instruction,
+      },
+      300000,
+    ),
   assistantHistory: (scope: string) =>
     get<{ scope: string; messages: AssistantMessage[] }>(`/api/assistant/history?scope=${encodeURIComponent(scope)}`),
   assistantClearHistory: (scope: string) =>

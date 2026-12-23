@@ -8,7 +8,7 @@
  */
 import { defineStore } from 'pinia'
 
-import { ApiError, api, type Catalog, type CourseDetail, type Knowledge, type KnowledgeGenerateResult, type CourseSummary, type Health, type ImportedFile, type JobInfo, type JobKind, type NotesHistory, type NotesWriteResult, type PageDetail, type ScriptWriteResult, type SourceInfo, type SpeechRateReport, type StartJobPayload } from '@/api/client'
+import { ApiError, api, type Catalog, type CourseDetail, type Knowledge, type KnowledgeGenerateResult, type CourseSummary, type Health, type ImportedFile, type JobInfo, type JobKind, type NotesHistory, type NotesWriteResult, type PageDetail, type ScriptWriteResult, type SourceInfo, type SpeechRateReport, type StartBatchJobPayload, type StartJobPayload } from '@/api/client'
 
 export type LiveStatus = 'idle' | 'connecting' | 'online' | 'offline'
 
@@ -432,6 +432,7 @@ export const useLiveStore = defineStore('live', {
       try {
         const job = await api.startJob(payload)
         await this.loadJobs()
+        this.watchJobs()
         return job
       } catch (error) {
         this.error = error instanceof ApiError ? error.message : String(error)
@@ -441,12 +442,13 @@ export const useLiveStore = defineStore('live', {
       }
     },
 
-    /** 按大课程的全部章节发起批量任务。后端返回的子任务仍是普通 JobInfo。 */
-    async startBatchJob(groupId: string, payload: StartJobPayload): Promise<{ jobs: JobInfo[]; total: number } | null> {
+    /** 按大课程的全部章节或显式 chapterIds 发起批量任务。后端返回的子任务仍是普通 JobInfo。 */
+    async startBatchJob(groupId: string, payload: StartBatchJobPayload): Promise<{ jobs: JobInfo[]; total: number } | null> {
       this.starting = true
       try {
         const result = await api.startBatchJob(groupId, payload)
         await this.loadJobs()
+        this.watchJobs()
         return { jobs: result.jobs, total: result.total }
       } catch (error) {
         this.error = error instanceof ApiError ? error.message : String(error)
@@ -484,6 +486,49 @@ export const useLiveStore = defineStore('live', {
         const job = await api.stopJob(id)
         await this.loadJobs()
         return job
+      } catch (error) {
+        this.error = error instanceof ApiError ? error.message : String(error)
+        return null
+      }
+    },
+
+    /** 一键停止全部运行中与排队中任务（先清队列再停进程，避免误拉起下一章计费） */
+    async stopAllJobs(): Promise<number | null> {
+      try {
+        const res = await api.stopAllJobs()
+        this.jobs = res.jobs
+        this.pendingRenders = 0
+        this.pendingRenderCourses = []
+        await this.loadJobs()
+        return res.stopped
+      } catch (error) {
+        this.error = error instanceof ApiError ? error.message : String(error)
+        return null
+      }
+    },
+
+    /** 按原参数重试失败或已停止的任务 */
+    async retryJob(id: string): Promise<JobInfo | null> {
+      this.starting = true
+      try {
+        const job = await api.retryJob(id)
+        await this.loadJobs()
+        this.watchJobs()
+        return job
+      } catch (error) {
+        this.error = error instanceof ApiError ? error.message : String(error)
+        return null
+      } finally {
+        this.starting = false
+      }
+    },
+
+    /** 清理已结束的历史任务记录 */
+    async clearFinishedJobs(): Promise<number | null> {
+      try {
+        const res = await api.clearFinishedJobs()
+        this.jobs = res.jobs
+        return res.cleared
       } catch (error) {
         this.error = error instanceof ApiError ? error.message : String(error)
         return null

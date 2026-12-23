@@ -594,7 +594,11 @@ _POINT_EXTRA_KEYS = ("tags", "classify", "goal", "ideology", "prerequisites", "r
 
 
 def _preserve_point_extras(sections: Any, prev_sections: Any) -> Any:
-    """普通编辑只改名称/简介/页码时，保留既有知识点的四维属性、思政与前置/关联关系。"""
+    """普通编辑只改名称/简介/页码时，保留既有知识点的四维属性、思政与前置/关联关系。
+
+    前端改名时会带回原名 `origTitle`，优先按 `origTitle` 匹配旧知识点再回退到当前 `title`，
+    确保老师修改知识点名称时不会丢失四维标签、教学目标与前后置关系；落盘前移除临时 `origTitle`。
+    """
     if not isinstance(sections, list) or not isinstance(prev_sections, list):
         return sections
     by_sec_title: dict[tuple[str, str], dict[str, Any]] = {}
@@ -622,15 +626,16 @@ def _preserve_point_extras(sections: Any, prev_sections: Any) -> Any:
                 pts.append(pt)
                 continue
             tt = str(pt.get("title") or "").strip()
-            old = by_sec_title.get((st, tt)) or by_title.get(tt)
+            orig_tt = str(pt.get("origTitle") or "").strip()
+            old = (
+                (by_sec_title.get((st, orig_tt)) or by_title.get(orig_tt)) if orig_tt else None
+            ) or by_sec_title.get((st, tt)) or by_title.get(tt)
+            merged = {k: v for k, v in pt.items() if k != "origTitle"}
             if old:
-                merged = dict(pt)
                 for k in _POINT_EXTRA_KEYS:
                     if k not in merged and k in old:
                         merged[k] = old[k]
-                pts.append(merged)
-            else:
-                pts.append(pt)
+            pts.append(merged)
         out.append({**sec, "points": pts})
     return out
 

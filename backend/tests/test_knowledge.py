@@ -354,6 +354,53 @@ class TestChapterPayloadAndFormats(unittest.TestCase):
             self.assertEqual(named["title"], "第1章 概论")
             self.assertEqual(named["sections"][0]["points"][0]["title"], "媒质与媒介")
 
+    def test_preserve_point_extras_survives_rename_via_orig_title(self):
+        prev = [
+            {
+                "number": "1.1",
+                "title": "统计学习框架",
+                "pages": [2],
+                "points": [
+                    {
+                        "number": "1.1.1",
+                        "title": "旧知识点名称",
+                        "brief": "原说明",
+                        "pages": [2],
+                        "tags": ["重点", "考点"],
+                        "goal": "掌握泛化界推导",
+                        "ideology": "严谨治学",
+                        "prerequisites": ["概率论基础"],
+                        "related": ["正则化"],
+                    }
+                ],
+            }
+        ]
+        edited = [
+            {
+                "number": "1.1",
+                "title": "统计学习框架",
+                "pages": [2],
+                "points": [
+                    {
+                        "number": "1.1.1",
+                        "title": "经验风险与结构风险",
+                        "origTitle": "旧知识点名称",
+                        "brief": "新说明",
+                        "pages": [2],
+                    }
+                ],
+            }
+        ]
+        merged = knowledge._preserve_point_extras(edited, prev)
+        pt = merged[0]["points"][0]
+        self.assertEqual(pt["title"], "经验风险与结构风险")
+        self.assertNotIn("origTitle", pt)
+        self.assertEqual(pt["tags"], ["重点", "考点"])
+        self.assertEqual(pt["goal"], "掌握泛化界推导")
+        self.assertEqual(pt["ideology"], "严谨治学")
+        self.assertEqual(pt["prerequisites"], ["概率论基础"])
+        self.assertEqual(pt["related"], ["正则化"])
+
 
 class TestExportXMind(unittest.TestCase):
     def _unpack(self, raw: bytes):

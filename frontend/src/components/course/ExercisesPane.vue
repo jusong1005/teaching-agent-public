@@ -354,11 +354,10 @@ function shouldStackOptions(q: { options?: Record<string, string> }, compact = f
   const limit = compact ? 18 : 26
   return vals.some((v) => String(v ?? '').includes('\n') || String(v ?? '').length > limit)
 }
-const styleModifiedFromDefault = computed(
-  () =>
-    stylePreset.value !== providers.exerciseStyle.preset ||
-    customPrompt.value.trim() !== providers.exerciseStyle.customPrompt.trim(),
-)
+const styleModifiedFromDefault = computed(() => {
+  const savedPrompt = providers.exerciseStyle.customPrompt.trim() || exerciseStylePrompt(providers.exerciseStyle.preset).trim()
+  return stylePreset.value !== providers.exerciseStyle.preset || customPrompt.value.trim() !== savedPrompt
+})
 watch(
   () => providers.exerciseStyle,
   (val) => {
@@ -403,7 +402,7 @@ async function runBatchAiEdit() {
   const instruction = batchAiInstruction.value.trim()
   if (!instruction || batchAiEditing.value) return
   const pickedSet = new Set(pickedKeys.value)
-  const targets = items.value.filter((q) => pickedSet.has(itemKey(q)))
+  const targets = shown.value.filter((q) => pickedSet.has(itemKey(q)))
   if (!targets.length) return
   if (targets.length > 30) {
     ElMessage.warning('单次批量 AI 编辑最多支持 30 道题，请减少选择数量后重试')
@@ -433,9 +432,36 @@ async function runBatchAiEdit() {
   }
 }
 
+const batchReviewing = ref(false)
+async function batchSetReviewed(reviewed: boolean) {
+  const pickedSet = new Set(pickedKeys.value)
+  const targets = shown.value.filter((q) => pickedSet.has(itemKey(q)))
+  if (!targets.length || batchReviewing.value) return
+  batchReviewing.value = true
+  try {
+    const res = await api.exercisesBatchReview(
+      targets.map((q) => ({ chapterId: q.chapterId, id: q.id })),
+      reviewed,
+    )
+    pickedKeys.value = []
+    batchMode.value = false
+    await load(false)
+    live.exerciseVersion += 1
+    ElMessage.success(
+      reviewed
+        ? `已将 ${res.updated} 道习题标为已审核`
+        : `已取消 ${res.updated} 道习题的审核标记`,
+    )
+  } catch (error) {
+    ElMessage.error(`批量更新审核状态失败：${message(error)}`)
+  } finally {
+    batchReviewing.value = false
+  }
+}
+
 async function batchDeleteSelected() {
   const pickedSet = new Set(pickedKeys.value)
-  const targets = items.value.filter((q) => pickedSet.has(itemKey(q)))
+  const targets = shown.value.filter((q) => pickedSet.has(itemKey(q)))
   if (!targets.length) return
   try {
     await ElMessageBox.confirm(`将删除已选的 ${targets.length} 道习题，删除后不可恢复。`, '批量删除习题', {
@@ -673,7 +699,8 @@ const styleTag = computed(() => {
   const parts: string[] = []
   if (genDifficulty.value) parts.push(`偏${genDifficulty.value}`)
   if (stylePreset.value !== 'standard') parts.push(exerciseStyleLabel(stylePreset.value))
-  if (customPrompt.value.trim()) parts.push('自定义要求')
+  const presetDefault = exerciseStylePrompt(stylePreset.value).trim()
+  if (customPrompt.value.trim() && customPrompt.value.trim() !== presetDefault) parts.push('自定义要求')
   if (promptMentions.value.length) parts.push(`@${promptMentions.value.length} 项`)
   return parts.join(' + ')
 })
@@ -1065,6 +1092,14 @@ const shown = computed(() => {
     return true
   })
 })
+
+// 切换章节、审核状态、题型、难度或知识点筛选时，自动将勾选集合收敛到当前可见题，防止误删/误改屏幕外隐藏题目
+watch(shown, (list) => {
+  if (!pickedKeys.value.length) return
+  const visible = new Set(list.map(itemKey))
+  const pruned = pickedKeys.value.filter((k) => visible.has(k))
+  if (pruned.length !== pickedKeys.value.length) pickedKeys.value = pruned
+})
 const reviewedCount = computed(() => items.value.filter((q) => q.reviewed).length)
 const shownUnreviewedCount = computed(() => shown.value.filter((q) => !q.reviewed).length)
 
@@ -1179,19 +1214,88 @@ watch(
   },
 )
 
+/** 当前章节实时出题进度（由后端 SSE 流推送真实批次与阶段） */
+const genProgress = reactive({
+  active: false,
+  chapterId: '',
+  percent: 0,
+  done: 0,
+  total: 0,
+  completedBatches: 0,
+  totalBatches: 0,
+  stage: '',
+  elapsedSec: 0,
+})
+let genElapsedTimer: number | null = null
+
+function startGenProgress(chapterId: string, total: number, stage: string) {
+  stopGenProgress()
+  genProgress.active = true
+  genProgress.chapterId = chapterId
+  genProgress.percent = 4
+  genProgress.done = 0
+  genProgress.total = total
+  genProgress.completedBatches = 0
+  genProgress.totalBatches = 0
+  genProgress.stage = stage
+  genProgress.elapsedSec = 0
+  const startedAt = Date.now()
+  genElapsedTimer = window.setInterval(() => {
+    genProgress.elapsedSec = Math.floor((Date.now() - startedAt) / 1000)
+    // 等待单批大模型返回时做轻缓视觉推进（不超过当前批次上界，收到真实批次事件后立刻对齐）
+    const ceiling =
+      genProgress.totalBatches > 0
+        ? Math.min(86, 10 + Math.floor((76 * (genProgress.completedBatches + 0.85)) / genProgress.totalBatches))
+        : 65
+    if (genProgress.percent < ceiling) {
+      genProgress.percent = Math.min(ceiling, genProgress.percent + 1)
+    }
+  }, 1000)
+}
+
+function updateGenProgress(info: {
+  percent: number
+  stage: string
+  done: number
+  total: number
+  completedBatches: number
+  totalBatches: number
+}) {
+  genProgress.percent = Math.max(genProgress.percent, Math.min(99, info.percent))
+  if (info.stage) genProgress.stage = info.stage
+  genProgress.done = info.done
+  if (info.total > 0) genProgress.total = info.total
+  genProgress.completedBatches = info.completedBatches
+  genProgress.totalBatches = info.totalBatches
+}
+
+function stopGenProgress() {
+  if (genElapsedTimer !== null) {
+    window.clearInterval(genElapsedTimer)
+    genElapsedTimer = null
+  }
+  genProgress.active = false
+}
+
 async function generate() {
   const id = scope.value
   if (!single.value || live.exerciseGenerating.includes(id)) return
   live.exerciseGenerating = [...live.exerciseGenerating, id]
+  startGenProgress(id, formTotal.value, `正在准备生成 ${formTotal.value} 道习题…`)
   try {
     const customText = customPrompt.value.trim()
-    const result = await api.generateExercises(id, {
-      ...form,
-      stylePreset: customText ? 'standard' : stylePreset.value,
-      customPrompt: customText,
-      difficulty: genDifficulty.value || undefined,
-      mentions: promptMentions.value.length ? promptMentions.value : undefined,
-    })
+    const result = await api.generateExercisesStream(
+      id,
+      {
+        ...form,
+        stylePreset: customText ? 'standard' : stylePreset.value,
+        customPrompt: customText,
+        difficulty: genDifficulty.value || undefined,
+        mentions: promptMentions.value.length ? promptMentions.value : undefined,
+      },
+      { onProgress: updateGenProgress },
+    )
+    genProgress.percent = 100
     sets.value = { ...sets.value, [id]: result }
     if (result.added) {
       const addedIds = result.addedIds?.length
@@ -1201,6 +1305,7 @@ async function generate() {
       genOpen.value = false
       if (filter.value === 'reviewed') filter.value = 'all'
       if (typeFilter.value !== 'all' && form[typeFilter.value] === 0) typeFilter.value = 'all'
+      if (diffFilter.value !== 'all') diffFilter.value = 'all'
       if (pointFilter.value.length) pointFilter.value = []
       await nextTick()
       const firstNew = shown.value.find((q) => q.chapterId === id && addedIds.includes(q.id))
@@ -1212,6 +1317,7 @@ async function generate() {
   } catch (error) {
     ElMessage.error(`生成失败：${message(error)}`)
   } finally {
+    stopGenProgress()
     live.exerciseGenerating = live.exerciseGenerating.filter((x) => x !== id)
     live.exerciseVersion += 1
   }
@@ -1237,20 +1343,26 @@ async function generateByQuotas() {
   const isSubset = requestedTitles.length > 0 && requestedTitles.length < selectablePointOptions.value.length
 
   live.exerciseGenerating = [...live.exerciseGenerating, id]
+  startGenProgress(id, total, `正在按知识点准备生成 ${total} 道习题…`)
   try {
     const customText = customPrompt.value.trim()
-    const result = await api.generateExercises(id, {
-      single: quotaSums.value.single,
-      multiple: quotaSums.value.multiple,
-      judge: quotaSums.value.judge,
-      blank: quotaSums.value.blank,
-      short: quotaSums.value.short,
-      pointQuotas,
-      stylePreset: customText ? 'standard' : stylePreset.value,
-      customPrompt: customText,
-      difficulty: genDifficulty.value || undefined,
-      mentions: promptMentions.value.length ? promptMentions.value : undefined,
-    })
+    const result = await api.generateExercisesStream(
+      id,
+      {
+        single: quotaSums.value.single,
+        multiple: quotaSums.value.multiple,
+        judge: quotaSums.value.judge,
+        blank: quotaSums.value.blank,
+        short: quotaSums.value.short,
+        pointQuotas,
+        stylePreset: customText ? 'standard' : stylePreset.value,
+        customPrompt: customText,
+        difficulty: genDifficulty.value || undefined,
+        mentions: promptMentions.value.length ? promptMentions.value : undefined,
+      },
+      { onProgress: updateGenProgress },
+    )
+    genProgress.percent = 100
     sets.value = { ...sets.value, [id]: result }
     if (result.added) {
       const addedIds = result.addedIds?.length
@@ -1260,6 +1372,7 @@ async function generateByQuotas() {
       genOpen.value = false
       if (filter.value === 'reviewed') filter.value = 'all'
       if (typeFilter.value !== 'all' && quotaSums.value[typeFilter.value] === 0) typeFilter.value = 'all'
+      if (diffFilter.value !== 'all') diffFilter.value = 'all'
       if (isSubset) {
         const hit = requestedTitles.filter((t) => availablePoints.value.includes(t))
         pointFilter.value = hit
@@ -1276,6 +1389,7 @@ async function generateByQuotas() {
   } catch (error) {
     ElMessage.error(`生成失败：${message(error)}`)
   } finally {
+    stopGenProgress()
     live.exerciseGenerating = live.exerciseGenerating.filter((x) => x !== id)
     live.exerciseVersion += 1
   }
@@ -1403,6 +1517,7 @@ async function applyPendingFocus() {
     returnToExams.value = Boolean(handoff.fromExams)
     filter.value = 'open'
     typeFilter.value = 'all'
+    diffFilter.value = 'all'
     pointFilter.value = []
     await nextTick()
     keepSelection()
@@ -1417,6 +1532,7 @@ async function applyPendingFocus() {
   pendingExerciseFocus.current = null
   filter.value = 'all'
   typeFilter.value = 'all'
+  diffFilter.value = 'all'
   pointFilter.value = []
   selectQuestion(hit)
   await nextTick()
@@ -1617,7 +1733,10 @@ function onKeydown(event: KeyboardEvent) {
 }
 
 onMounted(() => window.addEventListener('keydown', onKeydown))
-onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onKeydown)
+  stopGenProgress()
+})
 
 void load()
 </script>
@@ -1678,6 +1797,7 @@ void load()
             <AppIcon name="list-checks" :size="13" /> {{ batchMode ? '退出批量' : '批量操作' }}
           </el-button>
           <el-button
+            v-if="!batchMode"
             size="small"
             :disabled="isFiltered ? !shownUnreviewedCount : (!items.length || reviewedCount === items.length)"
             :title="isFiltered ? '仅将当前筛选结果中的未审核题标为已审核' : '将本范围全部题标为已审核'"
@@ -1718,16 +1838,34 @@ void load()
       </div>
 
       <div v-if="batchMode && shown.length" class="batch-bar">
-        <span class="batch-info num">已选 <b>{{ pickedKeys.length }}</b> / {{ shown.length }} 道</span>
-        <div class="batch-ops">
+        <div class="batch-left">
+          <span class="batch-info num">已选 <b>{{ pickedKeys.length }}</b> / {{ shown.length }} 道</span>
           <el-button size="small" text @click="togglePickAllShown">
             {{ shown.length > 0 && shown.every((q) => pickedKeys.includes(itemKey(q))) ? '取消全选' : '全选当前' }}
+          </el-button>
+        </div>
+        <div class="batch-ops">
+          <el-button
+            size="small"
+            :loading="batchReviewing"
+            :disabled="!pickedKeys.length || batchDeleting"
+            @click="batchSetReviewed(true)"
+          >
+            标为已审核（{{ pickedKeys.length }}）
+          </el-button>
+          <el-button
+            size="small"
+            :loading="batchReviewing"
+            :disabled="!pickedKeys.length || batchDeleting"
+            @click="batchSetReviewed(false)"
+          >
+            取消审核（{{ pickedKeys.length }}）
           </el-button>
           <el-button
             size="small"
             type="primary"
             plain
-            :disabled="!pickedKeys.length || batchDeleting"
+            :disabled="!pickedKeys.length || batchDeleting || batchReviewing"
             @click="batchAiOpen = true"
           >
             <AppIcon name="sparkles" :size="13" /> 批量 AI 编辑（{{ pickedKeys.length }}）
@@ -1843,25 +1981,44 @@ void load()
                   v-if="genMode === 'chapter' || !chapterPointOptions.length"
                   size="small"
                   type="primary"
+                  :plain="!providers.hasOwnKey"
                   class="gen-submit"
                   :loading="generating"
-                  :disabled="!formTotal"
+                  :disabled="!formTotal || !providers.hasOwnKey"
+                  :title="!providers.hasOwnKey ? '请先到「设置 → 模型服务」填写文本模型 API Key' : undefined"
                   @click="generate"
                 >
-                  <AppIcon name="wand" :size="13" /> 生成<em class="paid">· 计费</em>
+                  <AppIcon v-if="!generating" name="wand" :size="13" /> 生成<em class="paid">· 计费</em>
                 </el-button>
                 <el-button
                   v-else-if="!genOpen"
                   size="small"
                   type="primary"
+                  :plain="!providers.hasOwnKey"
                   class="gen-submit"
                   :loading="generating"
-                  :disabled="quotaTotal <= 0 || quotaTotal > 120"
+                  :disabled="quotaTotal <= 0 || quotaTotal > 120 || !providers.hasOwnKey"
+                  :title="!providers.hasOwnKey ? '请先到「设置 → 模型服务」填写文本模型 API Key' : undefined"
                   @click="generateByQuotas"
                 >
-                  <AppIcon name="wand" :size="13" /> 生成 {{ quotaTotal }} 道习题<em class="paid">· 计费</em>
+                  <AppIcon v-if="!generating" name="wand" :size="13" /> 生成 {{ quotaTotal }} 道习题<em class="paid">· 计费</em>
                 </el-button>
               </div>
+            </div>
+
+            <!-- 折叠态下的实时出题进度条 -->
+            <div v-if="generating && !genOpen && genProgress.active && genProgress.chapterId === scope" class="gen-prog-strip">
+              <div class="gen-prog-head">
+                <span class="gen-prog-stage">
+                  <AppIcon name="loader" :size="12" class="spin" />
+                  <span>{{ genProgress.stage || '正在出题…' }}</span>
+                </span>
+                <span class="gen-prog-meta num">
+                  <template v-if="genProgress.done > 0">已出 {{ genProgress.done }}/{{ genProgress.total }} 题 · </template>
+                  {{ genProgress.percent }}% · {{ genProgress.elapsedSec }}s
+                </span>
+              </div>
+              <el-progress :percentage="genProgress.percent" :stroke-width="4" :show-text="false" />
             </div>
 
             <Transition name="gen-slide">
@@ -2320,28 +2477,9 @@ void load()
                       </div>
                     </div>
                   </div>
-
-                  <div class="qp-submit-bar">
-                    <div class="qp-submit-info">
-                      <span class="qp-submit-stat num">
-                        已选 <b>{{ selectedQuotaRows.length }}</b> 个知识点 · 合计 <b>{{ quotaTotal }}</b> 道题（{{ formatTypeBrief(quotaSums) }}）
-                      </span>
-                      <span v-if="quotaTotal > 120" class="qp-over-limit">单次最多 120 道，请分批生成</span>
-                    </div>
-                    <el-button
-                      type="primary"
-                      size="small"
-                      class="gen-submit"
-                      :loading="generating"
-                      :disabled="quotaTotal <= 0 || quotaTotal > 120"
-                      @click="generateByQuotas"
-                    >
-                      <AppIcon name="wand" :size="13" /> 生成 {{ quotaTotal }} 道习题<em class="paid">计费</em>
-                    </el-button>
-                  </div>
                 </div>
 
-                <!-- 命题风格、目标难度与教师自定义要求 -->
+                <!-- 命题风格、目标难度与教师自定义要求（放在提交按钮上方，符合自上而下配置习惯） -->
                 <div class="gen-style-box">
                   <div class="gen-style-head">
                     <span class="gen-style-title">难易度</span>
@@ -2406,6 +2544,42 @@ void load()
                     @remove-mention="removePromptMention"
                     @clear-mentions="clearPromptMentions"
                   />
+                </div>
+
+                <!-- 展开态下的实时出题进度条（紧贴提交按钮上方，视线零跳转） -->
+                <div v-if="generating && genProgress.active && genProgress.chapterId === scope" class="gen-prog-strip gen-prog-strip--in">
+                  <div class="gen-prog-head">
+                    <span class="gen-prog-stage">
+                      <AppIcon name="loader" :size="12" class="spin" />
+                      <span>{{ genProgress.stage || '正在出题…' }}</span>
+                    </span>
+                    <span class="gen-prog-meta num">
+                      <template v-if="genProgress.done > 0">已出 {{ genProgress.done }}/{{ genProgress.total }} 题 · </template>
+                      {{ genProgress.percent }}% · 已用 {{ genProgress.elapsedSec }}s
+                    </span>
+                  </div>
+                  <el-progress :percentage="genProgress.percent" :stroke-width="4" :show-text="false" />
+                </div>
+
+                <div class="qp-submit-bar">
+                  <div class="qp-submit-info">
+                    <span class="qp-submit-stat num">
+                      已选 <b>{{ selectedQuotaRows.length }}</b> 个知识点 · 合计 <b>{{ quotaTotal }}</b> 道题（{{ formatTypeBrief(quotaSums) }}）
+                    </span>
+                    <span v-if="quotaTotal > 120" class="qp-over-limit">单次最多 120 道，请分批生成</span>
+                  </div>
+                  <el-button
+                    type="primary"
+                    size="small"
+                    class="gen-submit"
+                    :loading="generating"
+                    :disabled="quotaTotal <= 0 || quotaTotal > 120 || !providers.hasOwnKey"
+                    :title="!providers.hasOwnKey ? '请先到「设置 → 模型服务」填写文本模型 API Key' : undefined"
+                    @click="generateByQuotas"
+                  >
+                    <AppIcon v-if="!generating" name="wand" :size="13" />
+                    {{ generating ? `出题中 ${genProgress.percent}%` : `生成 ${quotaTotal} 道习题` }}<em v-if="!generating" class="paid">计费</em>
+                  </el-button>
                 </div>
               </div>
             </Transition>
@@ -2975,12 +3149,13 @@ void load()
 
 .toolbar {
   flex: 0 0 auto;
+  min-height: 44px;
   display: flex;
   flex-wrap: nowrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 7px 16px;
+  padding: 6px 16px;
   margin-bottom: 0;
   border: 0;
   border-bottom: 1px solid var(--border);
@@ -3351,6 +3526,12 @@ void load()
   padding: 6px 14px;
   border-bottom: 1px solid var(--border);
   background: var(--bg-elevated);
+}
+
+.batch-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
 }
 
 .batch-info {
@@ -4961,6 +5142,58 @@ void load()
 @media (max-width: 720px) {
   .opts {
     grid-template-columns: 1fr;
+  }
+}
+.gen-prog-strip {
+  padding: 9px 14px 10px;
+  border-top: 1px solid var(--border);
+  background: color-mix(in srgb, var(--accent) 4%, var(--bg-surface));
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.gen-prog-strip--in {
+  margin-top: 10px;
+  border: 1px solid color-mix(in srgb, var(--accent) 24%, var(--border));
+  border-radius: var(--r-btn);
+}
+
+.gen-prog-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: var(--fs-xs);
+}
+
+.gen-prog-stage {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--text-1);
+  font-weight: 500;
+}
+
+.gen-prog-stage span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gen-prog-meta {
+  flex: 0 0 auto;
+  color: var(--text-2);
+}
+
+.spin {
+  animation: ex-spin 0.9s linear infinite;
+}
+
+@keyframes ex-spin {
+  to {
+    transform: rotate(360deg);
   }
 }
 </style>

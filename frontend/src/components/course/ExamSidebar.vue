@@ -19,15 +19,27 @@ const emit = defineEmits<{
   collapse: []
 }>()
 
-function questionCount(exam: ExamItem): number {
-  return exam.variants?.A?.questions?.length ?? 0
+function variantStats(exam: ExamItem, v: 'A' | 'B'): { count: number; score: number } {
+  const qs = exam.variants?.[v]?.questions
+  if (!qs) return { count: 0, score: v === 'A' ? exam.totalScore : 0 }
+  const sum = qs.reduce((acc, q) => acc + (Number(q.score) || 0), 0)
+  return { count: qs.length, score: Number.isInteger(sum) ? sum : Number(sum.toFixed(1)) }
 }
 
-function totalScore(exam: ExamItem): number {
-  const qs = exam.variants?.A?.questions
-  if (!qs) return exam.totalScore
-  const sum = qs.reduce((acc, q) => acc + (Number(q.score) || 0), 0)
-  return Number.isInteger(sum) ? sum : Number(sum.toFixed(1))
+function statLine(exam: ExamItem): string {
+  const a = variantStats(exam, 'A')
+  if (exam.abMode && exam.variants?.B) {
+    const b = variantStats(exam, 'B')
+    return a.score === b.score && a.count === b.count
+      ? `各 ${a.count} 题 · ${a.score} 分`
+      : `A ${a.count}题/${a.score}分 · B ${b.count}题/${b.score}分`
+  }
+  return `${a.count} 题 · ${a.score} 分`
+}
+
+function abScoreMismatch(exam: ExamItem): boolean {
+  if (!exam.abMode || !exam.variants?.B) return false
+  return Math.abs(variantStats(exam, 'A').score - variantStats(exam, 'B').score) > 0.01
 }
 
 async function confirmDelete(exam: ExamItem) {
@@ -97,7 +109,8 @@ async function confirmDelete(exam: ExamItem) {
           <span class="chip" :class="exam.abMode ? 'chip--accent' : 'chip--outline'">
             {{ exam.abMode ? 'AB 卷' : '单卷' }}
           </span>
-          <span class="es-stat num">{{ questionCount(exam) }} 题 · {{ totalScore(exam) }} 分</span>
+          <span class="es-stat num">{{ statLine(exam) }}</span>
+          <span v-if="abScoreMismatch(exam)" class="chip chip--warn" title="A 卷与 B 卷总分不一致，建议调整单题分值或增删题目">分值不等</span>
         </div>
         <span class="es-time num">{{ exam.updatedAt }}</span>
       </button>
@@ -225,8 +238,8 @@ async function confirmDelete(exam: ExamItem) {
 
 .es-item.on {
   background: var(--bg-surface);
-  border-color: var(--border);
-  box-shadow: var(--shadow-1), inset 2.5px 0 0 var(--text-1);
+  border-color: var(--border-strong);
+  box-shadow: var(--shadow-1);
 }
 
 .es-title {

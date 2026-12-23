@@ -9,12 +9,9 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import AppIcon from '@/components/AppIcon.vue'
 import {
   BUILT_IN_PRESETS,
-  PANEL_META,
   detectPresetId,
-  findPanelSlot,
   type AuxPanelId,
   type BuiltInPreset,
-  type DockZone,
   type SavedWorkspacePreset,
   type WorkspaceLayoutState,
 } from '@/lib/editorWorkspace'
@@ -40,15 +37,6 @@ const savingMode = ref(false)
 const presetName = ref('')
 const nameInputEl = ref<HTMLInputElement | null>(null)
 
-const MODULE_LIST: readonly AuxPanelId[] = ['pages', 'gen', 'notes', 'ai']
-
-const ZONE_SHORT: Record<DockZone, string> = {
-  left: '左',
-  right: '右',
-  right2: '最右',
-  bottom: '下',
-}
-
 const activePresetId = computed(() => detectPresetId(props.state, props.customPresets))
 
 const activePresetLabel = computed(() => {
@@ -58,10 +46,6 @@ const activePresetLabel = computed(() => {
   if (cp) return cp.name
   return '自定义排版'
 })
-
-function slotOf(panel: AuxPanelId): DockZone | null {
-  return findPanelSlot(props.state, panel)
-}
 
 function toggleOpen() {
   open.value = !open.value
@@ -197,27 +181,13 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
-        <!-- 独立工作区开关 + AI 左右互换 -->
+        <!-- AI 助手停靠方向快捷切换（各面板开关已直接显示在顶栏，此处不重复列出） -->
         <div class="wl-section">
           <div class="wl-sec-head">
-            <span>工作区模块</span>
+            <span>助手停靠侧</span>
             <button type="button" class="wl-inline-act" title="在左侧与右侧之间快速切换 AI 助手位置" @click="emit('swap-ai')">
               <AppIcon name="arrow-left-right" :size="11" />
               <span>AI 换边</span>
-            </button>
-          </div>
-          <div class="wl-mod-row">
-            <button
-              v-for="m in MODULE_LIST"
-              :key="m"
-              type="button"
-              class="wl-mod-chip"
-              :class="{ on: Boolean(slotOf(m)) }"
-              @click="emit('toggle-panel', m)"
-            >
-              <AppIcon :name="PANEL_META[m].icon" :size="12" />
-              <span>{{ PANEL_META[m].short }}</span>
-              <em v-if="slotOf(m)" class="wl-mod-slot">{{ ZONE_SHORT[slotOf(m)!] }}</em>
             </button>
           </div>
         </div>

@@ -353,6 +353,20 @@ def load_jobs(limit: int = 100) -> list[dict[str, Any]]:
     return out
 
 
+def delete_jobs(job_ids: list[str]) -> int:
+    """删除已结束的历史任务记录。"""
+    ids = [str(j).strip() for j in job_ids if str(j).strip()]
+    if not ids:
+        return 0
+    conn = connect(create=False)
+    if conn is None:
+        return 0
+    placeholders = ",".join("?" for _ in ids)
+    with closing(conn), conn:
+        cur = conn.execute(f"DELETE FROM jobs WHERE id IN ({placeholders})", ids)
+        return int(cur.rowcount or 0)
+
+
 # ---------------------------------------------------------------- AI 备课助手会话
 
 def _decode_assistant_row(row: sqlite3.Row) -> dict[str, Any]:

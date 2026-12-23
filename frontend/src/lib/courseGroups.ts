@@ -139,12 +139,17 @@ export async function deleteGroup(group: CourseGroup) {
   }
   try {
     const result = await api.deleteCatalogCourseCascade(group.id)
-    if (!result.ok || result.failed.length) {
-      const first = result.failed[0]
+    const failed = result.failed ?? []
+    if (!result.ok || failed.length) {
+      const first = failed[0]
       throw new ApiError(first ? `已删除 ${result.deleted.length} 章，${first.id} 删除失败：${first.reason}` : '删除课程失败', 409)
     }
     await live.connect()
-    ElMessage.success(`已删除课程及 ${result.deleted.length} 章，文件已移入回收目录`)
+    ElMessage.success(
+      result.deleted.length
+        ? `已删除课程及 ${result.deleted.length} 章，文件已移入回收目录`
+        : `已删除课程「${group.name}」`,
+    )
   } catch (error) {
     ElMessage.error(`删除失败：${message(error)}`)
   }

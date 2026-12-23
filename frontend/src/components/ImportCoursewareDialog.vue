@@ -66,15 +66,26 @@ watch(sectionMinutes, (maxVal) => {
     minKpMinutes.value = maxVal
   }
 })
-/** 课件包拆出来的哪一章（存的是那一章的完整路径） */
+/** 批量导入时「全部已导入课件」的选项值 */
+const ALL_IMPORTED = '__all__'
+/** 课件包拆出来的哪一章（存的是那一章的完整路径，或 ALL_IMPORTED 表示本次导入的全部课件） */
 const chapterPath = ref('')
 
 const zipFiles = computed(() => result.value?.files ?? [])
+const isBatchSelection = computed(() => zipFiles.value.length > 1 && chapterPath.value === ALL_IMPORTED)
 
-/** 分段下拉里示例编号用的章号：课件包看下面选中的那一章，单个课件看文件名 */
+function chapterIdOf(item: ImportResult): string {
+  return item.chapterId || fileBaseName(item.path || item.name).replace(/\.(pptx?|pdf|zip)$/i, '')
+}
+
+/** 分段下拉里示例编号用的章号：课件包看下面选中的那一章（全选时取第一章），单个课件看文件名 */
 const exampleChapter = computed(() =>
   chapterNumberOf(
-    zipFiles.value.find((f) => f.path === chapterPath.value)?.name ?? result.value?.name ?? picked.value?.name,
+    (isBatchSelection.value
+      ? zipFiles.value[0]?.name
+      : zipFiles.value.find((f) => f.path === chapterPath.value)?.name) ??
+      result.value?.name ??
+      picked.value?.name,
   ),
 )
 
@@ -83,6 +94,8 @@ const NEW_COURSE = '__new'
 const NO_COURSE = '__none'
 const dest = ref(NO_COURSE)
 const newCourse = ref('')
+/** 同一弹窗内新建课程部分上传成功后记住该课程 ID，失败重试时续传到同一门课而非新建同名重课 */
+const createdCourseId = ref('')
 const destOptions = computed(() => [
   ...live.catalog.courses.map((c) => ({ value: c.id, label: c.name })),
   { value: NEW_COURSE, label: '新建课程' },
@@ -108,8 +121,15 @@ const pickedTitle = computed(() => {
 const startedPaths = new Set<string>()
 const queuedPaths = new Set<string>()
 
-/** 当前选中的导入课件对应的章节 ID（去掉扩展名） */
+/** 当前选中的导入课件对应的章节 ID（去掉扩展名；全选时取第一章做参考） */
 const currentChapterId = computed(() => {
+  if (isBatchSelection.value) {
+    const first = zipFiles.value[0]
+    return first ? chapterIdOf(first) : ''
+  }
+  const pickedItem = zipFiles.value.find((f) => f.path === chapterPath.value)
+  if (pickedItem) return chapterIdOf(pickedItem)
+  if (result.value?.chapterId) return result.value.chapterId
   const path = chapterPath.value || result.value?.path || ''
   return (path.split(/[\\/]/).pop() ?? '').replace(/\.(pptx?|pdf|zip)$/i, '')
 })
@@ -118,6 +138,20 @@ const currentChapterId = computed(() => {
 const renderStatus = computed<'rendering' | 'ready' | 'idle'>(() => {
   const data = result.value
   if (!data) return 'idle'
+  if (isBatchSelection.value) {
+    const ids = zipFiles.value.map(chapterIdOf).filter(Boolean)
+    if (ids.some((id) => live.isRenderPending(id))) return 'rendering'
+    if (
+      ids.length &&
+      ids.every((id) =>
+        live.jobs.some((j) => j.courseId === id && j.kind === 'render' && j.status === 'done') ||
+        (live.detail?.id === id && live.detail.pageRows.some((r) => r.hasImage)),
+      )
+    ) {
+      return 'ready'
+    }
+    return 'idle'
+  }
   const cid = currentChapterId.value
   if (cid && live.isRenderPending(cid)) return 'rendering'
   if (cid && live.detail?.id === cid && live.detail.pageRows.some((r) => r.hasImage)) return 'ready'
@@ -206,7 +240,13 @@ async function handleDesktopDrop(paths: string[]) {
     return
   }
   const to =
-    dest.value === NEW_COURSE ? { newCourse: newCourse.value.trim() } : dest.value !== NO_COURSE ? { courseId: dest.value } : {}
+    dest.value === NEW_COURSE
+      ? createdCourseId.value
+        ? { courseId: createdCourseId.value }
+        : { newCourse: newCourse.value.trim() }
+      : dest.value !== NO_COURSE
+        ? { courseId: dest.value }
+        : {}
   uploading.value = true
   error.value = ''
   try {
@@ -222,13 +262,23 @@ async function handleDesktopDrop(paths: string[]) {
       for (const f of files) {
         const one = await api.importLocal(f, curTo)
         if (!first) first = one
-        if (one.catalogCourse?.id) curTo = { courseId: one.catalogCourse.id }
+        if (one.catalogCourse?.id) {
+          createdCourseId.value = one.catalogCourse.id
+          curTo = { courseId: one.catalogCourse.id }
+        }
         items.push(...(one.files ?? [one]))
       }
-      data = { ...first!, name: `${files.length} 份课件`, files: items }
+      const totalBytes = items.reduce((sum, item) => sum + (item.sizeBytes || 0), 0)
+      data = {
+        ...first!,
+        name: `${files.length} 份课件`,
+        sizeBytes: totalBytes,
+        sizeMb: Math.round((totalBytes / 1024 / 1024) * 1000) / 1000,
+        files: items,
+      }
     }
     result.value = data
-    chapterPath.value = data.files?.[0]?.path ?? data.path
+    chapterPath.value = data.files && data.files.length > 1 ? ALL_IMPORTED : (data.files?.[0]?.path ?? data.path)
     const allPaths = (data.files ?? [data]).map((f) => f.path).filter(Boolean)
     for (const p of allPaths) queuedPaths.add(p)
     void live.renderImported(allPaths)
@@ -259,6 +309,7 @@ watch(
       error.value = ''
       dest.value = props.course && live.catalog.courses.some((c) => c.id === props.course) ? props.course : NO_COURSE
       newCourse.value = ''
+      createdCourseId.value = ''
       void attachDesktopDrop()
     }
   },
@@ -336,7 +387,13 @@ async function upload() {
   error.value = ''
   try {
     const to =
-      dest.value === NEW_COURSE ? { newCourse: newCourse.value.trim() } : dest.value !== NO_COURSE ? { courseId: dest.value } : {}
+      dest.value === NEW_COURSE
+        ? createdCourseId.value
+          ? { courseId: createdCourseId.value }
+          : { newCourse: newCourse.value.trim() }
+        : dest.value !== NO_COURSE
+          ? { courseId: dest.value }
+          : {}
     let data: ImportResult
     if (pickedImages.value.length) {
       data = await api.importImages(pickedImages.value, imageChapterName.value.trim(), to)
@@ -349,13 +406,23 @@ async function upload() {
       for (const f of pickedFiles.value) {
         const one = await api.importCourseware(f, curTo)
         if (!first) first = one
-        if (one.catalogCourse?.id) curTo = { courseId: one.catalogCourse.id }
+        if (one.catalogCourse?.id) {
+          createdCourseId.value = one.catalogCourse.id
+          curTo = { courseId: one.catalogCourse.id }
+        }
         items.push(...(one.files ?? [one]))
       }
-      data = { ...first!, name: `${pickedFiles.value.length} 份课件`, files: items }
+      const totalBytes = items.reduce((sum, item) => sum + (item.sizeBytes || 0), 0)
+      data = {
+        ...first!,
+        name: `${pickedFiles.value.length} 份课件`,
+        sizeBytes: totalBytes,
+        sizeMb: Math.round((totalBytes / 1024 / 1024) * 1000) / 1000,
+        files: items,
+      }
     }
     result.value = data
-    chapterPath.value = data.files?.[0]?.path ?? data.path
+    chapterPath.value = data.files && data.files.length > 1 ? ALL_IMPORTED : (data.files?.[0]?.path ?? data.path)
     // 导入成功立刻排队后台渲染画面，不等待关闭弹窗，让老师无需生成讲义也能直接看到 PPT 画面
     const allPaths = (data.files ?? [data]).map((f) => f.path).filter(Boolean)
     for (const p of allPaths) queuedPaths.add(p)
@@ -374,7 +441,7 @@ function close() {
   emit('update:modelValue', false)
 }
 
-/** 导入完直接起任务：用刚拿到的绝对路径（若后台正在自动渲染画面，后端会自动无缝接管） */
+/** 导入完直接起任务：单份走单章任务；导入多份且保持默认「全部」时，走课程级批量接口依次生成全部章节 */
 async function start(kind: 'notes' | 'full') {
   const data = result.value
   if (!data) return
@@ -382,20 +449,58 @@ async function start(kind: 'notes' | 'full') {
     error.value = `${providers.ttsProblem}，请先在「设置 → 模型服务」中配置语音合成`
     return
   }
-  const pptPath = data.files ? chapterPath.value : data.path
+
+  const commonParams = {
+    kind,
+    chapterMinutes: sectionLevel.value !== 4 ? Number(targetMinutes.value) : undefined,
+    sectionLevel: sectionLevel.value,
+    sectionMinutes: Number(sectionMinutes.value),
+    minKpMinutes: kind === 'full' && sectionLevel.value === 4 ? Number(minKpMinutes.value) : undefined,
+    qualityCheck: false,
+    voice: kind === 'full' ? providers.defaultVoice : undefined,
+    noChapterVideo: kind === 'full' ? true : undefined,
+  }
+
+  if (isBatchSelection.value) {
+    // 混合导入 PPT 与 PDF 时，优先挑一份 PPT 校验渲染引擎，避免首份是 PDF 跳过 Office/LibreOffice 检查
+    const probePath =
+      zipFiles.value.find((f) => /\.pptx?$/i.test(f.path || f.name))?.path ?? zipFiles.value[0]?.path ?? ''
+    if (probePath && !(await ensureRenderer(kind, probePath))) return
+    const chapterIds = zipFiles.value.map(chapterIdOf).filter(Boolean)
+    if (!chapterIds.length) {
+      error.value = '没有可生成的章节'
+      return
+    }
+    starting.value = kind
+    try {
+      const batch = await live.startBatchJob(data.catalogCourse?.id ?? '', {
+        ...commonParams,
+        chapterIds,
+      })
+      if (!batch) {
+        error.value = live.error || '批量任务启动失败'
+        return
+      }
+      for (const f of zipFiles.value) {
+        if (f.path) startedPaths.add(f.path)
+      }
+      ElMessage.success(`已开始批量生成：共 ${batch.total} 章`)
+      close()
+    } finally {
+      starting.value = ''
+    }
+    return
+  }
+
+  const pickedItem = data.files?.find((f) => f.path === chapterPath.value)
+  const pptPath = pickedItem?.path ?? (data.files ? chapterPath.value : data.path)
   if (!(await ensureRenderer(kind, pptPath))) return
   starting.value = kind
   try {
     const job = await live.startJob({
-      kind,
+      ...commonParams,
       ppt: pptPath,
-      chapterMinutes: sectionLevel.value !== 4 ? Number(targetMinutes.value) : undefined,
-      sectionLevel: sectionLevel.value,
-      sectionMinutes: Number(sectionMinutes.value),
-      minKpMinutes: kind === 'full' && sectionLevel.value === 4 ? Number(minKpMinutes.value) : undefined,
-      qualityCheck: false,
-      voice: kind === 'full' ? providers.defaultVoice : undefined,
-      noChapterVideo: kind === 'full' ? true : undefined,
+      courseId: pickedItem ? chapterIdOf(pickedItem) : data.chapterId || undefined,
     })
     if (!job) {
       error.value = live.error || '任务启动失败'
@@ -416,6 +521,8 @@ async function start(kind: 'notes' | 'full') {
     title="导入课件"
     width="min(580px, 92vw)"
     class="import-dialog"
+    :close-on-click-modal="!uploading && !starting"
+    :close-on-press-escape="!uploading && !starting"
     @update:model-value="emit('update:modelValue', $event)"
   >
     <div class="body stack">
@@ -516,9 +623,14 @@ async function start(kind: 'notes' | 'full') {
 
         <div v-if="zipFiles.length" class="chapters">
           <p class="cl">
-            已拆出 {{ zipFiles.length }} 份独立课件<template v-if="result.catalogCourse">，归入课程「{{ result.catalogCourse.name }}」</template>
+            已导入 {{ zipFiles.length }} 份独立课件<template v-if="result.catalogCourse">，归入课程「{{ result.catalogCourse.name }}」</template>
           </p>
           <el-select v-model="chapterPath" size="small" style="width: 100%">
+            <el-option
+              v-if="zipFiles.length > 1"
+              :value="ALL_IMPORTED"
+              :label="`全部 ${zipFiles.length} 份课件（依次批量生成）`"
+            />
             <el-option v-for="f in zipFiles" :key="f.path" :label="f.name" :value="f.path" />
           </el-select>
         </div>
@@ -573,11 +685,13 @@ async function start(kind: 'notes' | 'full') {
           {{ uploading ? '上传中' : '导入' }}
         </el-button>
         <template v-else>
-          <el-button size="small" type="primary" plain :loading="starting === 'notes'" @click="start('notes')">
-            <AppIcon name="wand" :size="13" /> 生成讲稿<em class="paid">计费</em>
+          <el-button size="small" type="primary" plain :loading="starting === 'notes'" :disabled="Boolean(starting)" @click="start('notes')">
+            <AppIcon name="wand" :size="13" />
+            {{ isBatchSelection ? `生成全部 ${zipFiles.length} 章讲稿` : '生成讲稿' }}<em class="paid">计费</em>
           </el-button>
-          <el-button size="small" type="primary" :loading="starting === 'full'" @click="start('full')">
-            <AppIcon name="film" :size="13" /> 一键生成到视频<em class="paid">计费</em>
+          <el-button size="small" type="primary" :loading="starting === 'full'" :disabled="Boolean(starting)" @click="start('full')">
+            <AppIcon name="film" :size="13" />
+            {{ isBatchSelection ? `一键生成全部 ${zipFiles.length} 章` : '一键生成到视频' }}<em class="paid">计费</em>
           </el-button>
         </template>
       </div>

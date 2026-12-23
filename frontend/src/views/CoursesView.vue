@@ -109,6 +109,19 @@ function pick(chapter: ChapterItem) {
   }
 }
 
+// 当前正在看的未生成章刚刚后台渲染/生成出产物：立刻接管选中，不要跳回课程第 1 章
+watch(
+  () => [pendingId.value, group.value?.chapters.map((c) => `${c.id}:${c.summary ? 1 : 0}`).join('|')] as const,
+  ([pid]) => {
+    if (!pid) return
+    const ready = group.value?.chapters.find((c) => c.id === pid && Boolean(c.summary))
+    if (ready) {
+      pendingId.value = ''
+      if (live.currentId !== ready.id) void live.selectCourse(ready.id)
+    }
+  },
+)
+
 // 当前课程里没有当前这一章：选这门课的第一章（生成过的优先）
 watch(
   () => [group.value?.id, group.value?.chapters.length, live.currentId] as const,
@@ -215,7 +228,25 @@ const offlineHint = computed(() =>
 
 /* ------------------------------------------------------------ 未生成的章 */
 
-async function runPending(chapter: ChapterItem, kind: 'full' | 'notes' | 'render') {
+const pendingScope = ref<'chapter' | 'course'>('chapter')
+const pendingGroupChapterCount = computed(() => live.currentGroup?.chapters.length ?? 0)
+const isPendingBatch = computed(() => pendingGroupChapterCount.value > 1 && pendingScope.value === 'course')
+const pendingScopeBatchLabel = computed(() =>
+  live.currentGroup?.virtual ? `全部未归类 · ${pendingGroupChapterCount.value} 章` : `全课程 · ${pendingGroupChapterCount.value} 章`,
+)
+const groupHasGenerated = computed(() => Boolean(group.value?.chapters.some((c) => Boolean(c.summary))))
+
+watch(
+  () => [pendingGroupChapterCount.value, group.value?.id] as const,
+  ([count]) => {
+    if (count <= 1) pendingScope.value = 'chapter'
+    else pendingScope.value = 'chapter'
+  },
+)
+
+/** 始终针对「指定单章」发起生成（供目录树右键菜单等单章入口使用，绝不受待生成页全课程开关污染） */
+async function runPendingChapter(chapter: ChapterItem, kind: 'full' | 'notes' | 'render') {
+  if (live.starting) return
   const file = chapter.imported
   if (!file) return
   if (kind === 'full' && providers.ttsProblem) {
@@ -238,6 +269,37 @@ async function runPending(chapter: ChapterItem, kind: 'full' | 'notes' | 'render
     return
   }
   ElMessage.success(kind === 'render' ? `已开始解析并渲染画面：${file.name}` : `已开始生成：${file.name}`)
+}
+
+async function runPending(chapter: ChapterItem, kind: 'full' | 'notes' | 'render') {
+  if (live.starting) return
+  if (isPendingBatch.value && kind !== 'render' && live.currentGroup) {
+    if (kind === 'full' && providers.ttsProblem) {
+      ElMessage.warning(`${providers.ttsProblem}，请先在「设置 → 模型服务」中配置语音合成`)
+      return
+    }
+    const chapters = live.currentGroup.chapters
+    const probePath =
+      chapters.find((ch) => /\.pptx?$/i.test(ch.imported?.path || ''))?.imported?.path ||
+      chapters.find((ch) => ch.imported?.path)?.imported?.path ||
+      ''
+    if (probePath && !(await ensureRenderer(kind, probePath))) return
+    const batch = await live.startBatchJob(live.currentGroup.id, {
+      kind,
+      sectionLevel: 4,
+      sectionMinutes: 3,
+      qualityCheck: false,
+      voice: kind === 'full' ? providers.defaultVoice : undefined,
+      noChapterVideo: kind === 'full' ? true : undefined,
+    })
+    if (!batch) {
+      ElMessage.error(live.error || '批量任务启动失败')
+      return
+    }
+    ElMessage.success(`已开始批量生成：共 ${batch.total} 章`)
+    return
+  }
+  await runPendingChapter(chapter, kind)
 }
 
 async function removePending(chapter: ChapterItem) {
@@ -410,10 +472,70 @@ const pageSub = computed(() => {
   }
   return ''
 })
+const activeGroupChapters = computed(() => group.value?.chapters ?? [])
+function switchGroupFromHead(groupId: string) {
+  if (!groupId || groupId === group.value?.id) return
+  void live.selectGroup(groupId)
+}
+function switchChapterFromHead(chapterId: string) {
+  const ch = activeGroupChapters.value.find((c) => c.id === chapterId)
+  if (ch) pick(ch)
+}
+
 </script>
 
 <template>
   <ShellPage :title="pageTitle" :sub="pageSub" :side-collapsed="!sideOpen" flush>
+    <template v-if="live.online && hasAnything && group" #head-title>
+      <el-dropdown v-if="live.groups.length > 1" trigger="click" placement="bottom-start" @command="switchGroupFromHead">
+        <button type="button" class="ws-head-pick ws-head-pick--course" :title="`切换课程：${pageTitle}`">
+          <span class="ws-head-pick-txt">{{ pageTitle }}</span>
+          <AppIcon name="chevron-down" :size="14" class="ws-head-pick-ico" />
+        </button>
+        <template #dropdown>
+          <el-dropdown-menu>
+            <el-dropdown-item
+              v-for="g in live.groups"
+              :key="g.id"
+              :command="g.id"
+              :class="{ 'is-active-item': g.id === group.id }"
+            >
+              <span>{{ g.name }}</span>
+              <span class="muted num" style="margin-left: 10px">{{ g.chapters.length }} 章</span>
+            </el-dropdown-item>
+          </el-dropdown-menu>
+        </template>
+      </el-dropdown>
+      <h1 v-else :title="pageTitle">{{ pageTitle }}</h1>
+
+      <template v-if="activeGroupChapters.length > 1 && tab !== 'exams' && tab !== 'graph' && tab !== 'exercises'">
+        <span class="ws-head-sep" aria-hidden="true">/</span>
+        <el-dropdown trigger="click" placement="bottom-start" @command="switchChapterFromHead">
+          <button type="button" class="ws-head-pick ws-head-pick--chapter" :title="pageSub ? `切换章节：${pageSub}` : '切换章节'">
+            <span class="ws-head-pick-txt">{{ pageSub || '选择章节' }}</span>
+            <AppIcon name="chevron-down" :size="13" class="ws-head-pick-ico" />
+          </button>
+          <template #dropdown>
+            <el-dropdown-menu>
+              <el-dropdown-item
+                v-for="ch in activeGroupChapters"
+                :key="ch.id"
+                :command="ch.id"
+                :class="{ 'is-active-item': ch.id === selectedId }"
+              >
+                <span>{{ (ch.summary?.title || ch.id).replace(/\.(pptx?|pdf)$/i, '') }}</span>
+                <span v-if="!ch.summary" class="muted" style="margin-left: 8px; font-size: 11px">未生成</span>
+              </el-dropdown-item>
+            </el-dropdown-menu>
+          </template>
+        </el-dropdown>
+      </template>
+      <template v-else-if="pageSub">
+        <span class="ws-head-sep" aria-hidden="true">/</span>
+        <span class="ws-head-sub" :title="pageSub">{{ pageSub }}</span>
+      </template>
+    </template>
+
     <template v-if="live.online && hasAnything && showSidePanel" #head-lead>
       <button
         type="button"
@@ -500,6 +622,14 @@ const pageSub = computed(() => {
       </div>
     </div>
 
+    <!-- 课程级视图（习题 / 知识图谱）：即使当前选中了未生成的新章，只要本课程已有已生成章节就应正常打开，不卡死在待生成页 -->
+    <div v-else-if="(tab === 'exercises' || tab === 'graph') && groupHasGenerated" class="ws">
+      <div class="ws-pane" :class="`ws-pane--${tab}`">
+        <ExercisesPane v-if="tab === 'exercises'" />
+        <GraphPane v-else />
+      </div>
+    </div>
+
     <!-- 还没生成的章：只有导入的 PPT，没有页面可看 -->
     <div v-else-if="pending" class="pending">
       <div class="pending-card">
@@ -520,22 +650,46 @@ const pageSub = computed(() => {
           <span class="chip chip--accent">正在自动渲染画面</span>
           <span class="mono">排队渲染中，现在也可以直接生成讲稿或视频</span>
         </div>
+        <div v-if="pendingGroupChapterCount > 1 && (!pendingJob || pendingJob.kind === 'render')" class="pending-scope" role="radiogroup" aria-label="生成范围">
+          <button
+            type="button"
+            class="pending-scope-btn"
+            :class="{ on: !isPendingBatch }"
+            role="radio"
+            :aria-checked="!isPendingBatch"
+            @click="pendingScope = 'chapter'"
+          >
+            仅本章
+          </button>
+          <button
+            type="button"
+            class="pending-scope-btn"
+            :class="{ on: isPendingBatch }"
+            role="radio"
+            :aria-checked="isPendingBatch"
+            @click="pendingScope = 'course'"
+          >
+            {{ pendingScopeBatchLabel }}
+          </button>
+        </div>
         <div v-if="!pendingJob || pendingJob.kind === 'render'" class="pending-ops">
-          <el-button size="small" type="primary" :disabled="!pending.imported" @click="runPending(pending, 'full')">
-            <AppIcon name="film" :size="13" /> 一键生成到视频<em class="paid">计费</em>
+          <el-button size="small" type="primary" :loading="live.starting" :disabled="live.starting || (!pending.imported && !isPendingBatch)" @click="runPending(pending, 'full')">
+            <AppIcon name="film" :size="13" />
+            {{ isPendingBatch ? `一键生成全部 ${pendingGroupChapterCount} 章` : '一键生成到视频' }}<em class="paid">计费</em>
           </el-button>
-          <el-button size="small" type="primary" plain :disabled="!pending.imported" @click="runPending(pending, 'notes')">
-            <AppIcon name="wand" :size="13" /> 生成讲稿<em class="paid">计费</em>
+          <el-button size="small" type="primary" plain :loading="live.starting" :disabled="live.starting || (!pending.imported && !isPendingBatch)" @click="runPending(pending, 'notes')">
+            <AppIcon name="wand" :size="13" />
+            {{ isPendingBatch ? `生成全部 ${pendingGroupChapterCount} 章讲稿` : '生成讲稿' }}<em class="paid">计费</em>
           </el-button>
           <el-button
-            v-if="!pendingJob && !pendingRenderQueued"
+            v-if="!isPendingBatch && !pendingJob && !pendingRenderQueued"
             size="small"
-            :disabled="!pending.imported"
+            :disabled="live.starting || !pending.imported"
             @click="runPending(pending, 'render')"
           >
             <AppIcon name="presentation" :size="13" /> 解析并渲染画面
           </el-button>
-          <el-button size="small" text type="danger" :disabled="!pending.imported" @click="removePending(pending)">移除</el-button>
+          <el-button v-if="!isPendingBatch" size="small" text type="danger" :disabled="live.starting || !pending.imported" @click="removePending(pending)">移除</el-button>
         </div>
       </div>
     </div>
@@ -556,7 +710,7 @@ const pageSub = computed(() => {
               @pick="pick"
               @page="goSection"
               @import="openImport()"
-              @run="runPending"
+              @run="runPendingChapter"
               @remove="removePending"
               @collapse="close"
             />
@@ -735,6 +889,42 @@ const pageSub = computed(() => {
   margin: 0;
 }
 
+.pending-scope {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  margin-top: 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-btn);
+  background: var(--bg-subtle);
+  gap: 2px;
+}
+
+.pending-scope-btn {
+  min-height: 24px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: calc(var(--r-btn) - 2px);
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  user-select: none;
+  transition: background-color var(--dur-fast), color var(--dur-fast);
+}
+
+.pending-scope-btn:hover {
+  color: var(--text-1);
+}
+
+.pending-scope-btn.on {
+  background: var(--bg-elevated);
+  color: var(--text-1);
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--text-1) 8%, transparent);
+}
+
 .pending-ops,
 .pending-job {
   display: flex;
@@ -786,5 +976,69 @@ const pageSub = computed(() => {
 .pending-ops :deep(.el-button--primary.is-plain:hover) .paid {
   background: var(--bg-sunken);
   color: var(--text-2);
+}
+.ws-head-pick {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  max-width: 260px;
+  padding: 3px 7px;
+  margin: -3px -7px;
+  border: 1px solid transparent;
+  border-radius: var(--r-btn);
+  background: transparent;
+  cursor: pointer;
+  transition: background-color var(--dur-fast), border-color var(--dur-fast), color var(--dur-fast);
+}
+
+.ws-head-pick:hover {
+  background: var(--bg-subtle);
+  border-color: var(--border);
+}
+
+.ws-head-pick--course {
+  color: var(--text-1);
+  font-size: var(--fs-lg);
+  font-weight: 700;
+}
+
+.ws-head-pick--chapter {
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+}
+
+.ws-head-pick--chapter:hover {
+  color: var(--text-1);
+}
+
+.ws-head-pick-txt {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ws-head-pick-ico {
+  flex: 0 0 auto;
+  color: var(--text-3);
+}
+
+.ws-head-sep {
+  flex: 0 0 auto;
+  color: var(--border-strong);
+  font-size: var(--fs-sm);
+  user-select: none;
+}
+
+.ws-head-sub {
+  color: var(--text-3);
+  font-size: var(--fs-sm);
+  min-width: 0;
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 </style>

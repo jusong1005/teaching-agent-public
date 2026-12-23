@@ -600,6 +600,66 @@ def replacement_candidates(
     return [row[3] for row in scored[:40]]
 
 
+def addition_candidates(
+    exam: dict[str, Any],
+    variant: str,
+    pool: Sequence[dict[str, Any]],
+    qtype: str = "",
+) -> list[dict[str, Any]]:
+    """返回可新加入当前试卷的题库候选题（自动排除本卷已用题目，优先未在另一卷出现的题目）。"""
+    v_obj = (exam.get("variants") or {}).get(variant)
+    if not v_obj:
+        raise ValueError(f"没有 {variant} 卷")
+    cur_list = v_obj.get("questions") or []
+    used_here = {q.get("sourceId") or _exercises.stem_key(q.get("question", "")) for q in cur_list}
+    other_var = "B" if variant == "A" else "A"
+    other_qs = ((exam.get("variants") or {}).get(other_var) or {}).get("questions") or []
+    used_other = {q.get("sourceId") or _exercises.stem_key(q.get("question", "")) for q in other_qs}
+
+    include_unreviewed = bool(exam.get("includeUnreviewed"))
+    ch_set = set(exam.get("chapters") or [])
+    want_type = str(qtype or "").strip().lower()
+
+    scored: list[tuple[int, int, dict[str, Any]]] = []
+    seen_stems: set[str] = set()
+    for q in pool:
+        qt = str(q.get("type") or "")
+        if want_type and qt != want_type:
+            continue
+        if not include_unreviewed and not q.get("reviewed"):
+            continue
+        ch = str(q.get("chapter") or "")
+        if ch_set and ch not in ch_set:
+            continue
+        qid = str(q.get("id") or "")
+        sk = _exercises.stem_key(str(q.get("question") or ""))
+        if qid in used_here or sk in used_here or (sk and sk in seen_stems):
+            continue
+        if sk:
+            seen_stems.add(sk)
+        pts = list(q.get("point_titles") or _point_titles(q))
+        in_other = 1 if (qid in used_other or sk in used_other) else 0
+        type_rank = TYPE_ORDER.index(qt) if qt in TYPE_ORDER else 99
+        scored.append((
+            in_other,
+            type_rank,
+            {
+                "id": qid,
+                "chapter": ch,
+                "type": qt,
+                "question": str(q.get("question") or ""),
+                "options": dict(q.get("options") or {}),
+                "answer": q.get("answer"),
+                "explanation": str(q.get("explanation") or ""),
+                "knowledge_points": pts,
+                "page": int(q.get("page") or 0),
+                "usedInOtherVariant": bool(in_other),
+            },
+        ))
+    scored.sort(key=lambda r: (r[0], r[1], r[2]["chapter"], r[2]["page"]))
+    return [row[2] for row in scored[:80]]
+
+
 def apply_exam_patch(
     exam: dict[str, Any],
     patch: dict[str, Any],

@@ -56,7 +56,7 @@ function presetTtsLabel(p: (typeof store.presets)[number]): string {
   if (eng === 'qwen') return `语音 · ${TTS_ENGINE_MODELS.qwen}`
   if (eng === 'deepseek') return `语音 · ${TTS_ENGINE_MODELS.deepseek}`
   if (eng === 'openai' && p.ttsModels?.[0]) return `语音 · ${p.ttsModels[0]}`
-  return '自定义 /audio/speech 语音模型'
+  return '自定义标准语音合成模型'
 }
 
 function confirm() {
@@ -67,7 +67,7 @@ function confirm() {
   }
   const model = showTtsModelInput.value ? ttsModel.value.trim() : undefined
   if (showTtsModelInput.value && !model) {
-    ElMessage.warning('请填写兼容 /audio/speech 的语音模型名（如 tts-1、glm-tts）')
+    ElMessage.warning('请填写支持语音合成的模型名（如 tts-1、glm-tts）')
     return
   }
   const id = store.addProvider(picked.value, url, model)
@@ -86,7 +86,7 @@ function confirm() {
           <p class="head-sub">
             {{
               mode === 'tts'
-                ? '选择支持语音合成的服务商预设，或接入兼容 /audio/speech 的自定义网关'
+                ? '选择支持语音合成的服务商预设，或接入兼容标准语音接口的自定义服务'
                 : '选择预设模板或自定义 OpenAI 兼容接口，添加后再配置密钥'
             }}
           </p>

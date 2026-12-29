@@ -176,6 +176,48 @@ class TestPost(unittest.TestCase):
         self.assertEqual(ctx.exception.status, 429)
         self.assertIn("Throttling", str(ctx.exception))
 
+    def test_http_audio_url_auto_upgrades_to_https(self):
+        audio = wav(tone(0.2))
+        seen = []
+
+        def urlopen(req, timeout=0):
+            seen.append(req.full_url)
+            if req.get_method() == "POST":
+                return FakeResponse(json.dumps({
+                    "output": {"audio": {"url": "http://dashscope-result-bj.oss-cn-beijing.aliyuncs.com/1d/a.wav"}},
+                    "usage": {"characters": 6}}).encode())
+            return FakeResponse(audio)
+
+        with mock.patch.object(qw.urllib.request, "urlopen", urlopen):
+            got, chars = qw._post("sk-x", qw.DEFAULT_URL, "试听。", "qwen:longshu_v3.1", 5)
+        self.assertEqual((got, chars), (audio, 6))
+        self.assertEqual(seen[1], "https://dashscope-result-bj.oss-cn-beijing.aliyuncs.com/1d/a.wav")
+
+    def test_http_audio_url_falls_back_to_public_http_when_https_fails(self):
+        audio = wav(tone(0.2))
+        seen = []
+
+        def urlopen(req, timeout=0):
+            seen.append(req.full_url)
+            if req.get_method() == "POST":
+                return FakeResponse(json.dumps({
+                    "output": {"audio": {"url": "http://dashscope-result-sh.oss-cn-shanghai.aliyuncs.com/1d/b.wav"}},
+                    "usage": {"characters": 6}}).encode())
+            if req.full_url.startswith("https://"):
+                raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", {}, io.BytesIO(b"SignatureDoesNotMatch"))
+            return FakeResponse(audio)
+
+        with mock.patch.object(qw.urllib.request, "urlopen", urlopen):
+            got, chars = qw._post("sk-x", qw.DEFAULT_URL, "试听。", "qwen:longshu_v3.1", 5)
+        self.assertEqual((got, chars), (audio, 6))
+        self.assertEqual(
+            seen[1:],
+            [
+                "https://dashscope-result-sh.oss-cn-shanghai.aliyuncs.com/1d/b.wav",
+                "http://dashscope-result-sh.oss-cn-shanghai.aliyuncs.com/1d/b.wav",
+            ],
+        )
+
     def test_no_audio_is_an_error(self):
         def urlopen(req, timeout=0):
             return FakeResponse(b'{"output": {"audio": {}}}')
@@ -253,6 +295,15 @@ class TestSynth(unittest.TestCase):
             asyncio.run(synth("一句。", "qwen:Neil", "+0%"))
         self.assertEqual(len(self.records), 1)
 
+    def test_value_error_is_not_retried(self):
+        def bad_url(*_args):
+            raise ValueError("目标地址不允许指向本机或内网网段")
+
+        synth = self.make(bad_url)
+        with self.assertRaises(ValueError):
+            asyncio.run(synth("一句。", "qwen:longshu_v3.1", "+0%"))
+        self.assertEqual(len(self.records), 1)
+
     def test_needs_key(self):
         with self.assertRaises(ValueError):
             qw.make_synth("", ffmpeg=FFMPEG)
@@ -283,9 +334,19 @@ class TestEndpoint(unittest.TestCase):
 
     def test_engine_of_host(self):
         self.assertEqual(providers.tts_engine_of(WORKSPACE), "qwen")
+        self.assertEqual(
+            providers.tts_engine_of("http://ws-test123.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"),
+            "qwen",
+        )
+        self.assertEqual(
+            providers._tts_url("qwen", "http://ws-test123.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"),
+            "https://ws-test123.cn-beijing.maas.aliyuncs.com" + qw.QWEN_TTS_PATH,
+        )
         self.assertEqual(providers.tts_engine_of("https://dashscope.aliyuncs.com/compatible-mode/v1"), "qwen")
+        self.assertEqual(providers.tts_engine_of("http://dashscope.aliyuncs.com/compatible-mode/v1"), "qwen")
         self.assertEqual(providers.tts_engine_of("https://dashscope-intl.aliyuncs.com/compatible-mode/v1"), "qwen")
         self.assertEqual(providers.tts_engine_of("https://api.deepseek.com/v1"), "deepseek")
+        self.assertEqual(providers.tts_engine_of("http://api.deepseek.com/v1"), "deepseek")
         self.assertEqual(providers.tts_engine_of("https://api.moonshot.cn/v1"), "")
         self.assertEqual(providers.tts_engine_of("https://evil.example/maas.aliyuncs.com/v1"), "")
         self.assertEqual(providers.tts_engine_of("https://notmaas.aliyuncs.com.evil.example/v1"), "")
@@ -400,6 +461,56 @@ class TestCliPicksQwen(unittest.TestCase):
                 mock.patch.object(ds, "make_synth", lambda *a, **k: "DS"):
             synth, problem = self.cli._tts_synth(self.args, None, "run", "课")
         self.assertEqual((synth, problem, self.args.voice), ("DS", "", "stella"))
+
+    def test_all_audio_failed_returns_nonzero(self):
+        import contextlib
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "测试章"
+            scripts_dir = out_dir / "讲稿"
+            scripts_dir.mkdir(parents=True)
+            (scripts_dir / "page_001.md").write_text("# 第1页\n\n测试讲稿内容。", encoding="utf-8")
+
+            failed_report = SimpleNamespace(
+                pages=[SimpleNamespace(page=1, path="", seconds=0.0, chars=6, pauses=0, error="下载失败：mock error", cached=False, hash="", cues=[])],
+                failed_pages=[1],
+                total_seconds=0.0,
+                spoken_chars=0,
+                cached_pages=0,
+                seconds=0.2,
+                voice="qwen:longshu_v3.1",
+                rate="+0%",
+            )
+            self.assertTrue(self.cli._all_audio_failed(failed_report))
+            self.assertEqual(self.cli._first_audio_error(failed_report), "下载失败：mock error")
+
+            args = SimpleNamespace(
+                tts_only=str(out_dir),
+                run_id="test-all-fail",
+                voice="qwen:longshu_v3.1",
+                tts_rate="+0%",
+                tts_concurrency=1,
+                pronounce=None,
+                speech_rate=244.0,
+                pages="",
+                no_subtitles=True,
+                video=False,
+                then_video=False,
+                budget=0.0,
+            )
+            err_buf = io.StringIO()
+            with (
+                mock.patch.object(self.cli, "_tts_synth", return_value=(lambda *a, **k: None, "")),
+                mock.patch.object(self.cli.ta_tts, "run_tts", return_value=failed_report),
+                mock.patch.object(self.cli.ta_io, "write_audio", return_value={"audio_dir": str(out_dir / "audio"), "audio_md": str(out_dir / "音频清单.md")}),
+                contextlib.redirect_stderr(err_buf),
+            ):
+                rc = self.cli._run_tts_only(args, verbose=False)
+            self.assertEqual(rc, 1)
+            self.assertIn("下载失败：mock error", err_buf.getvalue())
 
 
 class TestServerPreview(unittest.TestCase):

@@ -229,3 +229,9 @@ jobs:
             echo "::error::One of the macOS build jobs failed (build result: ${BUILD_RESULT}). Uploaded available artifacts; please re-run failed jobs."
             exit 1
           fi
+          # 若该版本以草稿发布（等待三端齐备再切 latest），双架构全部成功且 latest.json 合并完成后自动转正
+          IS_DRAFT="$(gh release view "${TAG}" -R "${REPO}" --json isDraft --jq '.isDraft' 2>/dev/null || echo false)"
+          if [ "${IS_DRAFT}" = "true" ]; then
+            echo "All macOS architectures succeeded; publishing draft release ${TAG}"
+            gh release edit "${TAG}" -R "${REPO}" --draft=false --latest
+          fi

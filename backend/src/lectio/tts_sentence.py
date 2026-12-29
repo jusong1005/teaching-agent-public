@@ -589,6 +589,10 @@ def make_request(
                     after(record(sentence, False, time.time() - t0, str(e), 0))
                 if e.status not in RETRY_STATUSES:
                     raise
+            except ValueError as e:
+                if after is not None:
+                    after(record(sentence, False, time.time() - t0, str(e), 0))
+                raise
             except Exception as e:                # 超时、断网、半截音频
                 last = e
                 if after is not None:

@@ -114,9 +114,52 @@ def default_thinking(base_url: str) -> str:
     return "off" if any(host == h or host.endswith("." + h) for h in _THINKING_OFF_HOSTS) else "auto"
 
 
+def _normalize_base_url(base_url: str) -> str:
+    """规范化服务商地址：去除首尾空白和末尾斜杠；对官方云端域名（阿里云百炼 / DeepSeek）误填的 `http://` 自动升级为 `https://`。"""
+    raw = str(base_url or "").strip().rstrip("/")
+    if not raw:
+        return ""
+    try:
+        parsed = urlparse(raw)
+        host = (parsed.hostname or "").lower()
+        port = parsed.port
+    except ValueError:
+        return raw
+    if (
+        parsed.scheme.lower() == "http"
+        and host
+        and port in (None, 80)
+        and (any(host == h or host.endswith("." + h) for h in _ALIYUN_HOSTS) or host == _DEEPSEEK_HOST)
+    ):
+        return "https://" + raw[len("http://"):]
+    return raw
+
+
+def _is_same_or_https_upgraded_origin(prev_url: str, next_url: str) -> bool:
+    """允许保留旧 Key 的条件：源站完全一致，或同主机名从默认 HTTP(80) 纯升级到 HTTPS(443)。"""
+    prev = net.origin_of(prev_url)
+    curr = net.origin_of(next_url)
+    if prev is None or curr is None:
+        return False
+    if prev == curr:
+        return True
+    return prev[0] == "http" and prev[2] == 80 and curr[0] == "https" and curr[2] == 443 and prev[1] == curr[1]
+
+
 def _normalize_settings(raw: Any) -> dict[str, Any]:
     data = dict(raw) if isinstance(raw, dict) else {}
-    data.setdefault("providers", {})
+    raw_providers = data.get("providers")
+    if isinstance(raw_providers, dict):
+        normalized_providers: dict[str, Any] = {}
+        for pid, item in raw_providers.items():
+            if isinstance(item, dict) and item.get("baseUrl"):
+                fixed_url = _normalize_base_url(str(item.get("baseUrl") or ""))
+                normalized_providers[pid] = {**item, "baseUrl": fixed_url} if fixed_url != item.get("baseUrl") else item
+            else:
+                normalized_providers[pid] = item
+        data["providers"] = normalized_providers
+    else:
+        data["providers"] = {}
     data.setdefault("roles", {"text": "", "vision": ""})
     data["roles"].setdefault("tts", "")         # 语音合成：2026-11-17 加的，老数据里没有
     saved = data.get("taskThinking") if isinstance(data.get("taskThinking"), dict) else {}
@@ -405,7 +448,7 @@ def sync(providers: list[dict[str, Any]], roles: dict[str, str] | None = None) -
         pid = str(item.get("id") or "").strip()
         if not pid:
             continue
-        base_url = str(item.get("baseUrl") or "").strip().rstrip("/")
+        base_url = _normalize_base_url(str(item.get("baseUrl") or ""))
         if base_url:
             net.validate_http_url(base_url)
         # 没传就按地址补默认值（DeepSeek 关）；传了 auto 是老师明确选的「服务端默认」，照存
@@ -422,7 +465,7 @@ def sync(providers: list[dict[str, Any]], roles: dict[str, str] | None = None) -
             prev = old.get(pid) or {}
             prev_url = str(prev.get("baseUrl") or "").strip().rstrip("/")
             same_origin = (not prev_url and not base_url) or (
-                bool(prev_url) and bool(base_url) and net.origin_of(prev_url) == net.origin_of(base_url)
+                bool(prev_url) and bool(base_url) and _is_same_or_https_upgraded_origin(prev_url, base_url)
             )
             kept = (
                 {k: v for k, v in prev.items() if k in ("keyCipher", "keyTail")}
@@ -514,7 +557,7 @@ def tts_engine_of(base_url: str, tts_model: str = "") -> str:
     - 其他有效地址若配置了 `tts_model`（如智谱 `glm-tts`、OpenAI `tts-1`、硅基流动、自建中转网关）→ `openai`（`/audio/speech`）
     - 其余未配置语音模型时 → 空串。
     """
-    parsed = urlparse(str(base_url or "").strip())
+    parsed = urlparse(_normalize_base_url(base_url))
     host = (parsed.hostname or "").lower()
     if parsed.scheme not in ("http", "https") or not host:
         return ""
@@ -533,7 +576,7 @@ def _tts_url(engine: str, base_url: str) -> str:
     通用 OpenAI 兼容引擎走 `<baseUrl>/audio/speech`。"""
     if engine == "qwen":
         from .tts_qwen import QWEN_TTS_PATH
-        parsed = urlparse(str(base_url or "").strip())
+        parsed = urlparse(_normalize_base_url(base_url))
         return f"{parsed.scheme}://{parsed.netloc}{QWEN_TTS_PATH}"
     if engine == "deepseek":
         from .tts_deepseek import DEEPSEEK_TTS_URL

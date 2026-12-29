@@ -69,8 +69,8 @@ window.LECTIO_SITE_CONFIG = {
 
   // 离线与静态兜底版本信息（无法实时请求 API 时自动使用，发版后建议同步更新版本号）
   fallback: {
-    version: '0.3.20',
-    publishedAt: '2026-12-23',
+    version: '0.3.21',
+    publishedAt: '2026-12-29',
     assets: {
       winExe: {
         template: 'Lectio_{version}_x64-setup.exe',
@@ -102,6 +102,17 @@ window.LECTIO_SITE_CONFIG = {
 
   // 近期版本记录（如从 Gitea / GitHub 拉取到更新版本，会自动置顶合并展示）
   changelog: [
+    {
+      version: '0.3.21',
+      date: '2026-12-29',
+      summary: '修复阿里云百炼千问语音试听与音频生成被 HTTPS 校验拦截、百炼专属地址自动升 HTTPS 及音频全失败误标完成问题',
+      items: [
+        '修复千问语音试听与生成音频全部失败：阿里云百炼返回的 http:// 临时 OSS 音频链接优先自动升级为 HTTPS 加密下载（失败安全回退公网 HTTP，同时严格保留内网 SSRF 拦截），解决试听与 50 页音频反复重试失败问题',
+        '修复无效重试与误标已完成：确定性校验错误不再盲目重试烧费；全部页面音频失败时直接打印真实原因并标记任务失败，不再误显示绿标已完成',
+        '官方云端地址自动规范为 HTTPS：阿里云百炼（含专属工作空间 ws-*.maas.aliyuncs.com）与 DeepSeek 误填 http:// 时自动升级为 https:// 且保留原有 API Key，修复点击「测试语音」误报不支持语音合成',
+        '桌面端更新与引导完善：放行 Gitea 发布页外链权限、区分新版本构建中提示、未配 Key 时始终保留左下角引导入口，并升级为三端齐备草稿原子发版流程',
+      ],
+    },
     {
       version: '0.3.20',
       date: '2026-12-23',

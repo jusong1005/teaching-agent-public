@@ -15,6 +15,7 @@ import SectionCard from '@/components/SectionCard.vue'
 import VoicePreviewButton from '@/components/VoicePreviewButton.vue'
 import { buildModelGroups } from '@/config/providers'
 import {
+  ALIYUN_HOSTS,
   EDGE_PROVIDER_ID,
   TTS_ENGINE_MODELS,
   TTS_ENGINE_NAMES,
@@ -177,20 +178,55 @@ async function setDefaultVoice(value: unknown) {
   else ElMessage.error('默认音色保存失败')
 }
 
-async function setBaseUrl() {
+function normalizeOfficialCloudUrl(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, '')
+  if (!trimmed) return ''
+  try {
+    const parsed = new URL(trimmed)
+    const host = parsed.hostname.toLowerCase()
+    const isOfficial =
+      host === 'api.deepseek.com' || ALIYUN_HOSTS.some((h) => host === h || host.endsWith(`.${h}`))
+    if (parsed.protocol === 'http:' && (!parsed.port || parsed.port === '80') && isOfficial) {
+      return `https://${trimmed.slice('http://'.length)}`
+    }
+  } catch {
+    /* 交给后续校验处理 */
+  }
+  return trimmed
+}
+
+function isPureHttpsUpgrade(prevUrl: string, nextUrl: string): boolean {
+  try {
+    const prev = new URL(prevUrl)
+    const next = new URL(nextUrl)
+    return (
+      prev.protocol === 'http:' &&
+      (!prev.port || prev.port === '80') &&
+      next.protocol === 'https:' &&
+      (!next.port || next.port === '443') &&
+      prev.hostname.toLowerCase() === next.hostname.toLowerCase()
+    )
+  } catch {
+    return false
+  }
+}
+
+async function setBaseUrl(): Promise<boolean> {
   const target = activeProvider.value
-  if (!target) return
-  const url = urlDraft.value.trim()
+  if (!target) return false
+  const url = normalizeOfficialCloudUrl(urlDraft.value)
   if (!url) {
     urlDraft.value = target.baseUrl
     ElMessage.warning('Base URL 不能为空')
-    return
+    return false
   }
-  if (url === target.baseUrl) return
+  urlDraft.value = url
+  if (url === target.baseUrl) return true
   if (target.keySet) {
     let originChanged = false
     try {
-      originChanged = new URL(url).origin !== new URL(target.baseUrl).origin
+      originChanged =
+        new URL(url).origin !== new URL(target.baseUrl).origin && !isPureHttpsUpgrade(target.baseUrl, url)
     } catch {
       originChanged = true
     }
@@ -203,12 +239,13 @@ async function setBaseUrl() {
         )
       } catch {
         urlDraft.value = target.baseUrl
-        return
+        return false
       }
     }
   }
   store.updateProvider(target.id, { baseUrl: url })
   ttsTested.value = null
+  return true
 }
 
 function setTtsModel(value: unknown) {
@@ -237,6 +274,9 @@ async function saveAndTestTts() {
   const target = activeProvider.value
   if (!target) return
   ttsTested.value = null
+  if (urlDraft.value.trim() && normalizeOfficialCloudUrl(urlDraft.value) !== target.baseUrl) {
+    if (!(await setBaseUrl())) return
+  }
   if (keyDraft.value.trim()) {
     const problem = await store.setKey(target.id, keyDraft.value, { scope: 'tts' })
     if (problem) {

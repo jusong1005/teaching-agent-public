@@ -1117,7 +1117,7 @@ def run_tts(
                 if isinstance(one, Exception) or one is None:
                     last_errors[page] = one if isinstance(one, Exception) \
                         else RuntimeError("没有返回结果")
-                    if getattr(one, "status", None) not in (400, 401, 402, 403, 404, 413, 422):
+                    if not isinstance(one, ValueError) and getattr(one, "status", None) not in (400, 401, 402, 403, 404, 413, 422):
                         still[page] = text
                 else:
                     results[page] = one

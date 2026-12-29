@@ -225,6 +225,8 @@ export const useUpdaterStore = defineStore('updater', () => {
       status.value = opts.silent ? 'idle' : 'error'
       if (opts.silent) {
         scheduleSilentRetry()
+      } else if (/target.*not found|platform.*was not found/i.test(msg)) {
+        ElMessage.warning('新版本当前平台的安装包仍在云端构建中，请几分钟后再试或点击「发布页面」查看')
       } else {
         ElMessage.warning('连接更新源超时或不可用，请稍后重试或点击「发布页面」在浏览器下载')
       }

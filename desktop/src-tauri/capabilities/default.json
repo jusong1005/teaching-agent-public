@@ -17,6 +17,7 @@
       "identifier": "opener:allow-open-url",
       "allow": [
         { "url": "https://zh-cn.libreoffice.org/*" },
+        { "url": "https://gitea.com/jusong1005/teaching-agent-public/*" },
         { "url": "https://github.com/jusong1005/teaching-agent-public/*" }
       ]
     },

@@ -101,6 +101,15 @@ class TestSecurityHardening(unittest.TestCase):
                 providers.sync([{**p, "baseUrl": "https://api.example.com/v2", "textModel": "m2"}], None)
                 self.assertEqual(providers.resolve().api_key, "sk-real-secret-key-9999")
 
+                # 降级为 HTTP（非纯升级）必须清空旧 Key
+                providers.sync([{**p, "baseUrl": "http://api.example.com/v2"}], None)
+                self.assertEqual(providers.resolve().api_key, "")
+
+                # 同主机名从 HTTP 纯升级到 HTTPS（例如误填的百炼专属地址升级为 HTTPS）应保留 Key
+                providers.set_key("ds", "sk-upgrade-key-8888")
+                providers.sync([{**p, "baseUrl": "https://api.example.com/v2"}], None)
+                self.assertEqual(providers.resolve().api_key, "sk-upgrade-key-8888")
+
                 # 修改源站域名后，必须立即清空旧 Key
                 providers.sync([{**p, "baseUrl": "https://attacker.example/v1"}], None)
                 self.assertEqual(providers.resolve().api_key, "")
@@ -143,10 +152,15 @@ class TestSecurityHardening(unittest.TestCase):
             self.assertIn(r"o'\''neil.mp4", text)
 
     def test_v11_qwen_download_rejects_file_and_loopback_in_strict_mode(self):
-        with self.assertRaises(ValueError):
-            tts_qwen._download("file:///C:/Windows/win.ini", 2.0, strict_public=True)
-        with self.assertRaises(ValueError):
-            tts_qwen._download("http://127.0.0.1:8765/api/health", 2.0, strict_public=True)
+        for bad in (
+            "file:///C:/Windows/win.ini",
+            "http://127.0.0.1:8765/api/health",
+            "http://localhost:8765/api/health",
+            "http://192.168.1.10/secret.wav",
+            "http://169.254.169.254/latest/meta-data",
+        ):
+            with self.assertRaises(ValueError, msg=f"应拦截危险地址：{bad}"):
+                tts_qwen._download(bad, 2.0, strict_public=True)
 
     def test_v18_non_finite_budget_rejected(self):
         client = server.app.test_client()

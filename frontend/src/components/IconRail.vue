@@ -9,7 +9,6 @@ import ContextMenu from '@/components/ContextMenu.vue'
 import { rememberedPage } from '@/components/course/SlidesPane.vue'
 import { createGroup, deleteChapter, deleteGroup, moveChapterToGroup, renameGroup, ungroupGroup } from '@/lib/courseGroups'
 import { divider, type MenuEntry } from '@/lib/menu'
-import { setupSeen } from '@/lib/setup'
 import { useLiveStore, type ChapterItem, type CourseGroup } from '@/stores/live'
 import { useProviderStore } from '@/stores/providers'
 import { useUpdaterStore } from '@/stores/updater'
@@ -19,7 +18,7 @@ const router = useRouter()
 const live = useLiveStore()
 const providers = useProviderStore()
 const updater = useUpdaterStore()
-const showSetupRailBtn = computed(() => !providers.hasOwnKey && !setupSeen() && route.path !== '/setup')
+const showSetupRailBtn = computed(() => !providers.hasOwnKey && route.path !== '/setup')
 
 const TAB_KEY = 'ta.courseTab'
 const PIN_KEY = 'ta.courseDrawerPinned'

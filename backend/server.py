@@ -62,6 +62,7 @@ from werkzeug.exceptions import HTTPException  # noqa: E402
 
 from lectio import cost as cost_mod  # noqa: E402
 from lectio import io as ta_io  # noqa: E402
+from lectio import __version__  # noqa: E402
 from lectio import knowledge  # noqa: E402
 from lectio import paths  # noqa: E402
 from lectio import pacing as pacing_mod  # noqa: E402
@@ -80,8 +81,7 @@ from jobs import _load_sources as _job_sources  # noqa: E402
 
 # ---------------------------------------------------------------- 常量
 
-#: 与 pyproject.toml 的 version 保持一致（桌面壳用它判断要不要提示"后端要重启"）
-__version__ = "0.3.19"
+#: 与 lectio.__version__ / pyproject.toml 保持单一来源（桌面壳用它判断要不要提示"后端要重启"）
 SERVICE = "lectio"
 DEFAULT_PORT = 8765
 STARTED_AT = time.time()

@@ -54,8 +54,8 @@ _ALLOWED_EXTS = frozenset({".wav", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".fl
 
 
 def customization_url(base_url: str) -> str:
-    """从百炼服务商地址派生声音复刻接口地址（非本机仅允许 HTTPS）。"""
-    clean = net.validate_http_url(base_url, require_https_non_loopback=True)
+    """从百炼服务商地址派生声音复刻接口地址（官方域名误填 http:// 自动升 https://，非本机仅允许 HTTPS）。"""
+    clean = net.validate_http_url(providers._normalize_base_url(base_url), require_https_non_loopback=True)
     parsed = urlparse(clean)
     return f"{parsed.scheme}://{parsed.netloc}{CUSTOMIZATION_PATH}"
 

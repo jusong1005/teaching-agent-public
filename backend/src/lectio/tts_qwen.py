@@ -281,13 +281,15 @@ def _keepalive_request(
     timeout: float = REQUEST_TIMEOUT,
     max_bytes: int = net.DEFAULT_MAX_AUDIO_BYTES,
     require_https_public: bool = False,
+    block_private_ips: bool | None = None,
 ) -> bytes:
     """按线程复用 `(scheme, netloc)` 的 HTTP(S) Keep-Alive 连接；旧连接断开时自动重建重试一次。"""
+    block_private = require_https_public if block_private_ips is None else block_private_ips
     for _redirect in range(4):
         net.validate_http_url(
             url,
             require_https_non_loopback=require_https_public,
-            block_private_ips=require_https_public,
+            block_private_ips=block_private,
         )
         parts = urlsplit(url)
         scheme = parts.scheme.lower()
@@ -369,11 +371,16 @@ def _request_bytes(
     timeout: float = REQUEST_TIMEOUT,
     max_bytes: int = net.DEFAULT_MAX_AUDIO_BYTES,
     require_https_public: bool = False,
+    block_private_ips: bool | None = None,
 ) -> bytes:
+    block_private = (
+        (require_https_public if block_private_ips is None else block_private_ips)
+        and urllib.request.urlopen is _ORIG_URLOPEN
+    )
     net.validate_http_url(
         url,
         require_https_non_loopback=require_https_public,
-        block_private_ips=require_https_public and urllib.request.urlopen is _ORIG_URLOPEN,
+        block_private_ips=block_private,
     )
     if urllib.request.urlopen is not _ORIG_URLOPEN:
         req = (
@@ -391,28 +398,61 @@ def _request_bytes(
         timeout=timeout,
         max_bytes=max_bytes,
         require_https_public=require_https_public,
+        block_private_ips=block_private,
     )
 
 
+def _download_candidates(url: str, *, strict_public: bool) -> list[tuple[str, bool]]:
+    """构造音频下载候选链 `[(url, require_https)]`：
+    - 公网模式下始终拦截非 HTTP(S) 与本机/内网地址（防 SSRF）；
+    - 阿里云百炼千问 TTS 返回的临时 OSS 音频链接常为 `http://dashscope-result-*.oss-*.aliyuncs.com/...`，
+      公网模式下优先自动升级为 `https://` 加密传输，若对端不支持再回退原始公网 `http://`（不携带任何密钥头）。
+    """
+    block_private = strict_public and urllib.request.urlopen is _ORIG_URLOPEN
+    clean = net.validate_http_url(
+        url,
+        require_https_non_loopback=False,
+        block_private_ips=block_private,
+    )
+    parts = urlsplit(clean)
+    if strict_public and parts.scheme.lower() == "http":
+        upgraded = "https://" + clean[len("http://"):]
+        return [(upgraded, True), (clean, False)]
+    return [(clean, strict_public)]
+
+
 def _download(url: str, timeout: float, *, strict_public: bool = True) -> bytes:
-    """下载 OSS 上的音频字节；公网调用仅允许公网 HTTPS，遇到瞬断/5xx 独立重试最多 2 次。"""
+    """下载 OSS 上的音频字节；公网调用拦截内网 SSRF，对 `http://` 链接先试 HTTPS 升级再回退原始公网 HTTP。"""
+    candidates = _download_candidates(url, strict_public=strict_public)
     last: Exception | None = None
-    for attempt in range(DOWNLOAD_RETRIES + 1):
-        try:
-            data = _request_bytes(url, timeout=timeout, require_https_public=strict_public)
-            if not data:
-                raise RuntimeError("千问语音合成下载的音频为空")
-            return data
-        except ValueError:
-            raise
-        except urllib.error.HTTPError as e:
-            if e.code < 500 and e.code not in (408, 429):
+    for idx, (cand_url, req_https) in enumerate(candidates):
+        has_fallback = idx + 1 < len(candidates)
+        max_tries = 1 if has_fallback else (DOWNLOAD_RETRIES + 1)
+        for attempt in range(max_tries):
+            try:
+                data = _request_bytes(
+                    cand_url,
+                    timeout=timeout,
+                    require_https_public=req_https,
+                    block_private_ips=strict_public,
+                )
+                if not data:
+                    raise RuntimeError("千问语音合成下载的音频为空")
+                return data
+            except ValueError:
                 raise
-            last = e
-        except Exception as e:
-            last = e
-        if attempt < DOWNLOAD_RETRIES:
-            time.sleep(DOWNLOAD_RETRY_WAIT)
+            except urllib.error.HTTPError as e:
+                last = e
+                if has_fallback:
+                    break
+                if e.code < 500 and e.code not in (408, 429):
+                    raise
+            except Exception as e:
+                last = e
+                if has_fallback:
+                    break
+            if attempt + 1 < max_tries:
+                time.sleep(DOWNLOAD_RETRY_WAIT)
     assert last is not None
     raise last
 

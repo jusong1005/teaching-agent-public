@@ -682,6 +682,19 @@ def _tts_label(args) -> str:
     return f"音色 {args.voice}，语速 {args.tts_rate}"
 
 
+def _first_audio_error(report) -> str:
+    for p in getattr(report, "pages", ()) or ():
+        err = str(getattr(p, "error", "") or "").strip()
+        if err:
+            return err
+    return ""
+
+
+def _all_audio_failed(report) -> bool:
+    pages = list(getattr(report, "pages", ()) or ())
+    return bool(pages) and all(bool(getattr(p, "error", "")) or not getattr(p, "path", "") for p in pages)
+
+
 def _run_tts_only(args, verbose: bool) -> int:
     """只做 TTS：读已有产物目录里的逐页讲稿，合成音频。
 
@@ -750,6 +763,13 @@ def _run_tts_only(args, verbose: bool) -> int:
         return EXIT_BUDGET
     written = ta_io.write_audio(report, title, out_dir)
 
+    if _all_audio_failed(report):
+        first_err = _first_audio_error(report)
+        err_suffix = f"：{first_err}" if first_err else ""
+        print(f"\n❌ 音频合成全部失败（共 {len(report.pages)} 页）{err_suffix}", file=sys.stderr)
+        print(f"   音频清单：{written['audio_md']}", file=sys.stderr)
+        return 1
+
     subs = None
     if not args.no_subtitles:
         subs = _make_subtitles(report.pages, out_dir, title, args, verbose)
@@ -766,7 +786,9 @@ def _run_tts_only(args, verbose: bool) -> int:
         print(f"   {hint}")
     if report.failed_pages:
         pages = "、".join(str(p) for p in report.failed_pages)
-        print(f"   ⚠️ {len(report.failed_pages)} 页失败：第 {pages} 页（重跑同一条命令即可重试）")
+        first_err = _first_audio_error(report)
+        err_suffix = f"；原因：{first_err}" if first_err else ""
+        print(f"   ⚠️ {len(report.failed_pages)} 页失败：第 {pages} 页{err_suffix}（重跑同一条命令即可重试）")
         if only is not None and only & set(report.failed_pages):
             return 1                    # 点名要合成的页没成：让任务显示失败，别接着拼视频
 
@@ -1297,7 +1319,19 @@ def _generate(args, cfg, client, slides, title, cache, out_root, verbose, t_star
                 print(f"  {hint}")
             if audio.failed_pages:
                 pages = "、".join(str(p) for p in audio.failed_pages)
-                print(f"  ⚠️ {len(audio.failed_pages)} 页合成失败：第 {pages} 页")
+                first_err = _first_audio_error(audio)
+                err_suffix = f"；原因：{first_err}" if first_err else ""
+                print(f"  ⚠️ {len(audio.failed_pages)} 页合成失败：第 {pages} 页{err_suffix}")
+        if _all_audio_failed(audio):
+            first_err = _first_audio_error(audio)
+            err_suffix = f"：{first_err}" if first_err else ""
+            if cache is not None:
+                cache.save()
+            print(
+                f"\n❌ 音频合成全部失败（共 {len(audio.pages)} 页）{err_suffix}；讲义与讲稿已保存，修复语音配置后可直接重跑「生成音频」。",
+                file=sys.stderr,
+            )
+            return 3
 
     # ---------------------------------------------------------- 字幕 + 视频
     subs = None

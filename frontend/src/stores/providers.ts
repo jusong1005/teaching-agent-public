@@ -59,6 +59,14 @@ type PersistedShape = {
   scriptStyle?: Partial<ScriptStyle>
   /** 默认出题风格与自定义命题要求 */
   exerciseStyle?: Partial<ExerciseStyle>
+  /** 批量生成并发章数（1～4） */
+  batchConcurrency?: number
+}
+
+function clampConcurrency(raw: unknown): number {
+  const n = Number(raw)
+  if (!Number.isFinite(n)) return 2
+  return Math.max(1, Math.min(4, Math.round(n)))
 }
 
 let seq = 1
@@ -109,6 +117,8 @@ export const useProviderStore = defineStore('providers', {
     scriptStyle: { preset: 'natural', customPrompt: '' } as ScriptStyle,
     /** 默认出题风格与自定义命题要求（以后端为准） */
     exerciseStyle: { preset: 'standard', customPrompt: '' } as ExerciseStyle,
+    /** 批量生成并发章数（1～4，默认 2，以后端为准） */
+    batchConcurrency: 2 as number,
     presets: providerPresets as ProviderPreset[],
     testing: '' as string,
     testingScope: '' as ProviderTestScope | '',
@@ -309,6 +319,9 @@ export const useProviderStore = defineStore('providers', {
               customPrompt: String(parsed.exerciseStyle.customPrompt ?? ''),
             }
           }
+          if (parsed.batchConcurrency !== undefined) {
+            this.batchConcurrency = clampConcurrency(parsed.batchConcurrency)
+          }
         } catch {
           /* 坏掉的本地配置直接忽略 */
         }
@@ -333,6 +346,7 @@ export const useProviderStore = defineStore('providers', {
             setClonedVoiceNames([])
             this.scriptStyle = { preset: 'natural', customPrompt: '' }
             this.exerciseStyle = { preset: 'standard', customPrompt: '' }
+            this.batchConcurrency = 2
             try {
               localStorage.removeItem(STORE_KEY)
             } catch {
@@ -415,6 +429,9 @@ export const useProviderStore = defineStore('providers', {
           preset: normalizeExercisePreset(saved.exerciseStyle.preset),
           customPrompt: String(saved.exerciseStyle.customPrompt ?? ''),
         }
+      }
+      if (saved.batchConcurrency !== undefined) {
+        this.batchConcurrency = clampConcurrency(saved.batchConcurrency)
       }
       const ttsAssignedValid = (pid?: string) =>
         pid === EDGE_PROVIDER_ID ||
@@ -517,6 +534,7 @@ export const useProviderStore = defineStore('providers', {
         clonedVoices: this.clonedVoices,
         scriptStyle: this.scriptStyle,
         exerciseStyle: this.exerciseStyle,
+        batchConcurrency: this.batchConcurrency,
       }
       localStorage.setItem(STORE_KEY, JSON.stringify(payload))
     },
@@ -736,6 +754,26 @@ export const useProviderStore = defineStore('providers', {
         return true
       } catch {
         this.exerciseStyle = prev
+        this.persistLocal()
+        return false
+      }
+    },
+
+    /** 设置批量生成并发章数（1～4，后端即时生效并补位拉起排队任务） */
+    async setBatchConcurrency(concurrency: number): Promise<boolean> {
+      const next = clampConcurrency(concurrency)
+      const prev = this.batchConcurrency
+      this.batchConcurrency = next
+      this.persistLocal()
+      try {
+        const saved = await api.setBatchConcurrency(next)
+        if (saved.batchConcurrency !== undefined) {
+          this.batchConcurrency = clampConcurrency(saved.batchConcurrency)
+          this.persistLocal()
+        }
+        return true
+      } catch {
+        this.batchConcurrency = prev
         this.persistLocal()
         return false
       }

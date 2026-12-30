@@ -247,6 +247,51 @@ def render_vtt(cues: Sequence[Cue]) -> str:
     return "\n".join(blocks)
 
 
+def build_page_cues(
+    page: int,
+    raw_cues: Sequence[dict[str, Any]],
+    max_chars: int = MAX_CUE_CHARS,
+) -> list[Cue]:
+    """构建单页相对时间轴字幕（供单页视频烧录及流水线提前编码复用，确保与批量写出字节一致）。"""
+    out: list[Cue] = []
+    for c in raw_cues or ():
+        text = (c.get("text") or "").strip()
+        if not text:
+            continue
+        start = max(0.0, float(c.get("start") or 0.0))
+        end = float(c.get("end") or 0.0)
+        if end <= start:
+            continue
+        out.extend(split_cue(page, start, end, text, max_chars))
+    return _tidy(out)
+
+
+def write_page_subtitle(
+    page: int,
+    raw_cues: Sequence[dict[str, Any]],
+    out_dir: Path,
+    max_chars: int = MAX_CUE_CHARS,
+) -> Path | None:
+    """写出单页的 `subtitle/page_NNN.srt` 与 `page_NNN.json`（页内相对时间）；无字幕时返回 None。"""
+    cues = build_page_cues(page, raw_cues, max_chars)
+    if not cues:
+        return None
+    sub_dir = Path(out_dir) / "subtitle"
+    sub_dir.mkdir(parents=True, exist_ok=True)
+    srt_path = sub_dir / f"page_{page:03d}.srt"
+    json_path = sub_dir / f"page_{page:03d}.json"
+    srt_path.write_text(render_srt(cues, offset=0.0), encoding="utf-8")
+    json_path.write_text(
+        json.dumps(
+            [{"page": c.page, "start": round(c.start, 3), "end": round(c.end, 3), "text": c.text}
+             for c in cues],
+            ensure_ascii=False, indent=1,
+        ),
+        encoding="utf-8",
+    )
+    return srt_path
+
+
 def write_subtitles(
     pages: Sequence[Any],
     out_dir: Path,
@@ -262,30 +307,18 @@ def write_subtitles(
     sub_dir.mkdir(parents=True, exist_ok=True)
 
     all_cues = build_cues(pages, max_chars)
-    by_page: dict[int, list[Cue]] = {}
-    for c in all_cues:
-        by_page.setdefault(c.page, []).append(c)
-
-    # 逐页：页内相对时间
-    starts: dict[int, float] = {}
-    cursor = 0.0
+    page_files: list[Path] = []
+    seen_pages: set[int] = set()
     for p in pages:
         page = int(_get(p, "page", 0))
-        starts[page] = cursor
-        cursor += float(_get(p, "seconds", 0.0) or 0.0)
-
-    page_files: list[Path] = []
-    for page, cues in sorted(by_page.items()):
-        offset = starts.get(page, 0.0)
-        (sub_dir / f"page_{page:03d}.srt").write_text(
-            render_srt(cues, offset=offset), encoding="utf-8")
-        (sub_dir / f"page_{page:03d}.json").write_text(
-            json.dumps([{"page": c.page,
-                         "start": round(max(0.0, c.start - offset), 3),
-                         "end": round(max(0.0, c.end - offset), 3),
-                         "text": c.text} for c in cues],
-                       ensure_ascii=False, indent=1), encoding="utf-8")
-        page_files.append(sub_dir / f"page_{page:03d}.srt")
+        if page in seen_pages:
+            continue
+        seen_pages.add(page)
+        raw = list(_get(p, "cues", []) or [])
+        srt_path = write_page_subtitle(page, raw, out_dir, max_chars)
+        if srt_path is not None:
+            page_files.append(srt_path)
+    page_files.sort()
 
     all_srt = sub_dir / "all.srt"
     all_srt.write_text(render_srt(all_cues), encoding="utf-8")
@@ -294,7 +327,7 @@ def write_subtitles(
     cues_json = sub_dir / "cues.json"
     cues_json.write_text(json.dumps(
         {"count": len(all_cues),
-         "pages": len(by_page),
+         "pages": len(page_files),
          "items": [c.to_dict() for c in all_cues]},
         ensure_ascii=False, indent=1), encoding="utf-8")
 

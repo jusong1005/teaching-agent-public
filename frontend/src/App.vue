@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { ElButton, ElMessage, ElMessageBox, ElNotification } from 'element-plus'
 
 import { ApiError, api } from '@/api/client'
+import { dedupBatchPdfs } from '@/lib/importDedup'
 import { ensureRenderer } from '@/lib/renderer'
 import { clearSetupSeen, markSetupSeen, setupSeen } from '@/lib/setup'
 import CommandPalette from '@/components/CommandPalette.vue'
@@ -114,7 +115,12 @@ async function startDroppedJob(kind: 'notes' | 'full', pptPath: string) {
   ElMessage.success(`已开始：${job.title}`)
 }
 
-async function finishDroppedImport(importedPaths: string[], needRenderPaths: string[], count: number) {
+async function finishDroppedImport(
+  importedPaths: string[],
+  needRenderPaths: string[],
+  count: number,
+  skippedPdfs = 0,
+) {
   await Promise.all([live.loadCourses(), live.loadImported(), live.loadCatalog()])
   if (needRenderPaths.length) void live.renderImported(needRenderPaths)
   const firstPath = importedPaths[0] || ''
@@ -124,9 +130,10 @@ async function finishDroppedImport(importedPaths: string[], needRenderPaths: str
 
   if (!firstPath) return
   const noteTitle = count === 1 ? `已导入「${firstStem || firstName}」` : `已导入 ${count} 份课件`
+  const skipNote = skippedPdfs > 0 ? `已自动跳过 ${skippedPdfs} 份同名 PDF 副本，` : ''
   const subText = needRenderPaths.length
-    ? '正在后台渲染课件画面，现在就可以直接发起生成：'
-    : '课件画面已就绪，现在就可以直接发起生成：'
+    ? `${skipNote}正在后台渲染课件画面，现在就可以直接发起生成：`
+    : `${skipNote}课件画面已就绪，现在就可以直接发起生成：`
   const handle = ElNotification({
     type: 'success',
     title: noteTitle,
@@ -168,14 +175,16 @@ function currentDropDestination() {
 
 /** 桌面端：把 PPT / PDF / 幻灯片图片拖进窗口 = 立刻导入并弹出生成提示 */
 async function importDropped(paths: string[]) {
-  const files = paths.filter((p) => COURSEWARE.test(p))
+  const rawFiles = paths.filter((p) => COURSEWARE.test(p))
   const images = paths.filter((p) => SLIDE_IMAGE.test(p))
-  if (!files.length && !images.length) {
+  if (!rawFiles.length && !images.length) {
     ElMessage.warning('只能导入 .ppt / .pptx / .pdf、幻灯片图片（.png / .jpg / .webp），或课件压缩包（.zip / .7z / .rar / .tar.gz）')
     return
   }
+  const { kept: files, skippedPdfs: batchSkippedPdfs } = dedupBatchPdfs(rawFiles, (p) => p)
   const to = currentDropDestination()
   let ok = 0
+  let skippedPdfs = batchSkippedPdfs
   const importedPaths: string[] = []
   const needRenderPaths: string[] = []
   for (const path of files) {
@@ -183,6 +192,7 @@ async function importDropped(paths: string[]) {
       const result = await api.importLocal(path, to)
       const list = result.files ?? [result]
       ok += list.length
+      skippedPdfs += result.skippedDuplicatePdfs ?? 0
       for (const item of list) {
         if (item.path) {
           importedPaths.push(item.path)
@@ -204,19 +214,21 @@ async function importDropped(paths: string[]) {
     }
   }
   if (!ok) return
-  await finishDroppedImport(importedPaths, needRenderPaths, ok)
+  await finishDroppedImport(importedPaths, needRenderPaths, ok, skippedPdfs)
 }
 
 /** 浏览器端：直接把 PPT 拖进主窗口也走同样的自动导入与生成提示闭环 */
 async function importDroppedBrowserFiles(fileList: File[]) {
-  const files = fileList.filter((f) => COURSEWARE.test(f.name))
+  const rawFiles = fileList.filter((f) => COURSEWARE.test(f.name))
   const images = fileList.filter((f) => SLIDE_IMAGE.test(f.name))
-  if (!files.length && !images.length) {
+  if (!rawFiles.length && !images.length) {
     ElMessage.warning('只能导入 .ppt / .pptx / .pdf、幻灯片图片（.png / .jpg / .webp），或课件压缩包')
     return
   }
+  const { kept: files, skippedPdfs: batchSkippedPdfs } = dedupBatchPdfs(rawFiles, (f) => f.name)
   const to = currentDropDestination()
   let ok = 0
+  let skippedPdfs = batchSkippedPdfs
   const importedPaths: string[] = []
   const needRenderPaths: string[] = []
   for (const file of files) {
@@ -224,6 +236,7 @@ async function importDroppedBrowserFiles(fileList: File[]) {
       const result = await api.importCourseware(file, to)
       const list = result.files ?? [result]
       ok += list.length
+      skippedPdfs += result.skippedDuplicatePdfs ?? 0
       for (const item of list) {
         if (item.path) {
           importedPaths.push(item.path)
@@ -245,7 +258,7 @@ async function importDroppedBrowserFiles(fileList: File[]) {
     }
   }
   if (!ok) return
-  await finishDroppedImport(importedPaths, needRenderPaths, ok)
+  await finishDroppedImport(importedPaths, needRenderPaths, ok, skippedPdfs)
 }
 
 /**

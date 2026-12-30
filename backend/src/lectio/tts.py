@@ -117,6 +117,24 @@ DEFAULT_CONCURRENCY = 4
 DEFAULT_RETRIES = 2
 DEFAULT_RETRY_WAIT = 3.0
 
+#: 语音合成连续多少页无一成功地连续失败即触发熔断，避免鉴权/欠费/断网时空跑 50 页 × 3 轮
+FAST_FAIL_CONSECUTIVE = 5
+_FATAL_TTS_STATUSES = (401, 402, 403, 404)
+_FATAL_TTS_ERR_RE = re.compile(
+    r"\bHTTP\s*(?:401|402|403|404)\b|InvalidApiKey|Arrearage|AccessDenied|InsufficientBalance|"
+    r"非本机服务地址必须使用\s*https|目标地址不允许",
+    re.IGNORECASE,
+)
+
+
+def is_fatal_tts_error(err: Exception) -> bool:
+    """是否属于单次即可判定的配置/鉴权/欠费/费用上限错误（无需再试剩余页与重试轮）。"""
+    if isinstance(err, (BudgetExceeded, ValueError)):
+        return True
+    if getattr(err, "status", None) in _FATAL_TTS_STATUSES:
+        return True
+    return bool(_FATAL_TTS_ERR_RE.search(str(err)))
+
 #: 发音替换表的文件名（在 `paths.ASSETS_DIR` 里，源码运行时是 `代码/assets/`）
 PRONUNCIATION_FILE = "pronunciation.json"
 
@@ -188,6 +206,8 @@ class AudioReport:
     seconds: float = 0.0            # 合成耗时（不是音频时长）
     #: 预算模型当时假设的语速，用来做校准对比（0 表示不比较）
     assumed_speech_rate: float = 0.0
+    #: 若中途因致命错误或连续失败触发快速熔断，记录熔断原因
+    aborted_reason: str = ""
 
     @property
     def total_chars(self) -> int:
@@ -950,18 +970,36 @@ async def _synthesize_all(
     concurrency: int,
     on_done: Callable[[int], None] | None = None,
     on_result: Callable[[int, Any], None] | None = None,
+    abort_box: list[Exception] | None = None,
+    max_consecutive_failures: int = FAST_FAIL_CONSECUTIVE,
 ) -> dict[int, tuple[bytes, float] | Exception]:
-    """并发合成，返回 {页码: (字节, 时长) 或 异常}。"""
+    """并发合成，返回 {页码: (字节, 时长) 或 异常}；命中致命错误或连续失败阈值时立刻熔断跳过剩余页。"""
     sem = asyncio.Semaphore(max(1, concurrency))
     out: dict[int, tuple[bytes, float] | Exception] = {}
+    consecutive_failures = 0
 
     async def one(page: int, text: str) -> None:
+        nonlocal consecutive_failures
+        if abort_box:
+            return
         async with sem:
+            if abort_box:
+                return
             try:
                 outcome: Any = await synth(text, voice, rate)
-            except Exception as e:                      # 单页失败不拖垮整章
+            except Exception as e:                      # 单页失败不拖垮整章，但致命/连续错误触发熔断
                 outcome = e
             out[page] = outcome
+            if isinstance(outcome, Exception) or outcome is None:
+                err_obj = outcome if isinstance(outcome, Exception) else RuntimeError("没有返回结果")
+                consecutive_failures += 1
+                if abort_box is not None and not abort_box and (
+                    is_fatal_tts_error(err_obj)
+                    or (max_consecutive_failures > 0 and consecutive_failures >= max_consecutive_failures)
+                ):
+                    abort_box.append(err_obj)
+            else:
+                consecutive_failures = 0
             if on_result is not None:
                 on_result(page, outcome)
             if on_done is not None:
@@ -985,6 +1023,7 @@ def run_tts(
     synth: SynthFn | None = None,
     verbose: bool = True,
     only_pages: set[int] | None = None,
+    on_page_ready: Callable[[PageAudio], None] | None = None,
 ) -> AudioReport:
     """把每一页讲稿合成成音频，写进 `out_dir/audio/`。
 
@@ -1039,7 +1078,7 @@ def run_tts(
         if (entry and entry.get("hash") == digest and path.exists()
                 and entry.get("voice") == voice and entry.get("rate") == rate
                 and entry.get("cues") is not None):
-            report.pages.append(PageAudio(
+            cached_audio = PageAudio(
                 page=page, path=str(path), seconds=float(entry.get("seconds") or 0.0),
                 # 口径必须和 pacing 一致：**数要念出来的字**，不数标点。
                 # 用 len(text) 会把标点算进去，实测语速会虚高 13%。
@@ -1050,7 +1089,10 @@ def run_tts(
                 bitrate=int(entry.get("bitrate") or 0),
                 synth_mode=str(entry.get("synth_mode") or ""),
                 voice=str(entry.get("voice") or voice),
-                rate=str(entry.get("rate") or rate)))
+                rate=str(entry.get("rate") or rate))
+            report.pages.append(cached_audio)
+            if on_page_ready is not None:
+                on_page_ready(cached_audio)
             continue
 
         pending[page] = (s, text, digest)
@@ -1076,12 +1118,15 @@ def run_tts(
             path = audio_dir / f"page_{page:03d}.mp3"
             item_cues = written_cues(cues, text, prepare_speech_text(s.script_body))
             br, mode = _default_audio_meta(voice)
+            rounded_sec = round(seconds, 2)
+            spoken_chars = pacing.count_spoken_chars(text)
+            pause_cnt = pacing.count_pauses(s.script_body)
             with flush_lock:
                 _atomic_write_bytes(path, data)
                 live_items[str(page)] = {
-                    "seconds": round(seconds, 2),
-                    "chars": pacing.count_spoken_chars(text),
-                    "pauses": pacing.count_pauses(s.script_body),
+                    "seconds": rounded_sec,
+                    "chars": spoken_chars,
+                    "pauses": pause_cnt,
                     "voice": voice,
                     "rate": rate,
                     "hash": digest,
@@ -1092,7 +1137,14 @@ def run_tts(
                 }
                 _write_manifest_items(manifest_path, voice, rate, live_items)
                 flushed_pages.add(page)
+            if on_page_ready is not None:
+                on_page_ready(PageAudio(
+                    page=page, path=str(path), seconds=rounded_sec,
+                    chars=spoken_chars, pauses=pause_cnt, hash=digest,
+                    cues=item_cues, bitrate=br, synth_mode=mode,
+                    voice=voice, rate=rate))
 
+        aborted_err: Exception | None = None
         for attempt in range(max(0, retries) + 1):
             if not pending_jobs:
                 break
@@ -1108,11 +1160,16 @@ def run_tts(
 
             total_pages = len(report.pages) + len(pending)
             base, finished = total_pages - len(pending_jobs), [0]
+            abort_box: list[Exception] = []
             got = asyncio.run(_synthesize_all(
                 list(pending_jobs.items()), voice, rate, synth or edge_synth, concurrency,
-                on_done=tick, on_result=flush_one))
+                on_done=tick, on_result=flush_one, abort_box=abort_box))
             still: dict[int, str] = {}
+            skipped_by_abort = 0
             for page, text in pending_jobs.items():
+                if page not in got:
+                    skipped_by_abort += 1
+                    continue
                 one = got.get(page)
                 if isinstance(one, Exception) or one is None:
                     last_errors[page] = one if isinstance(one, Exception) \
@@ -1126,6 +1183,20 @@ def run_tts(
             # 花到费用上限（DeepSeek 语音合成计费）：不再重试，已合成的页照常写盘、记进清单，再往上抛
             budget_hit = next((e for e in last_errors.values() if isinstance(e, BudgetExceeded)), None)
             if budget_hit is not None:
+                break
+            if abort_box:
+                aborted_err = abort_box[0]
+                report.aborted_reason = str(aborted_err).strip()[:240] or type(aborted_err).__name__
+                for page in pending:
+                    if page not in results and page not in last_errors:
+                        last_errors[page] = RuntimeError(f"已提前停止：{report.aborted_reason}")
+                if verbose:
+                    print(
+                        f"    ⏹ 检测到致命或连续合成失败，已立即停止"
+                        f"（跳过剩余 {skipped_by_abort} 页及后续重试）：{report.aborted_reason}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
                 break
 
         for page, (s, text, digest) in sorted(pending.items()):

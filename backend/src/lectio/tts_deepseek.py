@@ -51,7 +51,7 @@ MODEL_NAME = "deepseek-tts"
 MAX_SENTENCE_CHARS = 300
 MAX_CHUNK_CHARS = 2000
 
-REQUEST_TIMEOUT = 90
+REQUEST_TIMEOUT = 45
 RETRIES = 2
 #: 一页里同时发几句。账户上限是 50 个进行中的请求；页级还有 4 路并发，合起来最多 16 个。
 SENTENCE_CONCURRENCY = 4

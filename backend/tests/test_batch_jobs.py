@@ -230,6 +230,62 @@ class BatchJobsTest(unittest.TestCase):
         self.assertNotIn("j2", local_runner._jobs)
         self.assertNotIn("j3", local_runner._jobs)
 
+    def test_set_max_concurrent_dispatches_queued_jobs_immediately(self):
+        jobs_mod = sys.modules["jobs"]
+        local_runner = jobs_mod.JobRunner(max_concurrent=1)
+        local_runner.persist = False
+        for i in range(4):
+            j = jobs_mod.Job(
+                id=f"q-{i}",
+                kind="full",
+                course_id=f"第{i + 1}章",
+                argv=["python"],
+                log_path=self.work_root / f"q-{i}.log",
+                status="running" if i == 0 else "queued",
+                seq=i + 1,
+            )
+            local_runner._jobs[j.id] = j
+            if j.status == "queued":
+                local_runner._queue.append(j)
+
+        launched: list[str] = []
+        with mock.patch.object(local_runner, "_launch", side_effect=lambda job: launched.append(job.id)):
+            applied = local_runner.set_max_concurrent(3)
+        self.assertEqual(applied, 3)
+        self.assertEqual(launched, ["q-1", "q-2"])
+        self.assertEqual(local_runner._jobs["q-1"].status, "running")
+        self.assertEqual(local_runner._jobs["q-2"].status, "running")
+        self.assertEqual(local_runner._jobs["q-3"].status, "queued")
+
+        # 调小上限不强杀正在运行的任务，也不触发补位
+        with mock.patch.object(local_runner, "_launch") as launch_mock:
+            applied_down = local_runner.set_max_concurrent(2)
+        self.assertEqual(applied_down, 2)
+        launch_mock.assert_not_called()
+        self.assertEqual(local_runner._jobs["q-3"].status, "queued")
+
+    def test_batch_concurrency_setting_endpoint_persists_and_validates(self):
+        from lectio import providers as providers_mod
+
+        orig_limit = server.runner.max_concurrent
+        try:
+            for bad in (0, 5, -1, True, "3", None):
+                res = self.client.post("/api/settings/batch-concurrency", json={"concurrency": bad})
+                self.assertEqual(res.status_code, 400, f"expected 400 for {bad!r}")
+
+            with mock.patch.object(server.runner, "set_max_concurrent", wraps=server.runner.set_max_concurrent) as spy:
+                res = self.client.post("/api/settings/batch-concurrency", json={"concurrency": 3})
+            self.assertEqual(res.status_code, 200, res.get_data(as_text=True))
+            self.assertEqual(res.get_json()["batchConcurrency"], 3)
+            spy.assert_called_once_with(3)
+            self.assertEqual(server.runner.max_concurrent, 3)
+            self.assertEqual(providers_mod.batch_concurrency(), 3)
+
+            view = self.client.get("/api/settings/providers").get_json()
+            self.assertEqual(view["batchConcurrency"], 3)
+        finally:
+            server.runner.max_concurrent = orig_limit
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

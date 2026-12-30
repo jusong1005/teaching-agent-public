@@ -570,5 +570,49 @@ class TestRenderMarkdown(unittest.TestCase):
         self.assertIn("第 2 页", md)
 
 
+class TestTtsFailFast(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.out = Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_fatal_401_aborts_immediately_without_retries_or_remaining_pages(self):
+        from lectio.tts_sentence import TtsHttpError
+
+        calls = 0
+
+        async def bad_auth(_text, _voice, _rate):
+            nonlocal calls
+            calls += 1
+            raise TtsHttpError(401, "InvalidApiKey: key revoked")
+
+        report = tts.run_tts(
+            make_slides(15), self.out, synth=bad_auth,
+            concurrency=1, retries=2, retry_wait=0.0, verbose=False,
+        )
+        self.assertEqual(calls, 1, "遇到 401 鉴权错误应在首错立刻熔断，不再跑剩余 14 页或 2 轮重试")
+        self.assertIn("InvalidApiKey", report.aborted_reason)
+        self.assertEqual(len(report.failed_pages), 15)
+
+    def test_consecutive_transient_failures_trip_circuit_breaker(self):
+        calls = 0
+
+        async def always_timeout(_text, _voice, _rate):
+            nonlocal calls
+            calls += 1
+            raise RuntimeError("timed out")
+
+        report = tts.run_tts(
+            make_slides(15), self.out, synth=always_timeout,
+            concurrency=1, retries=2, retry_wait=0.0, verbose=False,
+        )
+        self.assertEqual(calls, tts.FAST_FAIL_CONSECUTIVE,
+                         "连续失败达到熔断阈值后应立即停止，不再空跑剩余页和重试轮次")
+        self.assertIn("timed out", report.aborted_reason)
+        self.assertEqual(len(report.failed_pages), 15)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

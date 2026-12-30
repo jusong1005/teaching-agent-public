@@ -947,5 +947,58 @@ class TestWriteOutputs(unittest.TestCase):
         self.assertEqual(page, "讲义正文")
 
 
+class TestPipelineFailFast(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.work = Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_stage1_aborts_immediately_on_402_payment_required(self):
+        from lectio.llm import ApiError
+        from lectio.pipeline import FatalStageError
+
+        slides = make_slides(12, self.work)
+        calls = 0
+
+        class OutOfBalance(FakeClient):
+            def chat_text(self, model, prompt, **kw):
+                nonlocal calls
+                calls += 1
+                raise ApiError("HTTP 402: insufficient balance", status=402)
+
+            def chat_with_image(self, model, prompt, image_bytes, **kw):
+                nonlocal calls
+                calls += 1
+                raise ApiError("HTTP 402: insufficient balance", status=402)
+
+        with self.assertRaises(FatalStageError) as ctx:
+            run_pipeline(slides, OutOfBalance(), RunConfig(workers=1), cache=None, verbose=False)
+        self.assertEqual(calls, 1, "遇到 402 欠费应在首错立刻熔断停止，不再空跑剩余 11 页")
+        self.assertIn("402", str(ctx.exception))
+
+    def test_stage1_aborts_after_consecutive_failures(self):
+        from lectio.pipeline import FATAL_CONSECUTIVE, FatalStageError
+
+        slides = make_slides(12, self.work)
+        calls = 0
+
+        class AlwaysBoom(FakeClient):
+            def chat_text(self, model, prompt, **kw):
+                nonlocal calls
+                calls += 1
+                raise RuntimeError("network unreachable")
+
+            def chat_with_image(self, model, prompt, image_bytes, **kw):
+                nonlocal calls
+                calls += 1
+                raise RuntimeError("network unreachable")
+
+        with self.assertRaises(FatalStageError):
+            run_pipeline(slides, AlwaysBoom(), RunConfig(workers=1), cache=None, verbose=False)
+        self.assertEqual(calls, FATAL_CONSECUTIVE)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import concurrent.futures as futures
 import inspect
+import re
 import sys
 import threading
 import time
@@ -43,7 +44,7 @@ from typing import Any
 from . import contracts, knowledge, pacing, prompts, providers
 from .cache import Cache
 from .config import RunConfig, needs_vision
-from .llm import BudgetExceeded, LLMClient
+from .llm import ApiError, BudgetExceeded, LLMClient
 from .models import Slide
 from .textutil import clean_note, clean_script, shrink_for_api, speech_symbols
 
@@ -52,6 +53,29 @@ FLUSH_EVERY = 5
 
 #: 上一页结尾取多少个字，用来给模型做衔接提示。
 PREV_TAIL_CHARS = 80
+
+#: 同一阶段连续多少页无一成功地连续失败即触发熔断，避免账号欠费/服务宕机时空跑几十页
+FATAL_CONSECUTIVE = 5
+_FATAL_HTTP_STATUSES = (401, 402, 403, 404)
+_FATAL_ERR_RE = re.compile(
+    r"InvalidApiKey|Arrearage|AccessDenied|InsufficientBalance|"
+    r"非本机服务地址必须使用\s*https|目标地址不允许",
+    re.IGNORECASE,
+)
+
+
+class FatalStageError(RuntimeError):
+    """阶段执行中遇到鉴权/欠费/地址错误或连续熔断，提前停止整条流水线。"""
+
+
+def is_fatal_llm_error(err: Exception) -> bool:
+    """判断错误是否属于无法自愈的全局配置/鉴权/欠费错误（单次即应熔断停止）。"""
+    if isinstance(err, ValueError):
+        return True
+    status = getattr(err, "status", None)
+    if status in _FATAL_HTTP_STATUSES:
+        return True
+    return bool(_FATAL_ERR_RE.search(str(err)))
 
 
 class StageRunner:
@@ -74,6 +98,38 @@ class StageRunner:
         self.done = 0
         self._lock = threading.Lock()
         self._since_flush = 0
+        self._consecutive_failures = 0
+        self._abort_reason = ""
+
+    @property
+    def aborted(self) -> bool:
+        return bool(self._abort_reason)
+
+    @property
+    def abort_reason(self) -> str:
+        return self._abort_reason
+
+    def record_error(self, err: Exception) -> bool:
+        """记录一次单页失败；命中致命错误或连续失败达到阈值时立刻熔断。"""
+        msg = str(err).strip()[:240] or type(err).__name__
+        with self._lock:
+            self._consecutive_failures += 1
+            if not self._abort_reason and (
+                is_fatal_llm_error(err) or self._consecutive_failures >= FATAL_CONSECUTIVE
+            ):
+                self._abort_reason = msg
+            return bool(self._abort_reason)
+
+    def raise_if_aborted(self) -> None:
+        if not self._abort_reason:
+            return
+        if self.verbose:
+            print(
+                f"  ⏹ {self.label}遇到致命或连续错误，已提前停止（跳过剩余页）：{self._abort_reason}",
+                file=sys.stderr,
+                flush=True,
+            )
+        raise FatalStageError(f"{self.label}提前停止：{self._abort_reason}")
 
     def should_skip(self, slide: Slide, fields: tuple[str, ...], stale=None) -> bool:
         """判断这一页能否跳过。
@@ -128,6 +184,9 @@ class StageRunner:
 
     def finish_one(self, slide: Slide, ok: bool) -> None:
         """一页处理完，写缓存并视情况落盘。"""
+        if ok:
+            with self._lock:
+                self._consecutive_failures = 0
         if self.cache is None:
             return
         with self._lock:
@@ -237,6 +296,8 @@ def stage1_notes(
     total_pages = max((s.index for s in slides), default=len(slides))
 
     def work(s: Slide) -> None:
+        if runner.aborted:
+            return
         page_type = _resolve_page_type(s, total_pages)
         if runner.should_skip(s, ("note",)):
             return
@@ -275,6 +336,7 @@ def stage1_notes(
             # 读图那一步再也不会调用，最后产出的是"润色过的 PPT 原文"。
             # 不丢内容由 `Slide.body` 保证：note 为空时它自己退到 raw_text。
             s.note = ""
+            runner.record_error(e)
         finally:
             s.seconds = round(time.time() - page_t0, 2)
             if ok is not None:
@@ -285,6 +347,7 @@ def stage1_notes(
             list(pool.map(work, slides))
     finally:
         runner.finalize()               # 中途停下（预算到顶）也要把已完成的页落盘
+    runner.raise_if_aborted()
     return time.time() - t0
 
 
@@ -304,6 +367,8 @@ def stage2_topics(
     client.stage = "stage2_topics"
 
     def work(s: Slide) -> None:
+        if runner.aborted:
+            return
         if not s.note:
             s.topic = ""
             return
@@ -324,6 +389,7 @@ def stage2_topics(
             ok = False
             s.topic = ""
             s.error = (s.error + " | " + str(e))[:300]
+            runner.record_error(e)
         finally:
             if ok is not None:
                 runner.finish_one(s, ok)
@@ -333,6 +399,7 @@ def stage2_topics(
             list(pool.map(work, slides))
     finally:
         runner.finalize()               # 中途停下（预算到顶）也要把已完成的页落盘
+    runner.raise_if_aborted()
     return time.time() - t0
 
 
@@ -358,6 +425,8 @@ def stage3_coherence(
     cur_stage3_ver = prompts.stage_version("stage3_coherence")
 
     def work(pair: tuple[int, Slide]) -> None:
+        if runner.aborted:
+            return
         i, s = pair
         if not s.note:
             s.note_final = s.note
@@ -390,6 +459,7 @@ def stage3_coherence(
             ok = False
             s.note_final = s.note
             s.error = (s.error + " | " + str(e))[:300]
+            runner.record_error(e)
         finally:
             if ok is not None:
                 runner.finish_one(s, ok)
@@ -399,6 +469,7 @@ def stage3_coherence(
             list(pool.map(work, list(enumerate(slides))))
     finally:
         runner.finalize()               # 中途停下（预算到顶）也要把已完成的页落盘
+    runner.raise_if_aborted()
     return time.time() - t0
 
 
@@ -624,6 +695,8 @@ def stage4_scripts(
     cur_stage4_ver = prompts.stage_version("stage4_scripts")
 
     def work(s: Slide) -> None:
+        if runner.aborted:
+            return
         if not s.body:
             return
         # 阶段①（常见如视觉读图）失败且无讲义正文时，不拿残缺文字层原文硬凑出假讲稿
@@ -740,6 +813,7 @@ def stage4_scripts(
             s.error = (s.error + " | " + str(e))[:300]
             s.script = ""
             s.script_clean = ""
+            runner.record_error(e)
         finally:
             s.seconds = round(time.time() - page_t0, 2)
             if ok is not None:
@@ -757,6 +831,7 @@ def stage4_scripts(
             list(pool.map(work, slides))
     finally:
         runner.finalize()               # 中途停下（预算到顶）也要把已完成的页落盘
+    runner.raise_if_aborted()
     # 4) 生成完再审计一次，这次量的是讲稿本身
     report = audit_pacing(
         slides, section_minutes=cfg.section_minutes,
@@ -822,8 +897,11 @@ def stage5_speech(
         todo.append(s)
 
     lock = threading.Lock()
+    state = {"consecutive_failures": 0, "abort_reason": ""}
 
     def work(s: Slide) -> None:
+        if state["abort_reason"]:
+            return
         ok = True
         try:
             text, issues = generate_checked(
@@ -843,14 +921,23 @@ def stage5_speech(
         except Exception as e:
             ok = False
             s.error = (s.error + " | " + str(e)).strip(" |")[:300]
+            with lock:
+                state["consecutive_failures"] += 1
+                if not state["abort_reason"] and (
+                    is_fatal_llm_error(e) or state["consecutive_failures"] >= FATAL_CONSECUTIVE
+                ):
+                    state["abort_reason"] = str(e).strip()[:240] or type(e).__name__
         finally:
-            if ok is not None and cache is not None:
+            if ok is not None:
                 with lock:
-                    cache.put_page(s)
-                    cache.mark_attempted(s.index, SPEECH_STAGE, ok)
                     if ok:
-                        cache.set_prompt_version(
-                            s.index, SPEECH_STAGE, prompts.stage_version(SPEECH_STAGE))
+                        state["consecutive_failures"] = 0
+                    if cache is not None:
+                        cache.put_page(s)
+                        cache.mark_attempted(s.index, SPEECH_STAGE, ok)
+                        if ok:
+                            cache.set_prompt_version(
+                                s.index, SPEECH_STAGE, prompts.stage_version(SPEECH_STAGE))
 
     try:
         if todo:
@@ -859,6 +946,14 @@ def stage5_speech(
     finally:
         if cache is not None:
             cache.save()
+    if state["abort_reason"]:
+        if verbose:
+            print(
+                f"  ⏹ 阶段⑤遇到致命或连续错误，已提前停止：{state['abort_reason']}",
+                file=sys.stderr,
+                flush=True,
+            )
+        raise FatalStageError(f"阶段⑤提前停止：{state['abort_reason']}")
     if verbose:
         done = sum(1 for s in todo if s.script_tts)
         print(f"  需要改写 {len(todo)} 页，完成 {done} 页"

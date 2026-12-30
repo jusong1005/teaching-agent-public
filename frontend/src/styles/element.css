@@ -106,6 +106,12 @@ html.dark {
   gap: 5px;
 }
 
+/* 全站按钮组均由 flex / grid gap 统一排布，清掉 Element Plus 默认的相邻按钮 margin-left: 12px，
+ * 避免同行间距叠加或换行后第二行首按钮向右错位；保留按钮组与非 flex 弹窗默认底栏的原生间距。 */
+:not(.el-button-group):not(.el-dialog__footer):not(.el-message-box__btns) > .el-button + .el-button {
+  margin-left: 0;
+}
+
 .el-button:not(.el-button--primary):not(.el-button--danger):not(.el-button--warning):not(.el-button--success):not(.is-text):not(.is-link) {
   --el-button-bg-color: var(--btn-bg);
   --el-button-border-color: var(--btn-border);

@@ -99,6 +99,11 @@ EXERCISE_STYLE_PRESETS: dict[str, dict[str, str]] = {
 }
 
 
+#: 批量生成任务同时运行的章节数上限（可在「设置 → 批量生成」中调整）
+BATCH_CONCURRENCY_DEFAULT = 2
+BATCH_CONCURRENCY_MIN = 1
+BATCH_CONCURRENCY_MAX = 4
+
 #: 服务端默认开着推理、这条流水线又用不上的服务商：新建时推理默认关。
 #: DeepSeek 实测生成讲义时九成以上的输出 token 是推理，关掉以后快 9~17 倍，
 #: 讲义里抄进节号的毛病也没了（backend/README「换服务商」）。只认官方地址，走中转的老师自己选
@@ -401,6 +406,34 @@ def set_exercise_style(
     return public_view()
 
 
+def _batch_concurrency(data: dict[str, Any]) -> int:
+    raw = data.get("batchConcurrency", BATCH_CONCURRENCY_DEFAULT)
+    if isinstance(raw, bool):
+        return BATCH_CONCURRENCY_DEFAULT
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return BATCH_CONCURRENCY_DEFAULT
+    return max(BATCH_CONCURRENCY_MIN, min(BATCH_CONCURRENCY_MAX, val))
+
+
+def batch_concurrency() -> int:
+    """返回当前保存的批量生成并发章数（1～4，默认 2）。"""
+    return _batch_concurrency(_load())
+
+
+def set_batch_concurrency(concurrency: int) -> dict[str, Any]:
+    """保存批量生成并发章数（1～4）。"""
+    if isinstance(concurrency, bool) or not isinstance(concurrency, int):
+        raise ValueError(f"并发章数只能设为 {BATCH_CONCURRENCY_MIN}～{BATCH_CONCURRENCY_MAX} 的整数")
+    if not (BATCH_CONCURRENCY_MIN <= concurrency <= BATCH_CONCURRENCY_MAX):
+        raise ValueError(f"并发章数只能设为 {BATCH_CONCURRENCY_MIN}～{BATCH_CONCURRENCY_MAX}")
+    data = _load()
+    data["batchConcurrency"] = concurrency
+    store.set_setting(SETTING_KEY, data)
+    return public_view()
+
+
 def set_setup_done(done: bool = True) -> dict[str, Any]:
     """记录当前数据目录是否已完成或跳过初始设置（随数据目录的 agent.db 走，不受 WebView2 缓存残留影响）。"""
     data = _load()
@@ -430,6 +463,7 @@ def public_view() -> dict[str, Any]:
         "clonedVoices": voice_clone.list_local(),
         "scriptStyle": _script_style(data),
         "exerciseStyle": _exercise_style(data),
+        "batchConcurrency": _batch_concurrency(data),
         "setupDone": bool(data.get("setupDone")),
         "secretStore": secretbox.storage_backend() if secretbox.available() else "unavailable",
         "envKeyPresent": bool(os.environ.get(API_KEY_ENV)),

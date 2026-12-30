@@ -51,7 +51,7 @@ TRUNCATION_MAX_CPS = 8.0
 MAX_BISECT_DEPTH = 3
 MAX_DP_SENTENCES = 400
 
-REQUEST_TIMEOUT = 90
+REQUEST_TIMEOUT = 45
 #: 这些 HTTP 状态重试（限流、服务端出错）；400（内容审核、没字）、401、402、403 重试也没用
 RETRY_STATUSES = (429, 500, 502, 503, 504)
 #: 遇到 429 限流时的平滑退避秒数
@@ -603,6 +603,8 @@ def make_request(
                 return pcm
             if attempt < retries:
                 time.sleep(_retry_delay(attempt, last, backoff, rate_limit_backoff))
+        if isinstance(last, TtsHttpError):
+            raise TtsHttpError(last.status, f"这一句合成失败（{sentence[:20]}…）：{last}")
         raise RuntimeError(f"这一句合成失败（{sentence[:20]}…）：{last}")
 
     return request

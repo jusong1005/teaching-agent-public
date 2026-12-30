@@ -22,6 +22,7 @@ import AppIcon from '@/components/AppIcon.vue'
 import { ApiError, api, type ImportResult, type SectionLevel } from '@/api/client'
 import { isDesktop, onFilesDropped } from '@/lib/desktop'
 import { chapterNumberOf, sectionLevelLabel } from '@/lib/format'
+import { dedupBatchPdfs } from '@/lib/importDedup'
 import { ensureRenderer } from '@/lib/renderer'
 import { useLiveStore } from '@/stores/live'
 import { useProviderStore } from '@/stores/providers'
@@ -219,16 +220,17 @@ function fileBaseName(pathOrName: string): string {
 async function handleDesktopDrop(paths: string[]) {
   dragOver.value = false
   if (uploading.value || result.value || !paths.length) return
-  const files = paths.filter((p) => ACCEPT_RE.test(p)).sort((a, b) => compareChapterName(fileBaseName(a), fileBaseName(b)))
+  const rawFiles = paths.filter((p) => ACCEPT_RE.test(p)).sort((a, b) => compareChapterName(fileBaseName(a), fileBaseName(b)))
   const images = paths.filter((p) => IMAGE_RE.test(p)).sort((a, b) => compareChapterName(fileBaseName(a), fileBaseName(b)))
-  if (!files.length && !images.length) {
+  if (!rawFiles.length && !images.length) {
     error.value = '仅支持 .ppt、.pptx、.pdf、幻灯片图片（.png / .jpg / .webp），或课件压缩包'
     return
   }
-  if (files.length && images.length) {
+  if (rawFiles.length && images.length) {
     error.value = '请只拖入幻灯片图片，或只拖入单个 PPT / PDF / 压缩包，不要混合拖入'
     return
   }
+  const { kept: files, skippedPdfs: batchSkippedPdfs } = dedupBatchPdfs(rawFiles, fileBaseName)
   const firstPath = files[0] ?? images[0]
   const firstName = firstPath.split(/[\\/]/).pop() || ''
   if (files.length && ARCHIVE_RE.test(firstName) && !props.course && dest.value === NO_COURSE) {
@@ -251,10 +253,12 @@ async function handleDesktopDrop(paths: string[]) {
   error.value = ''
   try {
     let data: ImportResult
+    let skippedPdfs = batchSkippedPdfs
     if (images.length) {
       data = await api.importLocalImages(images, imageChapterName.value.trim(), to)
     } else if (files.length === 1) {
       data = await api.importLocal(files[0], to)
+      skippedPdfs += data.skippedDuplicatePdfs ?? 0
     } else {
       let curTo = to
       const items: ImportResult[] = []
@@ -262,6 +266,7 @@ async function handleDesktopDrop(paths: string[]) {
       for (const f of files) {
         const one = await api.importLocal(f, curTo)
         if (!first) first = one
+        skippedPdfs += one.skippedDuplicatePdfs ?? 0
         if (one.catalogCourse?.id) {
           createdCourseId.value = one.catalogCourse.id
           curTo = { courseId: one.catalogCourse.id }
@@ -271,18 +276,20 @@ async function handleDesktopDrop(paths: string[]) {
       const totalBytes = items.reduce((sum, item) => sum + (item.sizeBytes || 0), 0)
       data = {
         ...first!,
-        name: `${files.length} 份课件`,
+        name: `${items.length} 份课件`,
         sizeBytes: totalBytes,
         sizeMb: Math.round((totalBytes / 1024 / 1024) * 1000) / 1000,
         files: items,
       }
     }
+    if (skippedPdfs > 0) data = { ...data, skippedDuplicatePdfs: skippedPdfs }
     result.value = data
     chapterPath.value = data.files && data.files.length > 1 ? ALL_IMPORTED : (data.files?.[0]?.path ?? data.path)
     const allPaths = (data.files ?? [data]).map((f) => f.path).filter(Boolean)
     for (const p of allPaths) queuedPaths.add(p)
     void live.renderImported(allPaths)
-    ElMessage.success(data.files ? `已导入 ${data.files.length} 份课件` : `已导入 ${data.name}`)
+    const skipSuffix = skippedPdfs > 0 ? `（已自动跳过 ${skippedPdfs} 份同名 PDF）` : ''
+    ElMessage.success((data.files ? `已导入 ${data.files.length} 份课件` : `已导入 ${data.name}`) + skipSuffix)
     emit('imported', data)
   } catch (err) {
     error.value = err instanceof ApiError ? err.message : String(err)
@@ -395,39 +402,48 @@ async function upload() {
           ? { courseId: dest.value }
           : {}
     let data: ImportResult
+    let skippedPdfs = 0
     if (pickedImages.value.length) {
       data = await api.importImages(pickedImages.value, imageChapterName.value.trim(), to)
-    } else if (pickedFiles.value.length === 1) {
-      data = await api.importCourseware(pickedFiles.value[0], to)
     } else {
-      let curTo = to
-      const items: ImportResult[] = []
-      let first: ImportResult | null = null
-      for (const f of pickedFiles.value) {
-        const one = await api.importCourseware(f, curTo)
-        if (!first) first = one
-        if (one.catalogCourse?.id) {
-          createdCourseId.value = one.catalogCourse.id
-          curTo = { courseId: one.catalogCourse.id }
+      const { kept: filesToUpload, skippedPdfs: batchSkipped } = dedupBatchPdfs(pickedFiles.value, (f) => f.name)
+      skippedPdfs += batchSkipped
+      if (filesToUpload.length === 1) {
+        data = await api.importCourseware(filesToUpload[0], to)
+        skippedPdfs += data.skippedDuplicatePdfs ?? 0
+      } else {
+        let curTo = to
+        const items: ImportResult[] = []
+        let first: ImportResult | null = null
+        for (const f of filesToUpload) {
+          const one = await api.importCourseware(f, curTo)
+          if (!first) first = one
+          skippedPdfs += one.skippedDuplicatePdfs ?? 0
+          if (one.catalogCourse?.id) {
+            createdCourseId.value = one.catalogCourse.id
+            curTo = { courseId: one.catalogCourse.id }
+          }
+          items.push(...(one.files ?? [one]))
         }
-        items.push(...(one.files ?? [one]))
-      }
-      const totalBytes = items.reduce((sum, item) => sum + (item.sizeBytes || 0), 0)
-      data = {
-        ...first!,
-        name: `${pickedFiles.value.length} 份课件`,
-        sizeBytes: totalBytes,
-        sizeMb: Math.round((totalBytes / 1024 / 1024) * 1000) / 1000,
-        files: items,
+        const totalBytes = items.reduce((sum, item) => sum + (item.sizeBytes || 0), 0)
+        data = {
+          ...first!,
+          name: `${items.length} 份课件`,
+          sizeBytes: totalBytes,
+          sizeMb: Math.round((totalBytes / 1024 / 1024) * 1000) / 1000,
+          files: items,
+        }
       }
     }
+    if (skippedPdfs > 0) data = { ...data, skippedDuplicatePdfs: skippedPdfs }
     result.value = data
     chapterPath.value = data.files && data.files.length > 1 ? ALL_IMPORTED : (data.files?.[0]?.path ?? data.path)
     // 导入成功立刻排队后台渲染画面，不等待关闭弹窗，让老师无需生成讲义也能直接看到 PPT 画面
     const allPaths = (data.files ?? [data]).map((f) => f.path).filter(Boolean)
     for (const p of allPaths) queuedPaths.add(p)
     void live.renderImported(allPaths)
-    ElMessage.success(data.files ? `已导入 ${data.files.length} 份课件` : `已导入 ${data.name}`)
+    const skipSuffix = skippedPdfs > 0 ? `（已自动跳过 ${skippedPdfs} 份同名 PDF）` : ''
+    ElMessage.success((data.files ? `已导入 ${data.files.length} 份课件` : `已导入 ${data.name}`) + skipSuffix)
     emit('imported', data)
   } catch (err) {
     error.value = err instanceof ApiError ? err.message : String(err)

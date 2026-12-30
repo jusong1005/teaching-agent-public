@@ -14,7 +14,7 @@
 </p>
 
 <p>
-  <code>v0.3.21</code> &nbsp;·&nbsp;
+  <code>v0.3.22</code> &nbsp;·&nbsp;
   <code>Windows 10/11 &amp; macOS 11+</code> &nbsp;·&nbsp;
   <code>内置 Python &amp; FFmpeg · 开箱即用</code> &nbsp;·&nbsp;
   <code>本地优先 · 密钥加密</code> &nbsp;·&nbsp;
@@ -38,7 +38,7 @@
 
 <img src="frontend/screenshots/slides-pane.png" alt="Lectio 工作台全景" width="100%" />
 
-<sub><em>Lectio v0.3.21 课件与微课工作台：顶栏一键切换目录、页面、讲稿与 AI 助手，主画布沉浸播放带字幕微课视频与课件页图</em></sub>
+<sub><em>Lectio v0.3.22 课件与微课工作台：顶栏一键切换目录、页面、讲稿与 AI 助手，主画布沉浸播放带字幕微课视频与课件页图</em></sub>
 
 </div>
 
@@ -154,7 +154,7 @@ flowchart LR
     <td width="33.3%" align="center" valign="top">
       <code>STEP 01</code><br />
       <strong>安装并启动</strong><br /><br />
-      <sub>双击 <code>Lectio_0.3.21_x64-setup.exe</code> 安装到非系统盘，免装 Python 与 FFmpeg</sub>
+      <sub>双击 <code>Lectio_0.3.22_x64-setup.exe</code> 安装到非系统盘，免装 Python 与 FFmpeg</sub>
     </td>
     <td width="33.3%" align="center" valign="top">
       <code>STEP 02</code><br />
@@ -173,9 +173,9 @@ flowchart LR
 
 前往 [Gitea Releases](https://gitea.com/jusong1005/teaching-agent-public/releases)（国内高速直连）或 [GitHub Releases](https://github.com/jusong1005/teaching-agent-public/releases/latest) 按电脑类型下载对应安装包（3 个版本均已内置 Python 运行时与 FFmpeg，免配环境）：
 
-- **Windows（64 位）**：下载 `Lectio_0.3.21_x64-setup.exe` 双击按简体中文向导安装（当前用户模式，无需管理员权限）。建议选在空间充裕的非系统盘（如 `D:\Lectio`），默认数据目录 `workspace\` 会随安装目录落盘，避免视频占满 C 盘。
-- **macOS（Apple Silicon M1/M2/M3/M4 芯片）**：推荐下载 `Lectio_0.3.21_aarch64.pkg`（双击按系统安装向导直接装入「应用程序」），或下载 `Lectio_0.3.21_aarch64.dmg`（打开后将左侧 `Lectio` 拖入右侧 `Applications`）。
-- **macOS（2020 年及更早 Intel 芯片）**：推荐下载 `Lectio_0.3.21_x64.pkg`（支持 macOS 11 Big Sur 及以上，双击按向导直接安装），或下载 `Lectio_0.3.21_x64.dmg` 拖入「应用程序」。
+- **Windows（64 位）**：下载 `Lectio_0.3.22_x64-setup.exe` 双击按简体中文向导安装（当前用户模式，无需管理员权限）。建议选在空间充裕的非系统盘（如 `D:\Lectio`），默认数据目录 `workspace\` 会随安装目录落盘，避免视频占满 C 盘。
+- **macOS（Apple Silicon M1/M2/M3/M4 芯片）**：推荐下载 `Lectio_0.3.22_aarch64.pkg`（双击按系统安装向导直接装入「应用程序」），或下载 `Lectio_0.3.22_aarch64.dmg`（打开后将左侧 `Lectio` 拖入右侧 `Applications`）。
+- **macOS（2020 年及更早 Intel 芯片）**：推荐下载 `Lectio_0.3.22_x64.pkg`（支持 macOS 11 Big Sur 及以上，双击按向导直接安装），或下载 `Lectio_0.3.22_x64.dmg` 拖入「应用程序」。
 
 > [!IMPORTANT]
 > **首次打开的系统安全放行提示**（当前安装包暂未附加商业签名证书）：
@@ -593,7 +593,12 @@ workspace/
 
 ### 版本记录
 
-- **`v0.3.21`**（当前版本）
+- **`v0.3.22`**（当前版本）
+  - **一键生成与音视频大幅提速**：TTS 合成与视频编码升级为后台并行流水线（每合成 1 页音频立即写出该页字幕并后台编码 MP4，视频编码时间藏进 TTS 等待期）；静态课件编码优化为 `2fps` + 单进程 `-threads 2` 防止多章并发线程打架，TTS 单次读超时从 `90s` 缩至 `45s`；
+  - **全链路遇错快速熔断止损**：语音合成、讲义流水线与视频编码遇到 `401/402/403/404` 或配置/地址错误立即停止，连续 5 页失败自动熔断并保留已完成页缓存，彻底杜绝空跑 50 页 × 3 轮浪费几百秒；
+  - **批量生成并发章数 1～4 可调**：新增「设置 → 模型服务 → 批量生成」四档等宽切换（1～4 章，默认 2 章）及任务队列右上角快捷入口，调大上限立即补位拉起排队章节；
+  - **全流程总进度条、同名 PDF 自动去重与按钮对齐修复**：多阶段任务映射为单条 `0%→100%` 单调总进度条，不再跨阶段归零；导入压缩包与多文件拖拽自动跳过已有同名 PPT 的 PDF 副本；全局修复 34 处按钮换行错位并精修知识图谱卡片布局。
+- **`v0.3.21`**
   - **修复阿里云百炼千问语音试听与音频生成失败**：百炼返回的 `http://` 临时 OSS 音频链接优先自动升级为 HTTPS 加密下载（失败安全回退公网 HTTP，同时继续严格拦截内网 SSRF），解决试听音色与音视频生成报错「必须使用 https://」并反复重试问题；
   - **修复无效重试与音频全失败误标已完成**：确定性校验错误不再多轮重试消耗额度；全部页面音频失败时明确打印失败原因并将任务标为失败，不再误显示「已完成」；
   - **百炼专属地址自动升级 HTTPS 不清 Key**：阿里云百炼（含 `ws-*.maas.aliyuncs.com`）与 DeepSeek 误填 `http://` 时自动规范为 `https://` 并保留原 Key，修复点「测试语音」误报不支持语音合成；
@@ -699,7 +704,7 @@ workspace/
 
 如遇文档未涵盖的问题或有功能建议，欢迎联系项目维护团队或指导老师；反馈时请附上：
 
-1. **软件版本号**（在「设置 → 关于」查看，如 `v0.3.21`）；
+1. **软件版本号**（在「设置 → 关于」查看，如 `v0.3.22`）；
 2. **问题现象与报错截图**；
 3. 若涉及任务失败，请附带 `<数据目录>\.work\jobs\<任务ID>.log` 末尾日志。
 

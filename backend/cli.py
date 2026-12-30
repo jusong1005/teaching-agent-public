@@ -127,6 +127,7 @@ from lectio.video import (                                        # noqa: E402
 from lectio.llm import BudgetExceeded, LLMClient, REASONING_EFFORTS                   # noqa: E402
 from lectio.models import RunReport, Slide                          # noqa: E402
 from lectio.pipeline import (                                     # noqa: E402
+    FatalStageError,
     SCRIPT_CHECK_STAGE,
     audit_pacing,
     run_pipeline,
@@ -748,6 +749,35 @@ def _run_tts_only(args, verbose: bool) -> int:
         if verbose:
             print(f"  只合成第 {'、'.join(str(p) for p in sorted(only & known))} 页，其余页沿用已有音频")
 
+    # 若随后还要生成视频且不是单页无视频场景，在 TTS 期间后台并行预编码已完成页的 MP4 片段
+    will_video = bool(getattr(args, "video", False)) or (
+        bool(args.then_video)
+        and ((out_dir / "video.mp4").exists() or (out_dir / "videos" / "manifest.json").exists())
+    )
+    clip_pipe = None
+    if will_video:
+        images_map: dict[int, str] = {}
+        report_path = out_dir / "report.json"
+        if report_path.exists():
+            try:
+                for p in json.loads(report_path.read_text(encoding="utf-8")).get("pages", []):
+                    if p.get("image_path"):
+                        images_map[int(p["index"])] = paths.relocated_str(p["image_path"])
+            except Exception:
+                pass
+        if images_map:
+            clip_pipe = ta_video.AsyncClipPipeline(
+                out_dir,
+                images_map,
+                fps=args.fps,
+                crf=args.crf,
+                subtitle_mode=ta_video.SUBTITLE_NONE if args.no_subtitles else args.subtitle_mode,
+                subtitle_style=args.subtitle_style,
+                encoder=args.video_encoder,
+                title_bar=getattr(args, "title_bar", False),
+                chapter_title=title,
+            )
+
     try:
         report = ta_tts.run_tts(
             slides, out_dir,
@@ -757,11 +787,29 @@ def _run_tts_only(args, verbose: bool) -> int:
             assumed_speech_rate=args.speech_rate,
             synth=synth,
             verbose=verbose,
-            only_pages=only)
+            only_pages=only,
+            on_page_ready=(clip_pipe.submit if clip_pipe is not None else None))
     except BudgetExceeded as e:
+        if clip_pipe is not None:
+            clip_pipe.finish(cancel=True)
         print(f"\n⏹ {e}，已停。已合成的页记在音频清单里，调高上限再跑会接着合成。", file=sys.stderr)
         return EXIT_BUDGET
+    except BaseException:
+        if clip_pipe is not None:
+            clip_pipe.finish(cancel=True)
+        raise
+    if clip_pipe is not None:
+        clip_pipe.finish(cancel=bool(getattr(report, "aborted_reason", "")))
     written = ta_io.write_audio(report, title, out_dir)
+
+    aborted_reason = str(getattr(report, "aborted_reason", "") or "")
+    if aborted_reason:
+        print(
+            f"\n⏹ 音频合成提前停止（已完成 {len(report.pages) - len(report.failed_pages)}/{len(report.pages)} 页）：{aborted_reason}",
+            file=sys.stderr,
+        )
+        print(f"   音频清单：{written['audio_md']}（已完成的页已保存，修复配置后重跑可续接）", file=sys.stderr)
+        return 1
 
     if _all_audio_failed(report):
         first_err = _first_audio_error(report)
@@ -1143,6 +1191,13 @@ def main(argv: list[str] | None = None) -> int:
         )
     try:
         return _generate(args, cfg, client, slides, title, cache, out_root, verbose, t_start)
+    except FatalStageError as e:
+        if cache is not None:
+            cache.save()
+        print(f"\n❌ {e}\n"
+              f"   已完成的页已保存在缓存中，请检查模型配置、余额或网络后重试。",
+              file=sys.stderr)
+        return 3
     except BudgetExceeded as e:
         if cache is not None:
             cache.save()
@@ -1286,7 +1341,7 @@ def _generate(args, cfg, client, slides, title, cache, out_root, verbose, t_star
     if quality is not None:
         written.update(ta_io.write_quality(quality, title, out_dir))
 
-    # ---------------------------------------------------------- TTS（讲稿 → 逐页音频）
+    # ---------------------------------------------------------- TTS（讲稿 → 逐页音频，含后台并行预编视频）
     audio = None
     if args.tts:
         synth, problem = _tts_synth(args, client, args.run_id or "", title)
@@ -1295,6 +1350,25 @@ def _generate(args, cfg, client, slides, title, cache, out_root, verbose, t_star
             return 3
         if verbose:
             print(f"\n[TTS] 逐页合成音频（{_tts_label(args)}）...")
+        clip_pipe = None
+        if args.video:
+            images_map = {
+                int(s.index): str(s.image_path)
+                for s in slides
+                if getattr(s, "image_path", "")
+            }
+            if images_map:
+                clip_pipe = ta_video.AsyncClipPipeline(
+                    out_dir,
+                    images_map,
+                    fps=args.fps,
+                    crf=args.crf,
+                    subtitle_mode=ta_video.SUBTITLE_NONE if args.no_subtitles else args.subtitle_mode,
+                    subtitle_style=args.subtitle_style,
+                    encoder=args.video_encoder,
+                    title_bar=getattr(args, "title_bar", False),
+                    chapter_title=title,
+                )
         try:
             audio = ta_tts.run_tts(
                 slides, out_dir,
@@ -1303,11 +1377,20 @@ def _generate(args, cfg, client, slides, title, cache, out_root, verbose, t_star
                 pronounce=args.pronounce,
                 assumed_speech_rate=args.speech_rate,
                 synth=synth,
-                verbose=verbose)
+                verbose=verbose,
+                on_page_ready=(clip_pipe.submit if clip_pipe is not None else None))
         except BudgetExceeded as e:
+            if clip_pipe is not None:
+                clip_pipe.finish(cancel=True)
             print(f"\n⏹ {e}，已停在合成音频这一步。讲义和讲稿已经写好；已合成的页记在音频清单里，"
                   f"调高上限后点「生成音频」会接着合成。", file=sys.stderr)
             return EXIT_BUDGET
+        except BaseException:
+            if clip_pipe is not None:
+                clip_pipe.finish(cancel=True)
+            raise
+        if clip_pipe is not None:
+            clip_pipe.finish(cancel=bool(getattr(audio, "aborted_reason", "")))
         written.update(ta_io.write_audio(audio, title, out_dir))
         stage_seconds["tts"] = audio.seconds
         if verbose:
@@ -1322,6 +1405,16 @@ def _generate(args, cfg, client, slides, title, cache, out_root, verbose, t_star
                 first_err = _first_audio_error(audio)
                 err_suffix = f"；原因：{first_err}" if first_err else ""
                 print(f"  ⚠️ {len(audio.failed_pages)} 页合成失败：第 {pages} 页{err_suffix}")
+        audio_aborted = str(getattr(audio, "aborted_reason", "") or "")
+        if audio_aborted:
+            if cache is not None:
+                cache.save()
+            print(
+                f"\n⏹ 音频合成提前停止（已完成 {len(audio.pages) - len(audio.failed_pages)}/{len(audio.pages)} 页）："
+                f"{audio_aborted}；讲义、讲稿及已完成音频已保存，修复后重跑可续接。",
+                file=sys.stderr,
+            )
+            return 3
         if _all_audio_failed(audio):
             first_err = _first_audio_error(audio)
             err_suffix = f"：{first_err}" if first_err else ""

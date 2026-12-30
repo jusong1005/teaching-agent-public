@@ -24,6 +24,10 @@ from .models import CallRecord
 class ApiError(RuntimeError):
     """模型服务返回的错误。"""
 
+    def __init__(self, message: str = "", *, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+
 
 class BudgetExceeded(RuntimeError):
     """这次运行的花费到了上限。
@@ -53,7 +57,7 @@ THINKING_MODES = ("auto", "on", "off")
 #: 实测踩到的坑：模型名写错时服务端回 400，28 页 × 3 次退避白等 6 秒/页；
 #: 400/404 和 401/403 一样不会自愈。
 #: 会重试的是：429（限流）、5xx（服务端抖动）、以及网络异常。
-NO_RETRY_CODES = (400, 401, 403, 404, 422)
+NO_RETRY_CODES = (400, 401, 402, 403, 404, 422)
 
 
 def _reasoning_tokens(usage: dict[str, Any]) -> int | None:
@@ -293,8 +297,8 @@ class LLMClient:
                 raise
             except urllib.error.HTTPError as e:
                 detail = net.redact_secrets(net.read_error_body(e).decode("utf-8", "ignore"))[:400]
-                last_err = ApiError(f"HTTP {e.code}: {detail}")
-                # 400/401/403/404/422 都是配置问题，重试没意义，直接抛
+                last_err = ApiError(f"HTTP {e.code}: {detail}", status=e.code)
+                # 400/401/402/403/404/422 都是配置/鉴权/欠费问题，重试没意义，直接抛
                 if e.code in NO_RETRY_CODES:
                     self._log(model, False, time.time() - t0, error=str(last_err))
                     raise last_err

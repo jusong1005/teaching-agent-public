@@ -408,6 +408,45 @@ class TestFullJob(JobTestCase):
         runner._monitor(job)
         self.assertEqual(job.progress["stage"], "合成视频")
 
+    def test_full_job_progress_is_overall_and_monotonic_across_stages(self):
+        """「一键生成到视频」总进度跨阶段单调推进（不会阶段④到100%后切TTS又掉回0%）。"""
+        prog: dict = {}
+        history: list[float] = []
+        steps = [
+            "[阶段①] 逐页生成讲义初稿 ...\n    进度 26/53\n",
+            "    进度 53/53\n[阶段②] 提取每页主题 ...\n    进度 53/53\n",
+            "[阶段④] 改写成口播讲稿 ...\n    进度 53/53\n",
+            "[TTS] 逐页合成音频 ...\n",
+            "    进度 47/53\n",
+            "    重试 5 页（第 1/2 轮，等 3s）\n    进度 2/5\n",
+            "    进度 53/53\n[视频] 逐页片段 ...\n    片段 26/53\n",
+            "    片段 53/53\n",
+        ]
+        for chunk in steps:
+            prog = jobs._apply_progress_text("full", prog, chunk)
+            history.append(prog["percent"])
+
+        # 严格单调不降，且阶段④结束时远未到 100%，切到 TTS 后不再跌回 0%
+        self.assertEqual(history, sorted(history))
+        self.assertAlmostEqual(history[2], 54.0, places=1)      # 阶段④ 53/53 -> 54%（不是 100%）
+        self.assertAlmostEqual(history[3], 58.0, places=1)      # 切入 TTS -> 58%，不重置为 0%
+        self.assertGreater(history[4], 75.0)                    # TTS 47/53 -> ~79.3%
+        self.assertEqual(history[5], history[4])                # 重试 2/5 时进度不倒退
+        self.assertAlmostEqual(history[-1], 98.0, places=1)     # 视频全部片段结束 -> 98%
+        self.assertEqual(prog["stage"], "合成视频")
+        self.assertEqual((prog["done"], prog["total"]), (53, 53))
+
+    def test_notes_and_media_jobs_use_overall_progress(self):
+        notes_prog = jobs._apply_progress_text("notes", {}, "[阶段①] ...\n    进度 10/10\n")
+        self.assertAlmostEqual(notes_prog["percent"], 42.0, places=1)
+        notes_prog = jobs._apply_progress_text("notes", notes_prog, "[阶段④] ...\n    进度 10/10\n")
+        self.assertAlmostEqual(notes_prog["percent"], 93.0, places=1)
+
+        media_prog = jobs._apply_progress_text("media", {}, "[TTS] ...\n    进度 10/10\n")
+        self.assertAlmostEqual(media_prog["percent"], 60.0, places=1)
+        media_prog = jobs._apply_progress_text("media", media_prog, "[视频] ...\n    片段 5/10\n")
+        self.assertAlmostEqual(media_prog["percent"], 79.0, places=1)
+
 
 class TestCostCap(JobTestCase):
     """预算由 CLI 进程自己守（`--budget-cny`，到了退出码 4）；这一层负责传下去和认结果。"""

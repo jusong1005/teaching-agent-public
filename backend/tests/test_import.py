@@ -128,6 +128,27 @@ class TestImport(ImportTestCase):
         listed = self.client.get("/api/imported").get_json()["files"]
         self.assertEqual(sorted(f["name"] for f in listed), names)
 
+    def test_zip_dedups_same_stem_pdfs_when_ppt_present(self):
+        """同一压缩包里同时有同名 .pptx/.ppt 和 .pdf 时，优先保留 PPT、跳过同名 PDF；独立 PDF 照常保留。"""
+        payload = make_zip([
+            "发布版/第1讲 机器学习概述.pptx",
+            "发布版/第1讲 机器学习概述.pdf",
+            "发布版/第2讲 K近邻法.ppt",
+            "发布版/第2讲 K近邻法.PDF",
+            "发布版/第3讲 仅PDF讲义.pdf",
+        ])
+        response = self.upload("发布版.zip", payload)
+        self.assertEqual(response.status_code, 201, response.get_data(as_text=True))
+        data = response.get_json()
+        names = [f["name"] for f in data["files"]]
+        self.assertEqual(names, ["第1讲 机器学习概述.pptx", "第2讲 K近邻法.ppt", "第3讲 仅PDF讲义.pdf"])
+        self.assertEqual(data["skippedDuplicatePdfs"], 2)
+        self.assertEqual(sorted(p.name for p in self.import_dir.iterdir()), sorted(names))
+        self.assertEqual(
+            data["catalogCourse"]["chapters"],
+            ["第1讲 机器学习概述", "第2讲 K近邻法", "第3讲 仅PDF讲义"],
+        )
+
     def test_same_zip_twice_does_not_duplicate(self):
         payload = make_zip(["第1章.ppt"])
         self.upload("包.zip", payload)

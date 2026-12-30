@@ -23,8 +23,10 @@ import type { JobInfo } from '@/api/client'
 import { copyText } from '@/lib/desktop'
 import { formatCount } from '@/lib/format'
 import { useLiveStore } from '@/stores/live'
+import { useProviderStore } from '@/stores/providers'
 
 const live = useLiveStore()
+const providers = useProviderStore()
 const router = useRouter()
 const openLog = ref<string[] | null>(null)
 const openId = ref('')
@@ -363,6 +365,15 @@ onBeforeUnmount(() => {
       >
         <template #actions>
           <div class="queue-filters">
+            <el-button
+              size="small"
+              text
+              class="concurrency-link"
+              title="前往设置调整批量生成并发章数（1～4）"
+              @click="router.push('/settings?item=batch-concurrency')"
+            >
+              <AppIcon name="sliders" :size="12" /> 并发上限 {{ providers.batchConcurrency }} 章
+            </el-button>
             <el-select
               v-if="chapterOptions.length > 1"
               v-model="chapterFilter"

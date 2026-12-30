@@ -39,7 +39,7 @@ class TestClipCommand(unittest.TestCase):
         self.assertNotIn("-loop", self.cmd)
         vf = self.cmd[self.cmd.index("-vf") + 1]
         self.assertIn("loop=loop=-1:size=1", vf)
-        self.assertIn("setpts=N/5/TB", vf)
+        self.assertIn(f"setpts=N/{video.DEFAULT_FPS}/TB", vf)
 
     def test_format_before_loop_and_subtitles_after(self):
         """缩放和转格式只做一次（放在循环前）；字幕每帧都要烧（放在循环后）。"""
@@ -126,9 +126,11 @@ class TestClipCommand(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("-crf") + 1], "18")
 
     def test_default_fps_is_low(self):
-        """静态课件 5 帧够用；25 帧时 84 分钟一章要处理 12.6 万帧。"""
-        self.assertEqual(video.DEFAULT_FPS, 5)
-        self.assertEqual(self.cmd[self.cmd.index("-r") + 1], "5")
+        """静态课件 2 帧够用；比 5 帧减少 60% 编解码负载且不影响字幕清晰度。"""
+        self.assertEqual(video.DEFAULT_FPS, 2)
+        self.assertEqual(self.cmd[self.cmd.index("-r") + 1], "2")
+        self.assertIn("-threads", self.cmd)
+        self.assertEqual(self.cmd[self.cmd.index("-threads") + 1], str(video.DEFAULT_FFMPEG_THREADS))
 
     def test_input_framerate_matches_output(self):
         """图片那一帧的时长和循环出来的时间戳都按同一个帧率，输出端 -r 才不用补帧丢帧。"""
@@ -974,6 +976,76 @@ class TestGroupedVideoExport(unittest.TestCase):
             course = self._prepare_course(root, with_clips=False)
             with self.assertRaises(LookupError):
                 video.export_grouped_videos(course, root / "out", mode="section", runner=_FakeRunner())
+
+
+class TestFailFastAndAsyncPipeline(unittest.TestCase):
+    def test_encode_all_aborts_after_consecutive_failures(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "out"
+            pages = make_pages(root, 12)
+            called = 0
+
+            def always_fail(_cmd):
+                nonlocal called
+                called += 1
+                return 1, "", "ffmpeg encoder crashed"
+
+            with mock.patch.object(video, "find_ffmpeg", return_value="ffmpeg"):
+                report = video.render_video(
+                    pages, out, runner=always_fail, workers=1, verbose=False, merge_full=False,
+                )
+            self.assertEqual(called, video.FAST_FAIL_CONSECUTIVE)
+            self.assertEqual(len(report.failed_pages), 12)
+            self.assertEqual(sum("已提前停止" in c.error for c in report.clips), 12 - video.FAST_FAIL_CONSECUTIVE)
+
+    def test_async_clip_pipeline_preencodes_and_render_video_hits_100_pct_cache(self):
+        from unittest import mock
+        from lectio import subtitle as ta_subtitle
+        from lectio import tts as ta_tts
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "out"
+            images: dict[int, str] = {}
+            pages_audio = []
+            for i in range(1, 5):
+                img = root / f"Slide{i:03d}.png"
+                img.write_bytes(f"png-{i}".encode())
+                aud = out / "audio" / f"page_{i:03d}.mp3"
+                aud.parent.mkdir(parents=True, exist_ok=True)
+                aud.write_bytes(f"mp3-{i}".encode())
+                images[i] = str(img)
+                pages_audio.append(ta_tts.PageAudio(
+                    page=i, path=str(aud), seconds=10.5,
+                    cues=[{"start": 0.0, "end": 5.0, "text": f"第 {i} 页第一句。"},
+                          {"start": 5.2, "end": 10.0, "text": f"第 {i} 页第二句。"}],
+                ))
+
+            bg_runner = _FakeRunner()
+            with mock.patch.object(video, "find_ffmpeg", return_value="ffmpeg"):
+                pipe = video.AsyncClipPipeline(
+                    out, images, subtitle_mode=video.SUBTITLE_BURN, workers=2, runner=bg_runner,
+                )
+                for pa in pages_audio:
+                    pipe.submit(pa)
+                pre_encoded = pipe.finish()
+            self.assertEqual(pre_encoded, 4)
+
+            subs = ta_subtitle.write_subtitles(pages_audio, out)
+            fg_runner = _FakeRunner()
+            rows = [{"page": p.page, "image": images[p.page], "audio": p.path, "seconds": p.seconds}
+                    for p in pages_audio]
+            with mock.patch.object(video, "find_ffmpeg", return_value="ffmpeg"):
+                report = video.render_video(
+                    rows, out, subtitle_mode=video.SUBTITLE_BURN,
+                    subtitle_dir=subs["subtitle_dir"], all_srt=subs["srt"],
+                    runner=fg_runner, verbose=False, merge_full=False,
+                )
+            self.assertEqual(report.cached_clips, 4, "预编码产物应与 write_subtitles + render_video 指纹 100% 命中")
+            self.assertEqual(len(fg_runner.calls), 0, "全部命中预编码缓存后不应再触发任何 ffmpeg 重编")
 
 
 if __name__ == "__main__":

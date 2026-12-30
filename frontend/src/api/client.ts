@@ -329,6 +329,8 @@ export interface ProviderSettings {
   scriptStyle?: ScriptStyle
   /** 默认出题风格与自定义命题要求；老后端没有这一项 */
   exerciseStyle?: ExerciseStyle
+  /** 批量生成并发章数（1～4，默认 2）；老后端没有这一项 */
+  batchConcurrency?: number
   /** 当前数据目录是否已完成或跳过初始设置；老后端没有这一项 */
   setupDone?: boolean
   /** `dpapi` = Key 用 Windows 账户加密存在本机；`unavailable` = 这台机器存不了 */
@@ -865,6 +867,8 @@ export interface ImportResult {
   chapters?: { name: string; bytes: number; mb: number }[]
   /** 导入的是课件包：拆出来的每一章（每章一份独立课件，压缩包本身不保留） */
   files?: ImportResult[]
+  /** 同一压缩包或同批次中因存在同名 PPT 而自动跳过的 PDF 副本数量 */
+  skippedDuplicatePdfs?: number
   /** 放进了哪门课程（没指定课程的单个 PPT 是 null，留在未归类） */
   catalogCourse?: CatalogCourse | null
 }
@@ -1736,6 +1740,9 @@ export const api = {
   setScriptStyle: (values: ScriptStyle) => post<ProviderSettings>('/api/settings/script-style', values),
   /** 设置默认出题风格与自定义命题要求 */
   setExerciseStyle: (values: ExerciseStyle) => post<ProviderSettings>('/api/settings/exercise-style', values),
+  /** 设置批量生成并发章数（1～4） */
+  setBatchConcurrency: (concurrency: number) =>
+    post<ProviderSettings>('/api/settings/batch-concurrency', { concurrency }),
   /* ---------------------------------------------------------- AI 备课共创助手 */
   assistantMentions: (groupId?: string, chapterId?: string) => {
     const qs = new URLSearchParams()

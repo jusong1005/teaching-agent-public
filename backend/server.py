@@ -340,16 +340,37 @@ def _check_sizes(members: list[tuple[str, int]]) -> None:
         abort(413, description=f"压缩包解压后超过 {MAX_ZIP_TOTAL_MB} MB")
 
 
-def _slides_from_zip(archive: Path) -> list[Path]:
+def _dedup_archive_pdfs(items: list[Any], name_of) -> tuple[list[Any], int]:
+    """同一压缩包内若同时包含同名 `.pptx`/`.ppt` 与 `.pdf`，优先保留 PPT、跳过同名 PDF 副本。"""
+    ppt_stems = {
+        Path(name_of(item)).stem.strip().lower()
+        for item in items
+        if Path(name_of(item)).suffix.lower() in (".ppt", ".pptx")
+    }
+    if not ppt_stems:
+        return items, 0
+    kept: list[Any] = []
+    skipped = 0
+    for item in items:
+        p = Path(name_of(item))
+        if p.suffix.lower() == ".pdf" and p.stem.strip().lower() in ppt_stems:
+            skipped += 1
+            continue
+        kept.append(item)
+    return kept, skipped
+
+
+def _slides_from_zip(archive: Path) -> tuple[list[Path], int]:
     """zip 用 Python 自带的 zipfile：中文文件名的编码问题沿用 `io._fix_zip_name` 的兜底。"""
     import shutil
 
     from lectio.io import _fix_zip_name
 
     with zipfile.ZipFile(archive) as zf:
-        members = [(_fix_zip_name(info).replace("\\", "/").rsplit("/", 1)[-1], info)
-                   for info in zf.infolist()
-                   if not info.is_dir() and _is_slide_name(_fix_zip_name(info))]
+        raw_members = [(_fix_zip_name(info).replace("\\", "/").rsplit("/", 1)[-1], info)
+                       for info in zf.infolist()
+                       if not info.is_dir() and _is_slide_name(_fix_zip_name(info))]
+        members, skipped_pdfs = _dedup_archive_pdfs(raw_members, lambda m: m[0])
         _check_sizes([(name, info.file_size) for name, info in members])
 
         def writer(info):
@@ -364,8 +385,11 @@ def _slides_from_zip(archive: Path) -> list[Path]:
                         dst.write(chunk)
             return write
 
-        return [_place_slide(name, info.file_size, writer(info))
-                for name, info in sorted(members, key=lambda m: _chapter_sort_key(m[0]))]
+        return (
+            [_place_slide(name, info.file_size, writer(info))
+             for name, info in sorted(members, key=lambda m: _chapter_sort_key(m[0]))],
+            skipped_pdfs,
+        )
 
 
 def _tar_exe() -> str | None:
@@ -381,7 +405,7 @@ def _tar_exe() -> str | None:
     return shutil.which("bsdtar") or shutil.which("tar")
 
 
-def _slides_with_tar(archive: Path) -> list[Path]:
+def _slides_with_tar(archive: Path) -> tuple[list[Path], int]:
     """7z / rar / tar.* 交给系统 tar：**只解出 PPT**（`--include`），其他文件根本不落盘。"""
     import shutil
     import subprocess
@@ -415,10 +439,14 @@ def _slides_with_tar(archive: Path) -> list[Path]:
             reason = next((line for line in detail if "Not found in archive" not in line), "")
             if reason:
                 abort(400, description=f"压缩包打不开：{_short(reason, 120)}")
+        found, skipped_pdfs = _dedup_archive_pdfs(found, lambda p: p.name)
         _check_sizes([(p.name, p.stat().st_size) for p in found])
-        return [_place_slide(p.name, p.stat().st_size,
-                             lambda target, p=p: shutil.move(str(p), str(target)))
-                for p in found]
+        return (
+            [_place_slide(p.name, p.stat().st_size,
+                          lambda target, p=p: shutil.move(str(p), str(target)))
+             for p in found],
+            skipped_pdfs,
+        )
     finally:
         shutil.rmtree(staging, ignore_errors=True)
 
@@ -466,21 +494,23 @@ def _safe_unlink(path: Path) -> None:
                 time.sleep(0.15)
 
 
-def _expand_zip(archive: Path, source_name: str = "") -> list[Path]:
+def _expand_zip_with_stats(archive: Path, source_name: str = "") -> tuple[list[Path], int]:
     """把导入的课件包拆开：里面每个 PPT/PDF 解压成 `data/imported/` 下的一份独立课件，然后删掉这份压缩包。
 
+    若压缩包内同时包含同名 `.pptx`/`.ppt` 与 `.pdf`，自动保留 PPT、跳过同名 PDF 并返回跳过计数；
     若压缩包里没有 PPT/PDF 但包含幻灯片图片（png/jpg/webp），则按自然顺序自动打包成一份免 Office 的 PDF 课件。
     """
+    skipped_pdfs = 0
     try:
         if _archive_ext(archive.name) == ".zip":
-            extracted = _slides_from_zip(archive)
+            extracted, skipped_pdfs = _slides_from_zip(archive)
             if not extracted:
                 base = source_name or archive.name
                 ext = _archive_ext(base)
                 stem = base[: -len(ext)] if ext else Path(base).stem
                 extracted = _images_from_zip(archive, stem)
         else:
-            extracted = _slides_with_tar(archive)
+            extracted, skipped_pdfs = _slides_with_tar(archive)
     except zipfile.BadZipFile:
         _safe_unlink(archive)
         abort(400, description="压缩包打不开（文件可能损坏或不是 zip）")
@@ -496,6 +526,11 @@ def _expand_zip(archive: Path, source_name: str = "") -> list[Path]:
     _safe_unlink(archive)
     if not extracted:
         abort(400, description="压缩包里没有 .ppt / .pptx / .pdf 或幻灯片图片")
+    return extracted, skipped_pdfs
+
+
+def _expand_zip(archive: Path, source_name: str = "") -> list[Path]:
+    extracted, _ = _expand_zip_with_stats(archive, source_name)
     return extracted
 
 
@@ -2024,7 +2059,7 @@ def _import_response(target: Path, name: str, course_id: str = "", new_course: s
         )
         return jsonify(payload), 201
     size_bytes = target.stat().st_size
-    expanded = _expand_zip(target, name)
+    expanded, skipped_pdfs = _expand_zip_with_stats(target, name)
     archive_name = name[: -len(_archive_ext(name))] if _archive_ext(name) else Path(name).stem
     destination_name = new_course or (archive_name.strip() or "未命名课程")[: catalog.NAME_LIMIT]
     chapter_ids = _prepare_catalog_chapters([p.stem for p in expanded], course_id, destination_name)
@@ -2036,7 +2071,7 @@ def _import_response(target: Path, name: str, course_id: str = "", new_course: s
     for payload, chapter_id in zip(files, chapter_ids):
         payload["chapterId"] = chapter_id
     placed = _file_into_catalog(chapter_ids, course_id, destination_name, prepared=True)
-    return jsonify({
+    resp_body: dict[str, Any] = {
         "path": files[0]["path"],
         "name": name,
         "sizeBytes": size_bytes,
@@ -2045,7 +2080,10 @@ def _import_response(target: Path, name: str, course_id: str = "", new_course: s
         "directory": str(IMPORT_DIR),
         "files": files,
         "catalogCourse": placed,
-    }), 201
+    }
+    if skipped_pdfs > 0:
+        resp_body["skippedDuplicatePdfs"] = skipped_pdfs
+    return jsonify(resp_body), 201
 
 
 def _import_destination(values) -> tuple[str, str]:
@@ -4653,6 +4691,23 @@ def settings_exercise_style():
         abort(400, description=str(exc))
 
 
+@app.post("/api/settings/batch-concurrency")
+def settings_batch_concurrency():
+    """批量生成并发章数：`{"concurrency": 1..4}`，保存后立即作用于排队中的任务。"""
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body, dict):
+        abort(400, description="参数格式不对")
+    val = body.get("concurrency")
+    if isinstance(val, bool) or not isinstance(val, int):
+        abort(400, description="concurrency 要是 1～4 的整数")
+    try:
+        view = providers_mod.set_batch_concurrency(val)
+    except ValueError as exc:
+        abort(400, description=str(exc))
+    runner.set_max_concurrent(val)
+    return jsonify(view)
+
+
 @app.post("/api/settings/setup-done")
 def settings_setup_done():
     """记录当前数据目录已完成或跳过初始设置：`{"done": true}`。"""
@@ -6873,6 +6928,7 @@ def main(argv: list[str] | None = None) -> int:
     app.config["LOOPBACK_ONLY"] = _loopback(args.host)
     # 任务记录落库 + 把上次没跑完的标成"已中断"。只在真正的服务进程里开，测试不走这里。
     interrupted = runner.enable_persistence()
+    runner.set_max_concurrent(providers_mod.batch_concurrency())
     print(f"状态库：{store.db_path()}"
           + (f"（{interrupted} 个任务在上次关闭时还没跑完，已标为中断）" if interrupted else ""))
     def _bg_startup() -> None:

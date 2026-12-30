@@ -3505,54 +3505,69 @@ onBeforeUnmount(() => {
           </div>
           <p v-else class="muted">{{ selected.kind === 'course' ? '暂无章节' : selected.kind === 'chapter' ? '本章暂未划分小节' : '本节暂未划分知识点' }}</p>
           <div v-if="selected.kind === 'chapter' || selected.kind === 'section'" class="p-actions">
-            <el-button
-              size="small"
-              type="primary"
-              plain
-              :loading="live.knowledgeGenerating.includes(selected.chapterId)"
-              :title="selected.kind === 'section' ? '将按整章重新提取全部小节与知识点；若只需改本节请使用右侧「AI 修改 / 拓展本节」' : undefined"
-              @click="generate(selected.chapterId)"
-            >
-              <AppIcon name="sparkles" :size="13" />
-              {{
-                selected.kind === 'section'
-                  ? '重抽整章知识点'
-                  : pointCount(knowledge[selected.chapterId])
-                    ? '重新生成知识点'
-                    : '生成知识点'
-              }}<em class="paid">计费</em>
-            </el-button>
-            <el-button
-              v-if="knowledge[selected.chapterId]"
-              size="small"
-              @click="editOpen = true"
-            >
-              编辑知识点
-            </el-button>
-            <el-button
-              v-if="selected.kind === 'section' && knowledge[selected.chapterId]"
-              size="small"
-              plain
-              @click="openAiEditNode(selected)"
-            >
-              <AppIcon name="wand" :size="12" /> AI 修改 / 拓展本节
-            </el-button>
-            <el-button
-              v-if="selected.kind === 'chapter' && scope === ALL"
-              size="small"
-              plain
-              @click="drillRadialChapter(selected)"
-            >
-              <AppIcon name="maximize" :size="12" /> 进入本章
-            </el-button>
-            <el-button
-              v-if="selected.kind === 'chapter'"
-              size="small"
-              plain
-              @click="askNodeWithAi(selected, 'ask')"
-            >
-              <AppIcon name="sparkles" :size="12" /> @ 问 AI
-            </el-button>
+            <template v-if="selected.kind === 'section'">
+              <el-button
+                v-if="knowledge[selected.chapterId]"
+                size="small"
+                type="primary"
+                plain
+                class="p-act-accent"
+                @click="openAiEditNode(selected)"
+              >
+                <AppIcon name="wand" :size="12" /> AI 修改 / 拓展本节
+              </el-button>
+              <el-button
+                v-if="knowledge[selected.chapterId]"
+                size="small"
+                @click="editOpen = true"
+              >
+                <AppIcon name="pencil" :size="12" /> 编辑知识点
+              </el-button>
+              <el-button
+                size="small"
+                plain
+                :loading="live.knowledgeGenerating.includes(selected.chapterId)"
+                title="将按整章重新提取全部小节与知识点；若只需改本节请使用「AI 修改 / 拓展本节」"
+                @click="generate(selected.chapterId)"
+              >
+                <AppIcon name="sparkles" :size="13" />
+                重抽整章知识点<em class="paid">计费</em>
+              </el-button>
+            </template>
+            <template v-else>
+              <el-button
+                size="small"
+                type="primary"
+                plain
+                :loading="live.knowledgeGenerating.includes(selected.chapterId)"
+                @click="generate(selected.chapterId)"
+              >
+                <AppIcon name="sparkles" :size="13" />
+                {{ pointCount(knowledge[selected.chapterId]) ? '重新生成知识点' : '生成知识点' }}<em class="paid">计费</em>
+              </el-button>
+              <el-button
+                v-if="knowledge[selected.chapterId]"
+                size="small"
+                @click="editOpen = true"
+              >
+                <AppIcon name="pencil" :size="12" /> 编辑知识点
+              </el-button>
+              <el-button
+                v-if="scope === ALL"
+                size="small"
+                plain
+                @click="drillRadialChapter(selected)"
+              >
+                <AppIcon name="maximize" :size="12" /> 进入本章
+              </el-button>
+              <el-button
+                size="small"
+                plain
+                @click="askNodeWithAi(selected, 'ask')"
+              >
+                <AppIcon name="sparkles" :size="12" /> @ 问 AI
+              </el-button>
+            </template>
           </div>
         </div>
       </template>
@@ -3746,6 +3761,7 @@ onBeforeUnmount(() => {
   flex-direction: column;
   min-width: 0;
   min-height: 0;
+  overflow: hidden;
   border-right: 1px solid var(--border);
   background: var(--bg-app);
 }
@@ -3793,21 +3809,25 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  padding: 3px;
+  height: 24px;
+  padding: 2px;
   border: 0;
   border-radius: var(--r-pill);
   background: var(--bg-subtle);
 }
 
 .seg button {
-  padding: 3px 12px;
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 10px;
   border: 0;
   border-radius: var(--r-pill);
   background: transparent;
   color: var(--text-2);
-  font-size: var(--fs-sm);
+  font-size: var(--fs-xs);
   font-weight: 500;
-  line-height: 20px;
+  line-height: 1;
   cursor: pointer;
   white-space: nowrap;
   transition: background-color var(--dur-fast), color var(--dur-fast), box-shadow var(--dur-fast);
@@ -4032,7 +4052,7 @@ onBeforeUnmount(() => {
 }
 
 .leg-point {
-  background: var(--accent-weak);
+  background: color-mix(in srgb, var(--accent) 34%, var(--bg-surface));
   border: 1.5px solid var(--accent);
 }
 
@@ -4886,8 +4906,30 @@ onBeforeUnmount(() => {
 .p-actions {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 8px;
-  margin-top: 12px;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.p-actions :deep(.el-button + .el-button) {
+  margin-left: 0;
+}
+
+.p-actions :deep(.el-button--primary.is-plain.p-act-accent) {
+  background: var(--accent-weak);
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
+  color: var(--accent);
+  font-weight: 600;
+  box-shadow: none;
+}
+
+.p-actions :deep(.el-button--primary.is-plain.p-act-accent:hover),
+.p-actions :deep(.el-button--primary.is-plain.p-act-accent:focus-visible) {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
 }
 
 .p-ai-bar {
@@ -4957,22 +4999,43 @@ onBeforeUnmount(() => {
   margin-left: 6px;
   padding: 0 5px;
   border-radius: var(--r-xs);
-  background: var(--bg-subtle);
-  color: var(--text-3);
+  background: color-mix(in srgb, var(--text-1) 8%, transparent);
+  color: var(--text-2);
   font-size: 10px;
+  font-weight: 500;
   font-style: normal;
   line-height: 15px;
 }
 
-:deep(.el-button--primary.is-plain:hover) .paid {
-  background: var(--bg-sunken);
-  color: var(--text-2);
+:deep(.el-button:hover) .paid {
+  background: color-mix(in srgb, var(--text-1) 12%, transparent);
+  color: var(--text-1);
 }
 
 @media (max-width: 1100px) {
   .graph {
     grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: minmax(420px, 1fr) auto;
+    grid-template-rows: minmax(360px, 52vh) auto;
+    height: auto;
+    min-height: 100%;
+    overflow-y: auto;
+  }
+
+  .canvas {
+    border-right: 0;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .panel {
+    overflow: visible;
+  }
+}
+
+@media (max-width: 640px) {
+  .canvas-legend {
+    border-radius: var(--r-panel);
+    padding: 5px 10px;
+    gap: 4px 10px;
   }
 }
 

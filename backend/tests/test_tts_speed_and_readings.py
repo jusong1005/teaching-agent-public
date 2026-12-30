@@ -187,7 +187,8 @@ class TestQwenKeepAliveAndOssRetry(unittest.TestCase):
             def close(self):
                 self.closed = True
 
-        with mock.patch.object(qw.http.client, "HTTPSConnection", FakeHTTPSConnection):
+        with mock.patch.object(qw.http.client, "HTTPSConnection", FakeHTTPSConnection), \
+                mock.patch.object(qw.net, "_assert_public_host", lambda _host: None):
             # 预先塞入一条即将断开的旧连接（idx=0）
             qw._conn_pool()[("https", "dashscope.aliyuncs.com")] = FakeHTTPSConnection("dashscope.aliyuncs.com")
             got, chars = qw._post("sk-test", qw.DEFAULT_URL, "讲课。", "qwen:Elias", 5.0)

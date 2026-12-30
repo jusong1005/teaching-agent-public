@@ -185,6 +185,11 @@ const providerItems = computed<SettingItem[]>(() => {
       name: '出题风格',
       hint: `${exerciseStyleLabel(providers.exerciseStyle.preset)}${providers.exerciseStyle.customPrompt ? ' · 已配自定义要求' : ''}`,
     },
+    {
+      id: 'batch-concurrency',
+      name: '批量生成',
+      hint: `同时运行 ${providers.batchConcurrency} 章`,
+    },
   ]
 })
 
@@ -444,6 +449,36 @@ async function clearExerciseCustomStyle() {
   exerciseCustomDraft.value = ''
   if (providers.exerciseStyle.customPrompt) {
     await saveExerciseStyle()
+  }
+}
+
+const BATCH_CONCURRENCY_OPTIONS = [
+  { value: 1, label: '1 章', desc: '顺序逐章执行，CPU 与内存占用最低，适合低配电脑或易触发接口限流时' },
+  { value: 2, label: '2 章', desc: '默认推荐 · 兼顾速度与稳定性，适合绝大多数笔记本与台式机' },
+  { value: 3, label: '3 章', desc: '加速整课批量生成，建议 16 GB 及以上内存且接口额度充足' },
+  { value: 4, label: '4 章', desc: '最高并发，同时渲染画面与合成视频占用较高，请留意 API 速率限制' },
+] as const
+
+const savingConcurrency = ref(false)
+const currentConcurrencyDesc = computed(
+  () => BATCH_CONCURRENCY_OPTIONS.find((o) => o.value === providers.batchConcurrency)?.desc ?? '',
+)
+
+async function onBatchConcurrencyChange(val: number) {
+  if (val === providers.batchConcurrency || savingConcurrency.value) return
+  const prev = providers.batchConcurrency
+  savingConcurrency.value = true
+  const ok = await providers.setBatchConcurrency(val)
+  savingConcurrency.value = false
+  if (ok) {
+    const hasQueued = live.jobs.some((j) => j.status === 'queued')
+    ElMessage.success(
+      val > prev && hasQueued
+        ? `批量并发上限已调至 ${val} 章，排队任务将自动补位启动`
+        : `批量并发上限已设为 ${val} 章`,
+    )
+  } else {
+    ElMessage.error('保存失败，请确认本机服务已连接')
   }
 }
 
@@ -717,6 +752,40 @@ const editorShortcuts = [
                     </div>
                   </div>
                 </div>
+              </div>
+            </template>
+
+            <!-- 批量生成并发章数 -->
+            <template v-else-if="activeItem === 'batch-concurrency'">
+              <div class="setting-card card">
+                <div class="section-intro row-intro">
+                  <b>批量生成并发章数</b>
+                  <span>控制批量生成讲义、音频、视频时同时执行的章节数量，超出后自动排队依次补位</span>
+                </div>
+                <div class="form-row concurrency-row">
+                  <label>并发上限</label>
+                  <div class="ctrl concurrency-ctrl">
+                    <div class="concurrency-seg" role="radiogroup" aria-label="批量生成并发章数">
+                      <button
+                        v-for="opt in BATCH_CONCURRENCY_OPTIONS"
+                        :key="opt.value"
+                        type="button"
+                        role="radio"
+                        class="cseg-btn num"
+                        :class="{ on: providers.batchConcurrency === opt.value }"
+                        :aria-checked="providers.batchConcurrency === opt.value"
+                        :disabled="savingConcurrency"
+                        @click="onBatchConcurrencyChange(opt.value)"
+                      >
+                        {{ opt.label }}
+                      </button>
+                    </div>
+                    <span class="concurrency-desc">{{ currentConcurrencyDesc }}</span>
+                  </div>
+                </div>
+                <p class="concurrency-foot">
+                  切换即时生效：调大上限立即启动排队章节，调小上限待当前任务完成后按新上限调度
+                </p>
               </div>
             </template>
           </template>
@@ -1294,6 +1363,74 @@ const editorShortcuts = [
   display: inline-flex;
   flex-wrap: wrap;
   row-gap: 6px;
+}
+
+.concurrency-row {
+  border-bottom: 0;
+  padding-bottom: 14px;
+}
+
+.concurrency-ctrl {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.concurrency-seg {
+  display: inline-grid;
+  grid-template-columns: repeat(4, minmax(66px, 1fr));
+  gap: 3px;
+  padding: 3px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-btn);
+  background: var(--bg-subtle);
+}
+
+.cseg-btn {
+  height: 28px;
+  padding: 0 12px;
+  border: 1px solid transparent;
+  border-radius: var(--r-chip);
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+  transition: background-color var(--dur-fast), color var(--dur-fast), border-color var(--dur-fast), box-shadow var(--dur-fast);
+}
+
+.cseg-btn:hover:not(:disabled):not(.on) {
+  color: var(--text-1);
+}
+
+.cseg-btn.on {
+  background: var(--bg-surface);
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--border-strong));
+  color: var(--accent);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(24, 26, 24, 0.08);
+}
+
+.cseg-btn:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
+
+.concurrency-desc {
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  line-height: 1.5;
+}
+
+.concurrency-foot {
+  margin: 0;
+  padding: 12px 0 8px;
+  border-top: 1px solid var(--border);
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+  line-height: 1.55;
 }
 
 @media (max-width: 1120px) {

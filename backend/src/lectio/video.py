@@ -47,8 +47,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -64,7 +65,15 @@ from . import knowledge, pacing, subtitle
 #: **改这个默认值会让已有的片段缓存全部失效**：`clip_hash` 把 fps 算进了指纹，
 #: 升级后第一次合成会把每页片段重编一遍，之后照常复用。这个代价是有意接受的
 #: （同一次升级里编码参数也变了，见 `DEFAULT_PRESET`，旧片段本来就不能和新片段拼在一起）。
-DEFAULT_FPS = 5
+#: 帧率。静态 PPT 课件 2 帧/秒（每 0.5 秒 1 帧，字幕换句误差 ≤ 0.25s 完全无感），
+#: 相比 5 帧直接减掉 60% 像素缩放/字幕烧录/x264 编码开销，实测 8 路并发编码快约 2 倍且体积略小。
+DEFAULT_FPS = 2
+
+#: 单个 libx264 ffmpeg 进程线程上限：批量多章并发 × 每章多路 ffmpeg 时防止默认满核线程互相争抢 CPU/L3 缓存。
+DEFAULT_FFMPEG_THREADS = 2
+
+#: 视频编码连续多少页无一成功即触发熔断停止，避免 ffmpeg/磁盘异常时空跑几十页。
+FAST_FAIL_CONSECUTIVE = 5
 
 #: AAC 音频码率。
 DEFAULT_AUDIO_BITRATE = "192k"
@@ -234,6 +243,7 @@ def clip_command(
     subtitle_style: str = DEFAULT_SUBTITLE_STYLE,
     encoder: str = ENCODER_X264,
     preset: str = DEFAULT_PRESET,
+    threads: int | None = DEFAULT_FFMPEG_THREADS,
 ) -> list[str]:
     """组装「单页片段」的 ffmpeg 命令（纯函数，方便单测）。
 
@@ -285,6 +295,8 @@ def clip_command(
         "-r", str(fps),
         "-c:a", "aac", "-b:a", audio_bitrate, "-ar", "44100", "-ac", "2",
     ]
+    if encoder == ENCODER_X264 and threads and threads > 0:
+        cmd += ["-threads", str(int(threads))]
     if duration and duration > 0:
         cmd += ["-t", f"{duration:.3f}"]
     else:
@@ -1047,29 +1059,230 @@ def render_video(
 
 def _encode_all(jobs: Sequence[tuple[PageClip, Path, list[str]]], run: Runner,
                 workers: int, done: int, total: int, verbose: bool) -> None:
-    """用线程池编一批片段，结果直接写回各自的 `PageClip`。
+    """用线程池编一批片段，结果直接写回各自的 `PageClip`；连续多次失败自动熔断提前停止。
 
     `done` 是开工前已经处理完的页数（复用的、缺图缺音频的），进度从它往上数。
     """
     # 长的先开工：页长差很多（0:46 到 8:24），最长那页压在最后才开始会白等
     ordered = sorted(jobs, key=lambda j: j[0].seconds, reverse=True)
+    abort_event = threading.Event()
+    state_lock = threading.Lock()
+    state = {"consecutive_failures": 0, "abort_reason": "", "printed": False}
+
+    def _run_guarded(cmd: list[str], target: Path) -> str | None:
+        if abort_event.is_set():
+            return None
+        err = _encode_one(run, cmd, target)
+        with state_lock:
+            if not err:
+                state["consecutive_failures"] = 0
+            else:
+                state["consecutive_failures"] += 1
+                if not abort_event.is_set() and state["consecutive_failures"] >= FAST_FAIL_CONSECUTIVE:
+                    state["abort_reason"] = err[:200]
+                    abort_event.set()
+        return err
+
     pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="clip")
     try:
-        futures = {pool.submit(_encode_one, run, cmd, target): (clip, target)
+        futures = {pool.submit(_run_guarded, cmd, target): (clip, target)
                    for clip, target, cmd in ordered}
         for fut in as_completed(futures):
             clip, target = futures[fut]
-            clip.error = fut.result()
+            if fut.cancelled():
+                clip.error = f"已提前停止：{state['abort_reason']}" if state["abort_reason"] else "已取消"
+                continue
+            res = fut.result()
+            if res is None:
+                clip.error = f"已提前停止：{state['abort_reason']}" if state["abort_reason"] else "已取消"
+                continue
+            clip.error = res
             if not clip.error:
                 clip.path = str(target)
+            if abort_event.is_set() and not state["printed"]:
+                state["printed"] = True
+                for other in futures:
+                    other.cancel()
+                if verbose:
+                    print(
+                        f"    ⏹ 连续 {FAST_FAIL_CONSECUTIVE} 页视频编码失败，已提前停止：{state['abort_reason']}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
             done += 1
             if verbose:                 # 每个片段都报：一个片段要编码好几秒，攒几个才报一次界面像卡住
                 print(f"    片段 {done}/{total}", file=sys.stderr, flush=True)
     except BaseException:
         # Ctrl+C 之类：排队的不再开工，正在跑的 ffmpeg 自己收到信号退出
+        abort_event.set()
         pool.shutdown(wait=False, cancel_futures=True)
         raise
     pool.shutdown(wait=True)
+
+
+class AsyncClipPipeline:
+    """TTS 期间后台并行预编码单页视频片段，把视频编码时间藏进 TTS 等待期里。
+
+    每完成 1 页音频就立刻写出该页字幕并后台编码 `clips/clip_NNN.mp4`，写回 `clips/index.json`。
+    随后 `render_video()` 自动 100% 命中片段缓存，只需做极快的拼接与知识点微课切分。
+    """
+
+    def __init__(
+        self,
+        out_dir: Path,
+        images_by_page: dict[int, str],
+        *,
+        fps: int = DEFAULT_FPS,
+        audio_bitrate: str = DEFAULT_AUDIO_BITRATE,
+        crf: int = DEFAULT_CRF,
+        subtitle_mode: str = SUBTITLE_BURN,
+        subtitle_style: str = DEFAULT_SUBTITLE_STYLE,
+        encoder: str = DEFAULT_VIDEO_ENCODER,
+        preset: str = DEFAULT_PRESET,
+        title_bar: bool = False,
+        chapter_title: str = "",
+        workers: int | None = None,
+        runner: Runner | None = None,
+    ) -> None:
+        self.out_dir = Path(out_dir)
+        self.images_by_page = dict(images_by_page)
+        self.fps = fps
+        self.audio_bitrate = audio_bitrate
+        self.crf = crf
+        self.mode = (subtitle_mode or SUBTITLE_NONE).lower()
+        self.burn = self.mode in (SUBTITLE_BURN, SUBTITLE_BOTH)
+        self.subtitle_style = subtitle_style
+        self.preset = preset
+        self.title_bar = bool(title_bar)
+        self.run = runner or subprocess_runner
+        self.clips_dir = self.out_dir / "clips"
+        self.index_path = self.clips_dir / "index.json"
+        self.ffmpeg = find_ffmpeg()
+        self.enc = resolve_encoder(self.ffmpeg, encoder, runner) if self.ffmpeg else ENCODER_X264
+        self.signature = encoder_signature(self.enc, crf, preset)
+        self.page_labels = _page_title_labels(self.out_dir) if self.title_bar else {}
+        self.left_title = (chapter_title or self.out_dir.name).strip()
+        self.tb_dir = self.clips_dir / ".titlebar"
+        self._lock = threading.Lock()
+        self._items: dict[str, Any] = _load_index(self.index_path)
+        self._futures: list[Future[bool]] = []
+        self._encoded = 0
+        self._consecutive_failures = 0
+        self._aborted = False
+        bg_workers = workers if workers is not None else min(2, default_workers())
+        self._pool: ThreadPoolExecutor | None = (
+            ThreadPoolExecutor(max_workers=max(1, bg_workers), thread_name_prefix="bg-clip")
+            if self.ffmpeg
+            else None
+        )
+
+    def _save_live_index(self) -> None:
+        self.clips_dir.mkdir(parents=True, exist_ok=True)
+        total_sec = sum(float(v.get("seconds") or 0.0) for v in self._items.values() if isinstance(v, dict))
+        tmp = self.index_path.with_name(f"{self.index_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        tmp.write_text(
+            json.dumps(
+                {
+                    "fps": self.fps,
+                    "audio_bitrate": self.audio_bitrate,
+                    "crf": self.crf,
+                    "encoder": self.enc,
+                    "subtitle_mode": self.mode if self.burn else SUBTITLE_NONE,
+                    "total_seconds": round(total_sec, 1),
+                    "items": self._items,
+                },
+                ensure_ascii=False,
+                indent=1,
+            ),
+            encoding="utf-8",
+        )
+        os.replace(tmp, self.index_path)
+
+    def submit(self, page_audio: Any) -> None:
+        """提交一页刚落盘（或已命中缓存）的音频到后台编码队列。"""
+        if self._pool is None or self._aborted or not self.ffmpeg:
+            return
+        page = int(_get(page_audio, "page", 0))
+        audio_path = str(_get(page_audio, "path", "") or "")
+        seconds = float(_get(page_audio, "seconds", 0.0) or 0.0)
+        image = self.images_by_page.get(page, "")
+        if not image or not Path(image).exists() or not audio_path or not Path(audio_path).exists() or seconds <= 0:
+            return
+        cues = list(_get(page_audio, "cues", []) or [])
+        burn_srt: Path | None = None
+        if self.burn and cues:
+            burn_srt = subtitle.write_page_subtitle(page, cues, self.out_dir)
+
+        right_title = self.page_labels.get(page, "") if self.title_bar else ""
+        tb_key = f"{self.left_title}|{right_title}" if self.title_bar else ""
+        digest = clip_hash(
+            image, audio_path, self.fps, self.audio_bitrate, self.crf, seconds, burn_srt,
+            encoder=self.signature, title_bar=tb_key, subtitle_style=self.subtitle_style,
+        )
+        target = self.clips_dir / f"clip_{page:03d}.mp4"
+        with self._lock:
+            entry = self._items.get(str(page))
+            if entry and entry.get("hash") == digest and target.exists() and target.stat().st_size > 0:
+                return
+
+        def _work() -> bool:
+            if self._aborted:
+                return False
+            self.clips_dir.mkdir(parents=True, exist_ok=True)
+            render_image: str | Path = image
+            if self.title_bar:
+                try:
+                    render_image = render_title_bar_image(
+                        Path(image), self.tb_dir / f"page_{page:03d}.png", self.left_title, right_title,
+                    )
+                except Exception:
+                    render_image = image
+            cmd = clip_command(
+                self.ffmpeg, render_image, audio_path, target,
+                self.fps, self.audio_bitrate, self.crf,
+                duration=seconds, subtitle=burn_srt,
+                subtitle_style=self.subtitle_style, encoder=self.enc, preset=self.preset,
+            )
+            err = _encode_one(self.run, cmd, target)
+            with self._lock:
+                if err:
+                    self._consecutive_failures += 1
+                    if self._consecutive_failures >= FAST_FAIL_CONSECUTIVE:
+                        self._aborted = True
+                    return False
+                self._consecutive_failures = 0
+                self._encoded += 1
+                self._items[str(page)] = {
+                    "hash": digest,
+                    "seconds": round(seconds, 2),
+                    "file": target.name,
+                }
+                self._save_live_index()
+                return True
+
+        with self._lock:
+            if self._pool is not None and not self._aborted:
+                self._futures.append(self._pool.submit(_work))
+
+    def finish(self, *, cancel: bool = False) -> int:
+        """等待后台编码收尾（或在异常中止时取消未启动项）并返回本次预编码成功的页数。"""
+        if self._pool is None:
+            return 0
+        if cancel:
+            self._aborted = True
+            for fut in self._futures:
+                fut.cancel()
+            self._pool.shutdown(wait=False, cancel_futures=True)
+            self._pool = None
+            return self._encoded
+        for fut in self._futures:
+            try:
+                fut.result()
+            except Exception:
+                pass
+        self._pool.shutdown(wait=True)
+        self._pool = None
+        return self._encoded
 
 
 def _get(item: Any, key: str, default: Any = None) -> Any:

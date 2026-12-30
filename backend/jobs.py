@@ -111,10 +111,98 @@ PPT_KINDS = ("dry-run", "render", "notes", "full")
 #: 合成视频打的是「片段 x/y」，同样算进度（以前只认「进度」，视频任务一直显示无进度）
 _PROGRESS_RE = re.compile(r"(?:进度|片段)\s+(\d+)\s*/\s*(\d+)")
 #: 阶段标题来自 `pipeline.StageRunner(cache, n, "阶段①", ...)` —— stderr 里的原文就是「阶段①」这种
-#: 「一键生成到视频」写完讲义还会接着打 `[TTS] …` 和 `[视频] …`：取日志里**最后出现**的那个，
-#: 否则合成音频时阶段还停在「阶段③」，老师以为卡住了
-_STAGE_RE = re.compile(r"阶段[①②③④⑤⑥⑦⑧⑨]|\[渲染\]|\[TTS\]|\[视频\]")
-_STAGE_NAMES = {"[渲染]": "渲染画面", "[TTS]": "合成音频", "[视频]": "合成视频"}
+#: 「一键生成到视频」写完讲义还会接着打 `[知识点]`、`[TTS] …` 和 `[视频] …`：按日志行顺序追踪，
+#: 并按任务类型映射到 0% → 98% 的跨阶段总进度（单调递增，不再每进一个子阶段就跌回 0%）。
+_STAGE_RE = re.compile(r"阶段[①②③④⑤⑥⑦⑧⑨]|\[渲染\]|\[知识点\]|\[TTS\]|\[视频\]")
+_STAGE_NAMES = {
+    "[渲染]": "渲染画面",
+    "[知识点]": "抽取知识点",
+    "[TTS]": "合成音频",
+    "[视频]": "合成视频",
+}
+
+#: 多阶段任务的跨阶段总进度区间 `(起始%, 结束%)`，按实测耗时权重分配；
+#: 跳过缓存阶段时总进度自动前跳，遇到失败重试时单调不倒退，进程退出码 0 即完成。
+_STAGE_RANGES: dict[str, dict[str, tuple[float, float]]] = {
+    "full": {
+        "渲染画面": (0.0, 5.0),
+        "阶段①": (5.0, 25.0),
+        "阶段②": (25.0, 31.0),
+        "阶段③": (31.0, 38.0),
+        "抽取知识点": (38.0, 41.0),
+        "阶段④": (41.0, 54.0),
+        "阶段⑤": (54.0, 58.0),
+        "合成音频": (58.0, 82.0),
+        "合成视频": (82.0, 98.0),
+    },
+    "notes": {
+        "渲染画面": (0.0, 8.0),
+        "阶段①": (8.0, 42.0),
+        "阶段②": (42.0, 54.0),
+        "阶段③": (54.0, 68.0),
+        "抽取知识点": (68.0, 73.0),
+        "阶段④": (73.0, 93.0),
+        "阶段⑤": (93.0, 98.0),
+    },
+    "media": {
+        "合成音频": (0.0, 60.0),
+        "合成视频": (60.0, 98.0),
+    },
+    "page": {
+        "合成音频": (0.0, 55.0),
+        "合成视频": (55.0, 98.0),
+    },
+}
+
+
+def _apply_progress_text(kind: str, current: dict[str, Any], text: str) -> dict[str, Any]:
+    """按行顺序解析新增日志，更新当前阶段、当前阶段页数与跨阶段单调递增总百分比。"""
+    if not text:
+        return current
+    prog = dict(current)
+    stage_table = _STAGE_RANGES.get(kind)
+    cur_stage = str(prog.get("stage") or "")
+    cur_pct = float(prog.get("percent") or 0.0)
+    changed = False
+
+    for line in text.splitlines():
+        stage_match = _STAGE_RE.search(line)
+        if stage_match:
+            next_stage = _STAGE_NAMES.get(stage_match.group(0), stage_match.group(0))
+            if next_stage != cur_stage:
+                cur_stage = next_stage
+                prog["stage"] = cur_stage
+                # 切入新阶段先清空上一阶段的 done/total，避免「合成音频 59/59」残留
+                prog.pop("done", None)
+                prog.pop("total", None)
+                if stage_table and cur_stage in stage_table:
+                    start_pct, _ = stage_table[cur_stage]
+                    cur_pct = round(max(cur_pct, start_pct), 1)
+                    prog["percent"] = cur_pct
+                changed = True
+
+        prog_match = _PROGRESS_RE.search(line)
+        if prog_match:
+            done = int(prog_match.group(1))
+            total = int(prog_match.group(2))
+            ratio = min(1.0, max(0.0, done / max(1, total)))
+            stage_pct = round(ratio * 100.0, 1)
+            if stage_table is not None:
+                if cur_stage in stage_table:
+                    start_pct, end_pct = stage_table[cur_stage]
+                else:
+                    start_pct, end_pct = cur_pct, 98.0
+                overall = start_pct + (end_pct - start_pct) * ratio
+                cur_pct = round(max(cur_pct, min(99.0, overall)), 1)
+            else:
+                cur_pct = round(max(cur_pct, stage_pct), 1)
+            prog["done"] = done
+            prog["total"] = total
+            prog["stagePercent"] = stage_pct
+            prog["percent"] = cur_pct
+            changed = True
+
+    return prog if changed else current
 #: CLI 写完产物会打印绝对路径（`✅ 已写出：…\output\第5章…\文字层.md`）。
 #: 用它反推"这个任务写到哪个产物目录了"——比让界面猜标题可靠。
 _OUTPUT_RE = re.compile(r"output[\\/]([^\\/\r\n]+)[\\/][^\\/\r\n]+")
@@ -142,7 +230,9 @@ DEEPSEEK_VOICES = ("stella", "tide")
 COSTED_KINDS = ("notes", "full", "media", "tts", "page")
 #: 耗资源/高并发的重型任务：限制同时执行的章数，超出后自动排队，避免多章同时拉起抢占渲染与打爆 API 限流
 HEAVY_KINDS = ("notes", "full", "media", "tts", "video")
+MIN_CONCURRENT_JOBS = 1
 MAX_CONCURRENT_JOBS = 2
+MAX_CONCURRENT_JOBS_LIMIT = 4
 _VOICE_RE = re.compile(r"^[a-z]{2,3}-[A-Z]{2}(-[A-Za-z]+)?-[A-Za-z]+Neural$")
 _OPENAI_VOICE_RE = re.compile(r"^openai:[A-Za-z0-9_.:/@-]{1,120}$")
 _QWEN_CLONED_VOICE_RE = re.compile(
@@ -547,10 +637,20 @@ class JobRunner:
         self._jobs: dict[str, Job] = {}
         self._queue: list[Job] = []
         self._lock = threading.Lock()
-        self.max_concurrent = max(1, int(max_concurrent))
+        self.max_concurrent = max(MIN_CONCURRENT_JOBS, min(MAX_CONCURRENT_JOBS_LIMIT, int(max_concurrent)))
         #: 是否把任务记录写进状态库。默认关：只有真正的服务进程才开（`server.main`），
         #: 测试与脚本里临时造的 runner 不该往库里写。
         self.persist = False
+
+    def set_max_concurrent(self, limit: int) -> int:
+        """动态更新批量重型任务并发上限；调大后立即拉起正在排队的任务。"""
+        next_limit = max(MIN_CONCURRENT_JOBS, min(MAX_CONCURRENT_JOBS_LIMIT, int(limit)))
+        with self._lock:
+            prev = self.max_concurrent
+            self.max_concurrent = next_limit
+        if next_limit > prev:
+            self._dispatch_next()
+        return next_limit
 
     def enable_persistence(self) -> int:
         """开启落库，并把上次留下的任务记录读回来。返回被改判成"已中断"的任务数。
@@ -755,18 +855,7 @@ class JobRunner:
                                 chunk = b""
                     if chunk:
                         text = chunk.decode("utf-8", errors="ignore")
-                        matches = _PROGRESS_RE.findall(text)
-                        if matches:
-                            done, total = matches[-1]
-                            job.progress = {
-                                **job.progress,
-                                "done": int(done),
-                                "total": int(total),
-                                "percent": round(int(done) / max(1, int(total)) * 100, 1),
-                            }
-                        stages = _STAGE_RE.findall(text)
-                        if stages:
-                            job.progress = {**job.progress, "stage": _STAGE_NAMES.get(stages[-1], stages[-1])}
+                        job.progress = _apply_progress_text(job.kind, job.progress, text)
                 except OSError:
                     pass
 
